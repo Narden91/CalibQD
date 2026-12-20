@@ -1,0 +1,66 @@
+# Python bytecode & caches
+__pycache__/
+*.py[cod]
+*$py.class
+.Python
+
+# Packaging & build artifacts
+build/
+dist/
+*.egg
+*.egg-info/
+.eggs/
+.installed.cfg
+
+# Virtual environments
+.venv/
+venv/
+ENV/
+env/
+
+# Test, lint & type-check caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.hypothesis/
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+
+# Experiment outputs & binary model artifacts
+outputs/
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.onnx
+*.h5
+*.hdf5
+wandb/
+mlruns/
+
+# Jupyter notebooks
+.ipynb_checkpoints/
+
+# Environment variables & local secrets
+.env
+.env.*
+!.env.example
+
+# Editors & OS metadata
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# Local agent & temporary files
+.agents/
+.claude/
+tmp/
+*.tmp
+*.log

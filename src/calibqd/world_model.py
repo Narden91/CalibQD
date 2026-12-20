@@ -1,0 +1,627 @@
+"""Hindsight-conditioned value-predictive world model and detached state-delta ensemble."""
+
+from __future__ import annotations
+
+import math
+import random
+from collections.abc import Callable, Sequence
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch import Tensor
+
+from calibqd.config import TrainConfig, WorldModelConfig
+
+
+def set_seed(seed: int) -> None:
+    """Pin Python, NumPy, and PyTorch RNG states for reproducible runs."""
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+
+def resolve_device(device: str = "auto") -> torch.device:
+    """Resolve 'auto' to CUDA when available, and fail fast if CUDA is requested without a GPU."""
+    if device == "auto":
+        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    resolved = torch.device(device)
+    if resolved.type == "cuda" and not torch.cuda.is_available():
+        raise RuntimeError(f"Requested CUDA device '{device}' but torch.cuda.is_available() is False.")
+    return resolved
+
+
+def _build_mlp(in_dim: int, hidden_dim: int, out_dim: int, num_hidden: int = 2) -> nn.Sequential:
+    layers: list[nn.Module] = []
+    cur_dim = in_dim
+    for _ in range(num_hidden):
+        layers.extend([nn.Linear(cur_dim, hidden_dim), nn.LayerNorm(hidden_dim), nn.SiLU()])
+        cur_dim = hidden_dim
+    layers.append(nn.Linear(cur_dim, out_dim))
+    return nn.Sequential(*layers)
+
+
+@dataclass(frozen=True)
+class RolloutStats:
+    head_returns: Tensor      # [K, B]
+    mean_return: Tensor       # [B]
+    value_spread: Tensor      # [B]
+    final_latents: Tensor     # [K, B, D_z]
+    state_delta_spread: Tensor | None = None  # [B]
+
+
+class EnsembleLinear(nn.Module):
+    """Batched K-member linear layer mapping [K, ..., in_dim] -> [K, ..., out_dim]."""
+
+    def __init__(self, ensemble_size: int, in_dim: int, out_dim: int) -> None:
+        super().__init__()
+        self.ensemble_size = ensemble_size
+        self.in_dim = in_dim
+        self.out_dim = out_dim
+        self.weight = nn.Parameter(torch.empty(ensemble_size, in_dim, out_dim))
+        self.bias = nn.Parameter(torch.empty(ensemble_size, out_dim))
+        self.reset_parameters()
+
+    def reset_parameters(self) -> None:
+        bound = 1.0 / math.sqrt(self.in_dim)
+        for idx in range(self.ensemble_size):
+            nn.init.kaiming_uniform_(self.weight[idx].T, a=math.sqrt(5))
+        nn.init.uniform_(self.bias, -bound, bound)
+
+    def forward(self, x: Tensor) -> Tensor:
+        leading = x.shape[1:-1]
+        flat = x.reshape(self.ensemble_size, -1, self.in_dim)
+        out = torch.bmm(flat, self.weight) + self.bias.unsqueeze(1)
+        return out.reshape(self.ensemble_size, *leading, self.out_dim)
+
+
+class EnsembleLayerNorm(nn.Module):
+    """Per-head LayerNorm over the last feature dimension of [K, ..., D]."""
+
+    def __init__(self, ensemble_size: int, dim: int, eps: float = 1e-5) -> None:
+        super().__init__()
+        self.dim = dim
+        self.eps = eps
+        self.weight = nn.Parameter(torch.ones(ensemble_size, dim))
+        self.bias = nn.Parameter(torch.zeros(ensemble_size, dim))
+
+    def forward(self, x: Tensor) -> Tensor:
+        normed = F.layer_norm(x, (self.dim,), eps=self.eps)
+        shape = (x.shape[0],) + (1,) * (x.ndim - 2) + (self.dim,)
+        return normed * self.weight.view(shape) + self.bias.view(shape)
+
+
+class EnsembleMLP(nn.Module):
+    """Vectorized K-member MLP executing all heads in one batched GPU kernel."""
+
+    def __init__(
+        self,
+        ensemble_size: int,
+        in_dim: int,
+        hidden_dim: int,
+        out_dim: int,
+        num_hidden: int = 2,
+    ) -> None:
+        super().__init__()
+        self.ensemble_size = ensemble_size
+        self.linears = nn.ModuleList()
+        self.norms = nn.ModuleList()
+        cur_dim = in_dim
+        for _ in range(num_hidden):
+            self.linears.append(EnsembleLinear(ensemble_size, cur_dim, hidden_dim))
+            self.norms.append(EnsembleLayerNorm(ensemble_size, hidden_dim))
+            cur_dim = hidden_dim
+        self.out_layer = EnsembleLinear(ensemble_size, cur_dim, out_dim)
+
+    def forward(self, x: Tensor) -> Tensor:
+        h = x
+        for lin, norm in zip(self.linears, self.norms, strict=True):
+            h = F.silu(norm(lin(h)))
+        return self.out_layer(h)
+
+    def forward_shared(self, x: Tensor) -> Tensor:
+        """Broadcast a shared tensor [..., in_dim] across K heads -> [K, ..., out_dim]."""
+        return self.forward(x.unsqueeze(0).expand(self.ensemble_size, *x.shape))
+
+
+class StateDeltaEnsemble(nn.Module):
+    """Detached epistemic K-member state-delta ensemble."""
+
+    def __init__(
+        self,
+        state_dim: int,
+        action_dim: int,
+        hidden_dim: int,
+        ensemble_size: int,
+    ) -> None:
+        super().__init__()
+        if state_dim < 1 or action_dim < 1 or hidden_dim < 1 or ensemble_size < 2:
+            raise ValueError("state_dim, action_dim, hidden_dim must be >= 1 and ensemble_size >= 2.")
+        self.state_dim = state_dim
+        self.ensemble_size = ensemble_size
+        self.heads = EnsembleMLP(ensemble_size, state_dim + action_dim, hidden_dim, state_dim)
+        self.register_buffer("obs_mean", torch.zeros(state_dim))
+        self.register_buffer("obs_std", torch.ones(state_dim))
+        self.register_buffer("delta_std", torch.ones(state_dim))
+
+    def set_normalizers(self, obs_mean: Tensor, obs_std: Tensor, delta_std: Tensor) -> None:
+        self.obs_mean.copy_(obs_mean.to(device=self.obs_mean.device, dtype=self.obs_mean.dtype))
+        self.obs_std.copy_(torch.clamp(obs_std.to(device=self.obs_std.device, dtype=self.obs_std.dtype), min=1e-3))
+        self.delta_std.copy_(
+            torch.clamp(delta_std.to(device=self.delta_std.device, dtype=self.delta_std.dtype), min=1e-3)
+        )
+
+    def _norm_state(self, state: Tensor) -> Tensor:
+        return (state - self.obs_mean) / self.obs_std
+
+    def predict_deltas_per_head(self, states_k: Tensor, actions_k: Tensor) -> Tensor:
+        """Predict deltas when each ensemble head carries its own trajectory [K, ..., D]."""
+        inputs = torch.cat([self._norm_state(states_k), actions_k], dim=-1)
+        return self.heads(inputs) * self.delta_std
+
+    def predict_stats(self, state: Tensor, action: Tensor) -> tuple[Tensor, Tensor]:
+        inputs = torch.cat([self._norm_state(state), action], dim=-1)
+        mean_norm = self.heads.forward_shared(inputs)
+        mean_delta = (mean_norm * self.delta_std).mean(dim=0)
+        # Pure epistemic disagreement in dimensionless delta_std units ([C57] RWM-U style).
+        spread = mean_norm.std(dim=0, unbiased=False).mean(dim=-1)
+        return mean_delta, spread
+
+    def compute_loss(self, state: Tensor, action: Tensor, next_state: Tensor) -> Tensor:
+        target_norm = (next_state - state) / self.delta_std
+        inputs = torch.cat([self._norm_state(state), action], dim=-1)
+        mean_norm = self.heads.forward_shared(inputs)
+        return ((mean_norm - target_norm.unsqueeze(0)) ** 2).mean()
+
+
+class ValueEnsemble(nn.Module):
+    """Decoder-free value-predictive world-model ensemble conditioned on behavior descriptor c."""
+
+    def __init__(
+        self,
+        state_dim: int,
+        action_dim: int,
+        desc_dim: int,
+        aux_dim: int = 2,
+        config: WorldModelConfig | None = None,
+    ) -> None:
+        super().__init__()
+        if state_dim < 1 or action_dim < 1 or desc_dim < 1 or aux_dim < 1:
+            raise ValueError("state_dim, action_dim, desc_dim, and aux_dim must all be >= 1.")
+        self.state_dim = state_dim
+        self.action_dim = action_dim
+        self.desc_dim = desc_dim
+        self.aux_dim = aux_dim
+        self.config = config or WorldModelConfig()
+
+        d_z = self.config.latent_dim
+        h = self.config.hidden_dim
+        k = self.config.ensemble_size
+
+        self.encoder = _build_mlp(state_dim, h, d_z)
+        self.dynamics_heads = EnsembleMLP(k, d_z + action_dim, h, d_z)
+        self.reward_heads = EnsembleMLP(k, d_z + action_dim, h, 1)
+        self.value_heads = EnsembleMLP(k, d_z + desc_dim, h, 1)
+        self.aux_heads = EnsembleMLP(k, d_z, h, aux_dim)
+        self.state_delta_anchor = (
+            StateDeltaEnsemble(
+                state_dim,
+                action_dim,
+                hidden_dim=min(h, 128),
+                ensemble_size=k,
+            )
+            if self.config.use_state_delta_anchor
+            else None
+        )
+
+        # Train-only normalization buffers (identity by default; saved automatically in checkpoints).
+        self.register_buffer("obs_mean", torch.zeros(state_dim))
+        self.register_buffer("obs_std", torch.ones(state_dim))
+        self.register_buffer("return_mean", torch.zeros(()))
+        self.register_buffer("return_std", torch.ones(()))
+        self.register_buffer("reward_mean", torch.zeros(()))
+        self.register_buffer("reward_std", torch.ones(()))
+        self.register_buffer("aux_mean", torch.zeros(aux_dim))
+        self.register_buffer("aux_std", torch.ones(aux_dim))
+
+    def set_normalizers(
+        self,
+        *,
+        obs_mean: Tensor,
+        obs_std: Tensor,
+        return_mean: float,
+        return_std: float,
+        reward_mean: float,
+        reward_std: float,
+        aux_mean: Tensor,
+        aux_std: Tensor,
+        delta_std: Tensor | None = None,
+    ) -> None:
+        """Set train-split normalization statistics so ValueEnsemble trains at O(1) variance."""
+        dev, dt = self.obs_mean.device, self.obs_mean.dtype
+        om = obs_mean.to(device=dev, dtype=dt)
+        os_ = torch.clamp(obs_std.to(device=dev, dtype=dt), min=1e-3)
+        self.obs_mean.copy_(om)
+        self.obs_std.copy_(os_)
+        self.return_mean.fill_(float(return_mean))
+        self.return_std.fill_(max(float(return_std), 1e-3))
+        self.reward_mean.fill_(float(reward_mean))
+        self.reward_std.fill_(max(float(reward_std), 1e-3))
+        self.aux_mean.copy_(aux_mean.to(device=dev, dtype=dt))
+        self.aux_std.copy_(torch.clamp(aux_std.to(device=dev, dtype=dt), min=1e-3))
+        if self.state_delta_anchor is not None:
+            ds = os_ if delta_std is None else delta_std.to(device=dev, dtype=dt)
+            self.state_delta_anchor.set_normalizers(om, os_, ds)
+
+    def fit_normalizers(self, train_episodes: Sequence[Any]) -> None:
+        """Fit observation, delta, reward, return, and aux normalizers strictly on train_episodes."""
+        if not train_episodes:
+            raise ValueError("train_episodes must be non-empty.")
+        states = np.concatenate([ep.states for ep in train_episodes], axis=0)
+        next_states = np.concatenate([ep.next_states for ep in train_episodes], axis=0)
+        rewards = np.concatenate([ep.rewards for ep in train_episodes], axis=0)
+        mc_returns = np.concatenate([ep.mc_returns for ep in train_episodes], axis=0)
+        aux = np.concatenate([ep.aux_targets for ep in train_episodes], axis=0)
+        self.set_normalizers(
+            obs_mean=torch.as_tensor(states.mean(axis=0), dtype=torch.float32),
+            obs_std=torch.as_tensor(states.std(axis=0), dtype=torch.float32),
+            return_mean=float(mc_returns.mean()),
+            return_std=float(mc_returns.std()),
+            reward_mean=float(rewards.mean()),
+            reward_std=float(rewards.std()),
+            aux_mean=torch.as_tensor(aux.mean(axis=0), dtype=torch.float32),
+            aux_std=torch.as_tensor(aux.std(axis=0), dtype=torch.float32),
+            delta_std=torch.as_tensor((next_states - states).std(axis=0), dtype=torch.float32),
+        )
+
+    def encode(self, state: Tensor, detach: bool = False) -> Tensor:
+        """Encode state into shared latent representation [..., D_z]."""
+        z = self.encoder((state - self.obs_mean) / self.obs_std)
+        return z.detach() if detach else z
+
+    def encode_k(self, state: Tensor, detach: bool = False) -> Tensor:
+        """Broadcast shared latent encoding across K ensemble heads [K, ..., D_z]."""
+        z = self.encode(state, detach=detach)
+        return z.unsqueeze(0).expand(self.config.ensemble_size, *z.shape)
+
+    def step_canonical_latent(self, latent: Tensor, action: Tensor) -> Tensor:
+        """Advance shared latent one step using the K-head ensemble mean transition."""
+        za = torch.cat([latent, action], dim=-1)
+        return latent + self.dynamics_heads.forward_shared(za).mean(dim=0)
+
+    def predict_rewards_k(self, latents_k: Tensor, actions_k: Tensor) -> Tensor:
+        """Predict unscaled K-head rewards [K, ...] from per-head latents/actions."""
+        return self.reward_heads(torch.cat([latents_k, actions_k], dim=-1)).squeeze(-1) * self.reward_std + self.reward_mean
+
+    def predict_values_k(self, latents_k: Tensor, descriptors_k: Tensor) -> Tensor:
+        """Predict unscaled K-head values [K, ...] from per-head latents/descriptors."""
+        raw = self.value_heads(torch.cat([latents_k, descriptors_k], dim=-1)).squeeze(-1)
+        return raw * self.return_std + self.return_mean
+
+    def mean_value(self, state: Tensor, descriptor: Tensor) -> Tensor:
+        desc_k = descriptor.unsqueeze(0).expand(self.config.ensemble_size, *descriptor.shape)
+        return self.predict_values_k(self.encode_k(state), desc_k).mean(dim=0)
+
+    def rollout_return_stats(
+        self,
+        state: Tensor,
+        actions: Tensor,
+        descriptor: Tensor,
+        gamma: float | None = None,
+    ) -> RolloutStats:
+        """Roll out K independent latent heads over action sequence [B, L, A] in physical return units."""
+        if actions.ndim != 3 or actions.shape[1] < 1:
+            raise ValueError(f"actions must have shape [B, L, A] with L >= 1; got {tuple(actions.shape)}")
+        discount = self.config.gamma if gamma is None else gamma
+        _, horizon, _ = actions.shape
+        k = self.config.ensemble_size
+
+        z_cur = self.encode_k(state)
+        z_steps: list[Tensor] = [z_cur]
+        for step in range(horizon):
+            act_k = actions[:, step, :].unsqueeze(0).expand(k, -1, -1)
+            z_cur = z_cur + self.dynamics_heads(torch.cat([z_cur, act_k], dim=-1))
+            z_steps.append(z_cur)
+
+        z_prev = torch.stack(z_steps[:-1], dim=2)
+        act_all = actions.unsqueeze(0).expand(k, -1, -1, -1)
+        rewards_all = self.predict_rewards_k(z_prev, act_all)
+
+        discounts = torch.pow(
+            torch.full((horizon,), float(discount), device=state.device, dtype=state.dtype),
+            torch.arange(horizon, device=state.device, dtype=state.dtype),
+        )
+        returns = torch.sum(rewards_all * discounts.view(1, 1, horizon), dim=2)
+
+        final_latents = z_steps[-1]
+        desc_k = descriptor.unsqueeze(0).expand(k, -1, -1)
+        v_end = self.predict_values_k(final_latents, desc_k)
+        returns = returns + (float(discount) ** horizon) * v_end
+
+        dyn_spread = self._rollout_state_delta_spread(state, actions)
+        return RolloutStats(
+            head_returns=returns,
+            mean_return=returns.mean(dim=0),
+            value_spread=returns.std(dim=0, unbiased=False),
+            final_latents=final_latents,
+            state_delta_spread=dyn_spread,
+        )
+
+    def _rollout_state_delta_spread(self, state: Tensor, actions: Tensor) -> Tensor | None:
+        if self.state_delta_anchor is None:
+            return None
+        k = self.config.ensemble_size
+        cur_k = state.detach().unsqueeze(0).expand(k, -1, -1)
+        obs_std = self.state_delta_anchor.obs_std
+        spreads: list[Tensor] = []
+        for step in range(actions.shape[1]):
+            act_k = actions[:, step, :].detach().unsqueeze(0).expand(k, -1, -1)
+            cur_k = cur_k + self.state_delta_anchor.predict_deltas_per_head(cur_k, act_k)
+            # Multi-step compounding trajectory divergence across K independent state rollouts ([C57]).
+            spreads.append((cur_k / obs_std).std(dim=0, unbiased=False).mean(dim=-1))
+        return torch.stack(spreads, dim=0).mean(dim=0)
+
+    def compute_loss(
+        self,
+        states: Tensor,
+        actions: Tensor,
+        rewards: Tensor,
+        mc_returns: Tensor,
+        aux_targets: Tensor,
+        descriptors: Tensor,
+        mc_returns_start: Tensor | None = None,
+    ) -> dict[str, Tensor]:
+        """Compute normalized horizon-averaged L_WM across K heads plus detached state-delta loss."""
+        if actions.ndim != 3 or actions.shape[1] < 1:
+            raise ValueError(f"actions must have shape [B, H, A] with H >= 1; got {tuple(actions.shape)}")
+        horizon = actions.shape[1]
+        k = self.config.ensemble_size
+        discount = self.config.gamma
+        batch_size = states.shape[0]
+
+        if mc_returns_start is not None and (
+            mc_returns_start.ndim != 1 or mc_returns_start.shape[0] != batch_size
+        ):
+            raise ValueError(
+                f"mc_returns_start must have shape [{batch_size}]; "
+                f"got {tuple(mc_returns_start.shape)}"
+            )
+
+        z_cur = self.encode_k(states[:, 0, :])
+        target_latents = self.encode_k(states[:, 1:, :].reshape(-1, self.state_dim), detach=True)
+        target_latents = target_latents.view(k, batch_size, horizon, self.config.latent_dim)
+
+        z_steps: list[Tensor] = [z_cur]
+        for step in range(horizon):
+            act_k = actions[:, step, :].unsqueeze(0).expand(k, -1, -1)
+            z_cur = z_cur + self.dynamics_heads(torch.cat([z_cur, act_k], dim=-1))
+            z_steps.append(z_cur)
+
+        z_all = torch.stack(z_steps, dim=2)
+        z_prev = z_all[:, :, :-1, :]
+        z_next = z_all[:, :, 1:, :]
+
+        act_all = actions.unsqueeze(0).expand(k, -1, -1, -1)
+        rew_pred_norm = self.reward_heads(torch.cat([z_prev, act_all], dim=-1)).squeeze(-1)
+        desc_all = descriptors.unsqueeze(0).unsqueeze(2).expand(k, -1, horizon + 1, -1)
+        val_pred_norm = self.value_heads(torch.cat([z_all, desc_all], dim=-1)).squeeze(-1)
+        aux_pred_norm = self.aux_heads(z_next)
+
+        rew_target_norm = (rewards - self.reward_mean) / self.reward_std
+        mc_target_norm = (mc_returns - self.return_mean) / self.return_std
+        aux_target_norm = (aux_targets - self.aux_mean) / self.aux_std
+
+        weights = torch.pow(
+            torch.full((horizon,), float(discount), device=states.device, dtype=states.dtype),
+            torch.arange(horizon, device=states.device, dtype=states.dtype),
+        ).view(1, 1, horizon)
+
+        rew_loss = (((rew_pred_norm - rew_target_norm.unsqueeze(0)) ** 2) * weights).mean()
+        val_next_loss = (((val_pred_norm[:, :, 1:] - mc_target_norm.unsqueeze(0)) ** 2) * weights).mean()
+        aux_loss = (torch.mean((aux_pred_norm - aux_target_norm.unsqueeze(0)) ** 2, dim=-1) * weights).mean()
+        cons_loss = (torch.mean((z_next - target_latents) ** 2, dim=-1) * weights).mean()
+
+        if mc_returns_start is not None:
+            mc0_norm = (mc_returns_start - self.return_mean) / self.return_std
+            v0_loss = ((val_pred_norm[:, :, 0] - mc0_norm.unsqueeze(0)) ** 2).mean()
+            val_loss = (v0_loss + val_next_loss * float(horizon)) / float(horizon + 1)
+        else:
+            val_loss = val_next_loss
+
+        wm_total = (
+            val_loss
+            + rew_loss
+            + self.config.aux_loss_weight * aux_loss
+            + self.config.consistency_loss_weight * cons_loss
+        )
+
+        out = {
+            "wm_total": wm_total,
+            "value_loss": val_loss,
+            "reward_loss": rew_loss,
+            "aux_loss": aux_loss,
+            "consistency_loss": cons_loss,
+        }
+        if self.state_delta_anchor is not None:
+            flat_s = states[:, :-1, :].reshape(-1, self.state_dim).detach()
+            flat_a = actions.reshape(-1, self.action_dim).detach()
+            flat_ns = states[:, 1:, :].reshape(-1, self.state_dim).detach()
+            out["state_delta_loss"] = self.state_delta_anchor.compute_loss(flat_s, flat_a, flat_ns)
+        return out
+
+
+def _loss_from_batch(
+    world_model: ValueEnsemble,
+    batch: dict[str, Tensor],
+    device: torch.device,
+) -> dict[str, Tensor]:
+    mc_start = batch.get("mc_returns_start")
+    return world_model.compute_loss(
+        states=batch["states"].to(device=device),
+        actions=batch["actions"].to(device=device),
+        rewards=batch["rewards"].to(device=device),
+        mc_returns=batch["mc_returns"].to(device=device),
+        aux_targets=batch["aux_targets"].to(device=device),
+        descriptors=batch["descriptors"].to(device=device),
+        mc_returns_start=None if mc_start is None else mc_start.to(device=device),
+    )
+
+
+def _snapshot_state_dict(module: nn.Module) -> dict[str, Tensor]:
+    return {k: v.detach().cpu().clone() for k, v in module.state_dict().items()}
+
+
+def train_world_model(
+    world_model: ValueEnsemble,
+    sample_train_batch: Callable[[int], dict[str, Tensor]],
+    sample_val_batch: Callable[[int], dict[str, Tensor]],
+    train_cfg: TrainConfig,
+    seed: int = 42,
+    device: torch.device | None = None,
+) -> dict[str, list[float]]:
+    """Train ValueEnsemble and its detached StateDeltaEnsemble with strictly separate optimizers."""
+    set_seed(seed)
+    target_device = resolve_device(train_cfg.device) if device is None else torch.device(device)
+    world_model.to(target_device)
+
+    wm_modules: dict[str, nn.Module] = {
+        "encoder": world_model.encoder,
+        "dynamics_heads": world_model.dynamics_heads,
+        "reward_heads": world_model.reward_heads,
+        "value_heads": world_model.value_heads,
+        "aux_heads": world_model.aux_heads,
+    }
+    wm_params = [p for mod in wm_modules.values() for p in mod.parameters() if p.requires_grad]
+    wm_opt = torch.optim.AdamW(wm_params, lr=train_cfg.lr, weight_decay=train_cfg.weight_decay)
+
+    anchor = world_model.state_delta_anchor
+    anchor_params = [p for p in anchor.parameters() if p.requires_grad] if anchor is not None else []
+    anchor_opt = (
+        torch.optim.AdamW(anchor_params, lr=train_cfg.lr, weight_decay=train_cfg.weight_decay)
+        if anchor is not None
+        else None
+    )
+
+    loss_keys = ["wm_total", "value_loss", "reward_loss", "aux_loss", "consistency_loss"]
+    if anchor is not None:
+        loss_keys.append("state_delta_loss")
+    history: dict[str, list[float]] = {
+        f"{split}_{key}": [] for split in ("train", "val") for key in loss_keys
+    }
+
+    best_wm_val = math.inf
+    best_wm_states: dict[str, dict[str, Tensor]] | None = None
+    best_anchor_val = math.inf
+    best_anchor_state: dict[str, Tensor] | None = None
+    epochs_without_improve = 0
+
+    for _ in range(train_cfg.epochs):
+        world_model.train()
+        train_totals = dict.fromkeys(loss_keys, 0.0)
+        for _ in range(train_cfg.steps_per_epoch):
+            batch = sample_train_batch(train_cfg.batch_size)
+            losses = _loss_from_batch(world_model, batch, target_device)
+
+            wm_val = float(losses["wm_total"].detach().item())
+            if not math.isfinite(wm_val):
+                raise FloatingPointError("Non-finite wm_total loss encountered during training.")
+
+            wm_opt.zero_grad(set_to_none=True)
+            losses["wm_total"].backward()
+            nn.utils.clip_grad_norm_(wm_params, train_cfg.grad_clip)
+            wm_opt.step()
+
+            if anchor_opt is not None and "state_delta_loss" in losses:
+                delta_val = float(losses["state_delta_loss"].detach().item())
+                if not math.isfinite(delta_val):
+                    raise FloatingPointError("Non-finite state_delta_loss encountered during training.")
+                anchor_opt.zero_grad(set_to_none=True)
+                losses["state_delta_loss"].backward()
+                nn.utils.clip_grad_norm_(anchor_params, train_cfg.grad_clip)
+                anchor_opt.step()
+
+            for key in loss_keys:
+                train_totals[key] += float(losses[key].detach().item())
+
+        for key in loss_keys:
+            history[f"train_{key}"].append(train_totals[key] / float(train_cfg.steps_per_epoch))
+
+        world_model.eval()
+        val_totals = dict.fromkeys(loss_keys, 0.0)
+        with torch.no_grad():
+            for _ in range(train_cfg.val_batches):
+                batch = sample_val_batch(train_cfg.batch_size)
+                losses = _loss_from_batch(world_model, batch, target_device)
+                for key in loss_keys:
+                    val_totals[key] += float(losses[key].detach().item())
+
+        val_means = {key: val_totals[key] / float(train_cfg.val_batches) for key in loss_keys}
+        for key in loss_keys:
+            history[f"val_{key}"].append(val_means[key])
+
+        if math.isfinite(val_means["wm_total"]) and val_means["wm_total"] < best_wm_val:
+            best_wm_val = val_means["wm_total"]
+            best_wm_states = {name: _snapshot_state_dict(mod) for name, mod in wm_modules.items()}
+            epochs_without_improve = 0
+        else:
+            epochs_without_improve += 1
+
+        if (
+            anchor is not None
+            and math.isfinite(val_means["state_delta_loss"])
+            and val_means["state_delta_loss"] < best_anchor_val
+        ):
+            best_anchor_val = val_means["state_delta_loss"]
+            best_anchor_state = _snapshot_state_dict(anchor)
+
+        if epochs_without_improve >= train_cfg.patience:
+            break
+
+    if best_wm_states is not None:
+        for name, mod in wm_modules.items():
+            mod.load_state_dict({k: v.to(target_device) for k, v in best_wm_states[name].items()})
+    if anchor is not None and best_anchor_state is not None:
+        anchor.load_state_dict({k: v.to(target_device) for k, v in best_anchor_state.items()})
+
+    world_model.eval()
+    return history
+
+
+def save_checkpoint(world_model: ValueEnsemble, path: str | Path) -> Path:
+    """Save ValueEnsemble architecture metadata and CPU state dict safely."""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "state_dim": world_model.state_dim,
+        "action_dim": world_model.action_dim,
+        "desc_dim": world_model.desc_dim,
+        "aux_dim": world_model.aux_dim,
+        "config": asdict(world_model.config),
+        "state_dict": _snapshot_state_dict(world_model),
+    }
+    torch.save(payload, target)
+    return target
+
+
+def load_checkpoint(path: str | Path, device: torch.device) -> ValueEnsemble:
+    """Load a saved ValueEnsemble checkpoint onto the requested device."""
+    target_device = torch.device(device)
+    payload = torch.load(Path(path), map_location=target_device, weights_only=True)
+    cfg = WorldModelConfig(**payload["config"])
+    model = ValueEnsemble(
+        state_dim=int(payload["state_dim"]),
+        action_dim=int(payload["action_dim"]),
+        desc_dim=int(payload["desc_dim"]),
+        aux_dim=int(payload["aux_dim"]),
+        config=cfg,
+    )
+    model.load_state_dict(payload["state_dict"])
+    model.to(target_device)
+    model.eval()
+    return model

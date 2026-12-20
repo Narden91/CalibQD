@@ -1,0 +1,79 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "calibqd"
+version = "0.1.0"
+description = "Conformal value-predictive quality-diversity repertoires for fast-slow sequential control."
+readme = "README.md"
+license = { file = "LICENSE" }
+authors = [{ name = "Emanuele" }]
+requires-python = ">=3.12"
+keywords = [
+    "reinforcement-learning",
+    "quality-diversity",
+    "conformal-prediction",
+    "world-models",
+    "mppi",
+    "cma-mae",
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = [
+    "numpy>=1.26.0",
+    "torch>=2.5.0",
+    "ribs>=0.12.2",
+]
+
+[project.optional-dependencies]
+mujoco = [
+    "minari[hf,hdf5]>=0.6.0",
+    "gymnasium>=1.4.0",
+    "gymnasium-robotics>=1.4.3",
+    "mujoco>=4.2.0",
+]
+dev = [
+    "pytest>=8.0.0",
+    "ruff>=0.8.0",
+]
+
+[project.scripts]
+calibqd = "calibqd.cli:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+calibqd = ["py.typed"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q --tb=short"
+
+[tool.ruff]
+target-version = "py312"
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM", "C4", "PT", "RUF"]
+ignore = ["E501"]
+
+[[tool.uv.index]]
+name = "pytorch-cu130"
+url = "https://download.pytorch.org/whl/cu130"
+explicit = true
+
+[tool.uv.sources]
+torch = [
+    { index = "pytorch-cu130", marker = "sys_platform == 'win32'" },
+]

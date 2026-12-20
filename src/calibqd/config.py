@@ -1,0 +1,215 @@
+"""Typed immutable configuration dataclasses for CalibQD runs."""
+
+from __future__ import annotations
+
+import json
+import math
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any
+
+
+@dataclass(frozen=True)
+class WorldModelConfig:
+    latent_dim: int = 64
+    hidden_dim: int = 256
+    ensemble_size: int = 8
+    horizon: int = 25
+    online_window: int = 5
+    gamma: float = 0.99
+    aux_loss_weight: float = 0.2
+    consistency_loss_weight: float = 0.1
+    use_state_delta_anchor: bool = True
+
+    def __post_init__(self) -> None:
+        if self.latent_dim < 1 or self.hidden_dim < 1:
+            raise ValueError("latent_dim and hidden_dim must be >= 1.")
+        if self.ensemble_size < 2:
+            raise ValueError("ensemble_size must be >= 2 to estimate spread.")
+        if self.online_window < 1 or self.horizon < self.online_window:
+            raise ValueError("Require 1 <= online_window <= horizon.")
+        if not 0.0 < self.gamma <= 1.0:
+            raise ValueError("gamma must lie in (0, 1].")
+        if (
+            not math.isfinite(self.aux_loss_weight)
+            or self.aux_loss_weight < 0.0
+            or not math.isfinite(self.consistency_loss_weight)
+            or self.consistency_loss_weight < 0.0
+        ):
+            raise ValueError("aux_loss_weight and consistency_loss_weight must be finite and >= 0.")
+
+
+@dataclass(frozen=True)
+class ConformalConfig:
+    alpha: float = 0.10
+    num_strata: int = 4
+    fallback_strata: int = 3
+    min_stratum_episodes: int = 40
+    floor_quantile: float = 0.05
+    u_max_quantile: float = 0.95
+
+    def __post_init__(self) -> None:
+        if not 0.0 < self.alpha < 1.0:
+            raise ValueError("alpha must lie in (0, 1).")
+        if self.fallback_strata < 1 or self.num_strata < self.fallback_strata:
+            raise ValueError("Require 1 <= fallback_strata <= num_strata.")
+        if self.min_stratum_episodes < 1:
+            raise ValueError("min_stratum_episodes must be >= 1.")
+        if not 0.0 <= self.floor_quantile <= 1.0:
+            raise ValueError("floor_quantile must lie in [0, 1].")
+        if not 0.0 < self.u_max_quantile <= 1.0:
+            raise ValueError("u_max_quantile must lie in (0, 1].")
+
+
+@dataclass(frozen=True)
+class QDConfig:
+    grid_dims: tuple[int, ...] = (10, 10)
+    desc_ranges: tuple[tuple[float, float], ...] = ((0.0, 1.0), (0.0, 1.0))
+    beta_val: float = 1.5
+    beta_desc: float = 0.5
+    learning_rate: float = 0.05
+    sigma0: float = 0.2
+    batch_size: int = 32
+    num_emitters: int = 4
+    iterations: int = 150
+
+    def __post_init__(self) -> None:
+        if not self.grid_dims or len(self.grid_dims) != len(self.desc_ranges):
+            raise ValueError("grid_dims and desc_ranges must be non-empty with equal length.")
+        if any(dim < 1 for dim in self.grid_dims):
+            raise ValueError("All grid_dims entries must be >= 1.")
+        if any(not (math.isfinite(lo) and math.isfinite(hi) and lo < hi) for lo, hi in self.desc_ranges):
+            raise ValueError("Each desc_ranges pair must have finite bounds with lo < hi.")
+        if self.beta_val < 0.0 or self.beta_desc < 0.0:
+            raise ValueError("Uncertainty penalties must be non-negative.")
+        if self.learning_rate <= 0.0 or self.sigma0 <= 0.0:
+            raise ValueError("learning_rate and sigma0 must be positive.")
+        if self.batch_size < 1 or self.num_emitters < 1 or self.iterations < 1:
+            raise ValueError("batch_size, num_emitters, and iterations must be >= 1.")
+
+
+@dataclass(frozen=True)
+class AgentConfig:
+    gamma: float = 0.99
+    online_window: int = 5
+    ucb_beta_val: float = 1.5
+    ucb_kappa: float = 0.5
+    ucb_discount: float = 0.95
+    tau_oos_multiplier: float = 1.25
+    residual_buffer_size: int = 48
+    residual_min_steps: int = 10
+    ridge_lambda: float = 1e-2
+    mppi_horizon: int = 10
+    mppi_samples: int = 64
+    mppi_iterations: int = 4
+    mppi_temperature: float = 0.5
+    mppi_beta_uncertainty: float = 1.0
+    allow_niche_switch: bool = True
+    use_residual_adapter: bool = True
+    confirm_windows: int = 2
+
+    def __post_init__(self) -> None:
+        if not 0.0 < self.gamma <= 1.0:
+            raise ValueError("gamma must lie in (0, 1].")
+        if self.online_window < 1:
+            raise ValueError("online_window must be >= 1.")
+        if not 0.0 < self.ucb_discount <= 1.0:
+            raise ValueError("ucb_discount must lie in (0, 1].")
+        if self.tau_oos_multiplier <= 0.0:
+            raise ValueError("tau_oos_multiplier must be positive.")
+        if self.residual_min_steps < 1 or self.residual_buffer_size < self.residual_min_steps:
+            raise ValueError("Require 1 <= residual_min_steps <= residual_buffer_size.")
+        if self.mppi_horizon < 1 or self.mppi_samples < 1 or self.mppi_iterations < 1:
+            raise ValueError("mppi_horizon, mppi_samples, and mppi_iterations must be >= 1.")
+        if self.mppi_temperature <= 0.0 or self.ridge_lambda <= 0.0:
+            raise ValueError("mppi_temperature and ridge_lambda must be positive.")
+        if self.mppi_beta_uncertainty < 0.0:
+            raise ValueError("mppi_beta_uncertainty must be non-negative.")
+        if self.confirm_windows < 1:
+            raise ValueError("confirm_windows must be >= 1.")
+
+
+@dataclass(frozen=True)
+class TrainConfig:
+    batch_size: int = 128
+    epochs: int = 30
+    steps_per_epoch: int = 100
+    lr: float = 3e-4
+    weight_decay: float = 1e-4
+    grad_clip: float = 10.0
+    val_batches: int = 16
+    patience: int = 6
+    distill_epochs: int = 25
+    distill_steps_per_epoch: int = 80
+    distill_batch_size: int = 256
+    distill_lr: float = 1e-3
+    device: str = "auto"
+
+    def __post_init__(self) -> None:
+        if (
+            self.batch_size < 1
+            or self.epochs < 1
+            or self.steps_per_epoch < 1
+            or self.val_batches < 1
+            or self.patience < 1
+            or self.distill_epochs < 1
+            or self.distill_steps_per_epoch < 1
+            or self.distill_batch_size < 1
+        ):
+            raise ValueError("Training batch sizes, epochs, steps, val_batches, and patience must be >= 1.")
+        if self.lr <= 0.0 or self.distill_lr <= 0.0 or self.grad_clip <= 0.0:
+            raise ValueError("lr, distill_lr, and grad_clip must be positive.")
+        if self.weight_decay < 0.0:
+            raise ValueError("weight_decay must be non-negative.")
+
+
+@dataclass(frozen=True)
+class CalibQDConfig:
+    seed: int = 42
+    world_model: WorldModelConfig = field(default_factory=WorldModelConfig)
+    conformal: ConformalConfig = field(default_factory=ConformalConfig)
+    qd: QDConfig = field(default_factory=QDConfig)
+    agent: AgentConfig = field(default_factory=AgentConfig)
+    train: TrainConfig = field(default_factory=TrainConfig)
+
+    def __post_init__(self) -> None:
+        if not math.isclose(self.world_model.gamma, self.agent.gamma, rel_tol=1e-9, abs_tol=1e-12):
+            raise ValueError(
+                f"world_model.gamma ({self.world_model.gamma}) must match "
+                f"agent.gamma ({self.agent.gamma})."
+            )
+        if self.world_model.online_window != self.agent.online_window:
+            raise ValueError(
+                f"world_model.online_window ({self.world_model.online_window}) must match "
+                f"agent.online_window ({self.agent.online_window})."
+            )
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    def to_json(self, path: str | Path) -> Path:
+        target = Path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(json.dumps(self.to_dict(), indent=2) + "\n", encoding="utf-8")
+        return target
+
+    @classmethod
+    def from_json(cls, path: str | Path) -> CalibQDConfig:
+        raw = json.loads(Path(path).read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            raise ValueError("Config JSON root must be an object.")
+        qd_raw = dict(raw.get("qd", {}))
+        if "grid_dims" in qd_raw:
+            qd_raw["grid_dims"] = tuple(int(v) for v in qd_raw["grid_dims"])
+        if "desc_ranges" in qd_raw:
+            qd_raw["desc_ranges"] = tuple(
+                (float(lo), float(hi)) for lo, hi in qd_raw["desc_ranges"]
+            )
+        return cls(
+            seed=int(raw.get("seed", 42)),
+            world_model=WorldModelConfig(**raw.get("world_model", {})),
+            conformal=ConformalConfig(**raw.get("conformal", {})),
+            qd=QDConfig(**qd_raw),
+            agent=AgentConfig(**raw.get("agent", {})),
+            train=TrainConfig(**raw.get("train", {})),
+        )
