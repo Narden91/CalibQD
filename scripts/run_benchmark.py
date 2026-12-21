@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
@@ -95,6 +96,10 @@ def run_single_seed(
         cal_frac=float(splits_cfg.get("cal_frac", 0.15)),
         seed=seed,
     )
+    if len(split.train) < 2:
+        raise ValueError(
+            f"split.train must contain at least 2 episodes to carve wm_val and wm_train, got {len(split.train)}."
+        )
 
     rng = np.random.default_rng(seed)
     n_val = max(1, round(0.10 * len(split.train)))
@@ -258,6 +263,24 @@ def aggregate_seed_runs(seed_runs: list[dict[str, Any]]) -> dict[str, Any]:
     return summary
 
 
+def _sanitize_json(obj: Any) -> Any:
+    """Recursively convert non-finite floats to None for strict JSON serialization."""
+    if isinstance(obj, bool):
+        return obj
+    if isinstance(obj, (float, np.floating)):
+        val = float(obj)
+        return None if not math.isfinite(val) else val
+    if isinstance(obj, np.integer):
+        return int(obj)
+    if isinstance(obj, np.bool_):
+        return bool(obj)
+    if isinstance(obj, Mapping):
+        return {k: _sanitize_json(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_sanitize_json(v) for v in obj]
+    return obj
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run multi-seed CalibQD benchmark experiments.")
     parser.add_argument("--config", type=Path, default=Path("configs/walker2d_validation.json"))
@@ -287,7 +310,7 @@ def main(argv: list[str] | None = None) -> int:
         "cli_args": {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()},
     }
     (out_dir / "effective_config.json").write_text(
-        json.dumps(effective_meta, indent=2) + "\n", encoding="utf-8"
+        json.dumps(_sanitize_json(effective_meta), indent=2, allow_nan=False) + "\n", encoding="utf-8"
     )
 
     runs = [
@@ -299,8 +322,10 @@ def main(argv: list[str] | None = None) -> int:
     ]
     aggregated = aggregate_seed_runs(runs)
     payload = {"task": args.task, "seeds": args.seeds, "aggregated": aggregated, "seed_runs": runs}
-    (out_dir / "results.json").write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-    print(json.dumps({"task": args.task, "output": str(out_dir / "results.json")}, indent=2))
+    (out_dir / "results.json").write_text(
+        json.dumps(_sanitize_json(payload), indent=2, allow_nan=False) + "\n", encoding="utf-8"
+    )
+    print(json.dumps({"task": args.task, "output": str(out_dir / "results.json")}, indent=2, allow_nan=False))
     return 0
 
 

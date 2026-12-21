@@ -36,8 +36,13 @@ class PolicySpec:
     def __post_init__(self) -> None:
         if self.latent_dim < 1 or self.hidden_dim < 1 or self.action_dim < 1:
             raise ValueError("PolicySpec dimensions must all be >= 1.")
-        if self.action_scale <= 0.0 or self.residual_scale <= 0.0:
-            raise ValueError("action_scale and residual_scale must be positive.")
+        if (
+            not math.isfinite(self.action_scale)
+            or self.action_scale <= 0.0
+            or not math.isfinite(self.residual_scale)
+            or self.residual_scale <= 0.0
+        ):
+            raise ValueError("action_scale and residual_scale must be finite and positive.")
 
     @property
     def param_dim(self) -> int:
@@ -92,7 +97,17 @@ def batched_policy_actions(
     hidden = torch.tanh(torch.bmm(z, w1) + b1)
     delta = torch.tanh(torch.bmm(hidden, w2) + b2)
     if base_policy is not None:
-        base_act = base_policy(z.reshape(-1, d_z)).reshape(p_count, z.shape[1], d_a)
+        bp_param = next(base_policy.parameters(), None)
+        if bp_param is None:
+            bp_param = next(base_policy.buffers(), None)
+        z_flat = z.reshape(-1, d_z)
+        if bp_param is not None and (bp_param.device != z.device or bp_param.dtype != z.dtype):
+            base_act = base_policy(
+                z_flat.to(device=bp_param.device, dtype=bp_param.dtype)
+            ).to(device=z.device, dtype=z.dtype)
+        else:
+            base_act = base_policy(z_flat).to(device=z.device, dtype=z.dtype)
+        base_act = base_act.reshape(p_count, z.shape[1], d_a)
         actions = torch.clamp(
             base_act + delta * (spec.residual_scale * spec.action_scale),
             -spec.action_scale,
@@ -149,13 +164,15 @@ def score_lcb(
         raise ValueError(f"desc_spread must be 1D or 2D; got shape {sigma_b.shape}")
     if not (returns.size == u_ret.size == desc_l1.size):
         raise ValueError("mean_returns, cal_return_uncertainty, and desc_spread sizes must match.")
-    return returns - beta_val * u_ret - beta_desc * desc_l1
+    val_penalty = np.where(np.isnan(u_ret), np.nan, 0.0) if beta_val == 0.0 else beta_val * u_ret
+    desc_penalty = np.where(np.isnan(desc_l1), np.nan, 0.0) if beta_desc == 0.0 else beta_desc * desc_l1
+    return returns - val_penalty - desc_penalty
 
 
 def filter_admissible(cal_return_uncertainty: ArrayLike, u_max: float) -> NDArray[np.bool_]:
     """Return boolean mask of candidates inside the offline calibration trust limit u_max."""
     u_ret = np.asarray(cal_return_uncertainty, dtype=np.float64).reshape(-1)
-    return np.isfinite(u_ret) & (u_ret <= u_max)
+    return (np.isfinite(u_ret) | (u_ret == math.inf)) & (u_ret <= u_max)
 
 
 class _SafeEvolutionStrategyEmitter(EvolutionStrategyEmitter):
@@ -195,11 +212,14 @@ class UncertaintyCMAMAE:
     ) -> None:
         if solution_dim < 1:
             raise ValueError("solution_dim must be >= 1.")
+        u_max_f = float(u_max)
+        if math.isnan(u_max_f) or u_max_f <= 0.0:
+            raise ValueError(f"u_max must be > 0 (or math.inf); got {u_max!r}.")
         if not np.isfinite(threshold_min):
             raise ValueError("threshold_min must be finite for CMA-MAE threshold annealing.")
 
         self.solution_dim = solution_dim
-        self.u_max = float(u_max)
+        self.u_max = u_max_f
         self.config = config or QDConfig()
         self.threshold_min = float(threshold_min)
         # LM-MA-ES scales O(d) and requires solution_dim > 2 * batch_size for csigma < 1;
@@ -276,7 +296,19 @@ class UncertaintyCMAMAE:
             beta_val=self.config.beta_val,
             beta_desc=self.config.beta_desc,
         )
-        admissible = filter_admissible(cal_return_uncertainty, self.u_max)
+        measures = np.asarray(descriptors, dtype=np.float64)
+        expected_desc_shape = (lcb.size, len(self.config.grid_dims))
+        if measures.ndim != 2 or measures.shape != expected_desc_shape:
+            raise ValueError(
+                f"descriptors must have shape {expected_desc_shape}; got {measures.shape}."
+            )
+
+        measures_finite = np.all(np.isfinite(measures), axis=-1)
+        admissible = (
+            filter_admissible(cal_return_uncertainty, self.u_max)
+            & np.isfinite(lcb)
+            & measures_finite
+        )
         # Keep rejected scores strictly below threshold_min (preventing admission/threshold updates)
         # while ranking smaller uncertainty violations higher so ES steers back into u_max support.
         u_arr = np.asarray(cal_return_uncertainty, dtype=np.float64).reshape(-1)
@@ -287,9 +319,9 @@ class UncertaintyCMAMAE:
             u_excess = np.where(finite_u, 0.0, 1e6)
         rejected_scores = self.threshold_min - 1.0 - np.log1p(u_excess)
         filtered_objectives = np.where(admissible, lcb, rejected_scores)
+        safe_measures = np.where(np.isfinite(measures), measures, 0.0)
 
-        measures = np.asarray(descriptors, dtype=np.float64)
-        self.scheduler.tell(filtered_objectives, measures)
+        self.scheduler.tell(filtered_objectives, safe_measures)
 
         stats = self.result_archive.stats
         admitted_count = int(np.sum(admissible))
@@ -335,18 +367,18 @@ def _rollout_candidates_in_world_model(
     start_s = start_states.detach()
     if start_s.ndim == 1:
         start_s = start_s.unsqueeze(0)
-    if start_s.ndim != 2 or start_s.shape[1] != world_model.state_dim:
+    if start_s.ndim != 2 or start_s.shape[0] < 1 or start_s.shape[1] != world_model.state_dim:
         raise ValueError(
-            f"start_states must have shape [B, {world_model.state_dim}]; got {tuple(start_s.shape)}"
+            f"start_states must have shape [B, {world_model.state_dim}] with B >= 1; got {tuple(start_s.shape)}"
         )
 
     wm_param = next(world_model.parameters())
     device, dtype = wm_param.device, wm_param.dtype
     start_s = start_s.to(device=device, dtype=dtype)
     params = torch.as_tensor(solutions, device=device, dtype=dtype)
-    if params.ndim != 2 or params.shape[1] != policy_spec.param_dim:
+    if params.ndim != 2 or params.shape[0] < 1 or params.shape[1] != policy_spec.param_dim:
         raise ValueError(
-            f"solutions must have shape [P, {policy_spec.param_dim}]; got {tuple(params.shape)}"
+            f"solutions must have shape [P, {policy_spec.param_dim}] with P >= 1; got {tuple(params.shape)}"
         )
 
     p_count = params.shape[0]

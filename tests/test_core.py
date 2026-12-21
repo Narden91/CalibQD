@@ -2,26 +2,49 @@
 
 from __future__ import annotations
 
+import math
+
 import numpy as np
 import pytest
 import torch
 
 from calibqd import (
     AgentConfig,
+    AlwaysOnMPCBaseline,
+    BaseBCPolicy,
+    CalibQDConfig,
     ConformalConfig,
     DualProcessAgent,
+    DynamicsPerturbation,
     Episode,
     FastHorizonSampler,
     LatentActor,
     MondrianEnsembleCalibrator,
+    MultiPolicyRouterBaseline,
+    PolicySpec,
     QDConfig,
     ResidualDynamicsAdapter,
+    SingleElitePolicyAgent,
+    TrainConfig,
+    UnadaptedOOSMPPIBaseline,
     UncertaintyCMAMAE,
     ValueEnsemble,
     WorldModelConfig,
+    batched_policy_actions,
     compute_mc_returns,
+    distill_archive,
+    evaluate_candidates_in_world_model,
+    evaluate_policies_imagined_return,
+    evolve_repertoire,
+    get_tensor_descriptor_fn,
     sample_calibration_slices,
+    sample_initial_states,
+    sample_uniform_state_actions,
+    sample_uniform_states,
     score_lcb,
+    select_ucb_index,
+    single_policy_action,
+    train_base_bc_policy,
 )
 
 
@@ -251,3 +274,332 @@ def test_calibration_slices_and_sampler_respect_custom_gamma() -> None:
     sampler = FastHorizonSampler([ep], horizon=length, device=torch.device("cpu"), seed=0, gamma=gamma)
     batch = sampler.sample(2)
     assert np.isclose(float(batch["mc_returns"][0, -1].item()), expected_tail, atol=1e-4)
+
+
+def test_controllers_dtype_device_and_residual_adapter_shapes() -> None:
+    torch.manual_seed(21)
+    state_dim, action_dim, desc_dim, latent_dim = 4, 2, 2, 8
+    wm = ValueEnsemble(
+        state_dim=state_dim,
+        action_dim=action_dim,
+        desc_dim=desc_dim,
+        config=WorldModelConfig(
+            latent_dim=latent_dim,
+            hidden_dim=16,
+            ensemble_size=2,
+            horizon=3,
+            online_window=2,
+            use_state_delta_anchor=True,
+        ),
+    )
+    cal = MondrianEnsembleCalibrator(ConformalConfig(alpha=0.10, num_strata=4, min_stratum_episodes=40))
+    rng = np.random.default_rng(21)
+    p = rng.uniform(0.0, 5.0, size=160)
+    cal.fit_horizon(2, p, p + rng.normal(0.0, 0.1, size=160), np.full(160, 0.1))
+
+    spec = PolicySpec(latent_dim=latent_dim, hidden_dim=4, action_dim=action_dim, residual_scale=0.5)
+    base_policy = BaseBCPolicy(latent_dim=latent_dim, action_dim=action_dim, hidden_dim=16).to(dtype=torch.float64)
+    actor = LatentActor(
+        latent_dim=latent_dim, desc_dim=desc_dim, action_dim=action_dim, hidden_dim=16, base_policy=base_policy
+    ).to(dtype=torch.float64)
+
+    descs = torch.tensor([[0.2, 0.2], [0.8, 0.8]], dtype=torch.float32)
+    sols = torch.zeros((2, spec.param_dim), dtype=torch.float32)
+    agent_cfg = AgentConfig(online_window=2, mppi_horizon=2, mppi_samples=6, mppi_iterations=2)
+
+    controllers = [
+        DualProcessAgent(actor, wm, cal, descs, agent_cfg, uncertainty_source="max"),
+        AlwaysOnMPCBaseline(wm, descs[0], agent_cfg, adapt_residual=True),
+        SingleElitePolicyAgent(wm, sols[0], spec, niche_index=0, base_policy=base_policy),
+        MultiPolicyRouterBaseline(wm, sols, descs, spec, cal, agent_cfg, allow_system2=True, base_policy=base_policy),
+    ]
+    s64 = torch.zeros(state_dim, dtype=torch.float64)
+    a64 = torch.zeros(action_dim, dtype=torch.float64)
+    ns64 = torch.ones(state_dim, dtype=torch.float64) * 0.1
+    for ctrl in controllers:
+        ctrl.reset_episode()
+        act, _ = ctrl.act(s64)
+        assert act.shape == (action_dim,)
+        assert torch.all(torch.isfinite(act))
+        ctrl.observe_transition(s64, a64, 1.0, ns64)
+        assert next(actor.parameters()).dtype == torch.float64
+        assert next(base_policy.parameters()).dtype == torch.float64
+
+    # Check batched_policy_actions / single_policy_action dtype & empty-batch rollout guards.
+    z32 = torch.zeros((2, latent_dim), dtype=torch.float32)
+    assert batched_policy_actions(sols, z32, spec, base_policy=base_policy).shape == (2, action_dim)
+    assert single_policy_action(sols[0], z32[:1], spec, base_policy=base_policy).shape == (1, action_dim)
+    assert next(base_policy.parameters()).dtype == torch.float64
+    empty_act = batched_policy_actions(torch.empty((0, spec.param_dim)), torch.empty((0, latent_dim)), spec)
+    assert empty_act.shape == (0, action_dim)
+    with pytest.raises(ValueError, match="start_states"):
+        evaluate_candidates_in_world_model(
+            wm, cal, sols.numpy(), torch.empty((0, state_dim)), spec, horizon=2, descriptor_fn=lambda s, a: s[..., :2]
+        )
+    with pytest.raises(ValueError, match="solutions"):
+        evaluate_policies_imagined_return(
+            wm, np.empty((0, spec.param_dim)), torch.zeros((1, state_dim)), spec, horizon=2, descriptor_fn=lambda s, a: s[..., :2]
+        )
+
+    if torch.cuda.is_available():
+        wm_cuda = ValueEnsemble(
+            state_dim=state_dim,
+            action_dim=action_dim,
+            desc_dim=desc_dim,
+            config=WorldModelConfig(
+                latent_dim=latent_dim,
+                hidden_dim=16,
+                ensemble_size=2,
+                horizon=3,
+                online_window=2,
+                use_state_delta_anchor=True,
+            ),
+        ).cuda()
+        for ctrl in (
+            DualProcessAgent(actor, wm_cuda, cal, descs, agent_cfg, uncertainty_source="max"),
+            AlwaysOnMPCBaseline(wm_cuda, descs[0], agent_cfg, adapt_residual=True),
+            SingleElitePolicyAgent(wm_cuda, sols[0], spec, base_policy=base_policy),
+            MultiPolicyRouterBaseline(wm_cuda, sols, descs, spec, cal, agent_cfg, allow_system2=True, base_policy=base_policy),
+        ):
+            act, _ = ctrl.act(s64)
+            assert act.device.type == "cuda"
+            assert act.shape == (action_dim,)
+            assert torch.all(torch.isfinite(act))
+            ctrl.observe_transition(s64, a64, 1.0, ns64)
+            assert next(actor.parameters()).device.type == "cpu"
+            assert next(base_policy.parameters()).device.type == "cpu"
+
+    # ResidualDynamicsAdapter: 1D, 2D, 3D inputs and wrong-dim add() ValueError.
+    adapter = ResidualDynamicsAdapter(state_dim=state_dim, action_dim=action_dim, buffer_size=16, min_steps=4)
+    for _ in range(5):
+        adapter.add(torch.randn(state_dim), torch.randn(action_dim), torch.randn(state_dim) * 0.05)
+    assert adapter.fit()
+    assert adapter.predict_correction(torch.zeros(state_dim), torch.zeros(action_dim)).shape == (state_dim,)
+    assert adapter.predict_correction(torch.zeros(4, state_dim), torch.zeros(4, action_dim)).shape == (4, state_dim)
+    corr_3d = adapter.predict_correction(torch.zeros(2, 3, state_dim), torch.zeros(2, 3, action_dim))
+    assert corr_3d.shape == (2, 3, state_dim)
+    assert torch.all(torch.isfinite(corr_3d))
+    with pytest.raises(ValueError, match="elements"):
+        adapter.add(torch.zeros(state_dim + 1), torch.zeros(action_dim), torch.zeros(state_dim))
+    with pytest.raises(ValueError, match="elements"):
+        adapter.add(torch.zeros(state_dim), torch.zeros(action_dim + 1), torch.zeros(state_dim))
+
+
+def test_uncertainty_cma_mae_and_config_nonfinite_validation(tmp_path) -> None:
+    cfg = QDConfig(grid_dims=(4, 4), desc_ranges=((0.0, 1.0), (0.0, 1.0)), batch_size=6, num_emitters=1)
+    qd = UncertaintyCMAMAE(solution_dim=4, u_max=1.0, config=cfg, threshold_min=-10.0, seed=5)
+    sols = qd.ask()
+    n = sols.shape[0]
+    assert n >= 4
+
+    mean_returns = np.full(n, 5.0, dtype=np.float64)
+    cal_u = np.full(n, 0.5, dtype=np.float64)
+    desc_spread = np.full((n, 2), 0.1, dtype=np.float64)
+    descriptors = np.column_stack([np.linspace(0.2, 0.8, n), np.linspace(0.2, 0.8, n)])
+
+    # Inject NaN/Inf across each input on candidates with cal_u <= u_max.
+    mean_returns[0] = np.nan
+    desc_spread[1, 0] = np.inf
+    descriptors[2, 1] = np.nan
+
+    summary = qd.tell_scored(mean_returns, descriptors, cal_u, desc_spread)
+    assert summary.rejected_by_umax == 3
+    assert summary.admitted_candidates == n - 3
+    assert np.all(np.isfinite(qd.ask()))
+
+    for bad_ctor in (
+        lambda: QDConfig(beta_val=float("nan")),
+        lambda: QDConfig(learning_rate=float("inf")),
+        lambda: AgentConfig(tau_oos_multiplier=float("nan")),
+        lambda: AgentConfig(ucb_beta_val=float("nan")),
+        lambda: TrainConfig(lr=float("nan")),
+        lambda: PolicySpec(8, 4, 2, action_scale=float("nan")),
+        lambda: DynamicsPerturbation("bad", mass_scale=float("nan")),
+    ):
+        with pytest.raises(ValueError):
+            bad_ctor()
+
+    for bad_json in ('{"qd": {"beta_val": NaN}}', '{"qd": null}', '{"seed": true}'):
+        p = tmp_path / "bad_cfg.json"
+        p.write_text(bad_json, encoding="utf-8")
+        with pytest.raises(ValueError):
+            CalibQDConfig.from_json(p)
+
+
+def test_upfront_contracts_and_online_nonfinite_guards() -> None:
+    rng = np.random.default_rng(31)
+    with pytest.raises(ValueError, match="non-empty"):
+        sample_uniform_states([], 4, rng)
+    with pytest.raises(ValueError, match="non-empty"):
+        sample_uniform_state_actions([], 4, rng)
+    with pytest.raises(ValueError, match="non-empty"):
+        sample_initial_states([], 4, rng)
+
+    ep = Episode(
+        states=np.zeros((6, 4), dtype=np.float32),
+        actions=np.zeros((6, 2), dtype=np.float32),
+        rewards=np.ones(6, dtype=np.float32),
+        next_states=np.zeros((6, 4), dtype=np.float32),
+        dones=np.array([False] * 5 + [True], dtype=bool),
+        mc_returns=compute_mc_returns(np.ones(6, dtype=np.float32), gamma=0.99),
+        descriptor=np.array([0.5, 0.5], dtype=np.float32),
+        aux_targets=np.zeros((6, 2), dtype=np.float32),
+        episode_id="ep_contract",
+    )
+    with pytest.raises(ValueError, match="max_states"):
+        sample_uniform_states([ep], 0, rng)
+
+    wm = ValueEnsemble(
+        state_dim=4,
+        action_dim=2,
+        desc_dim=2,
+        aux_dim=2,
+        config=WorldModelConfig(
+            latent_dim=8,
+            hidden_dim=16,
+            ensemble_size=2,
+            horizon=3,
+            online_window=2,
+            use_state_delta_anchor=False,
+        ),
+    )
+    with pytest.raises(ValueError, match="states must have shape"):
+        wm.compute_loss(
+            torch.zeros(2, 3, 4),
+            torch.zeros(2, 3, 2),
+            torch.zeros(2, 3),
+            torch.zeros(2, 3),
+            torch.zeros(2, 3, 2),
+            torch.zeros(2, 2),
+        )
+    with pytest.raises(ValueError, match="rewards must have shape"):
+        wm.compute_loss(
+            torch.zeros(2, 4, 4),
+            torch.zeros(2, 3, 2),
+            torch.zeros(2, 2),
+            torch.zeros(2, 3),
+            torch.zeros(2, 3, 2),
+            torch.zeros(2, 2),
+        )
+    with pytest.raises(ValueError, match="states must have shape"):
+        train_base_bc_policy(wm, torch.empty((0, 4)), torch.empty((0, 2)))
+    with pytest.raises(ValueError, match="actions must have shape"):
+        train_base_bc_policy(wm, torch.zeros((4, 4)), torch.zeros((3, 2)))
+
+    spec = PolicySpec(latent_dim=8, hidden_dim=4, action_dim=2)
+    actor64 = LatentActor(latent_dim=8, desc_dim=2, action_dim=2, hidden_dim=16).to(dtype=torch.float64)
+    sols = np.zeros((2, spec.param_dim), dtype=np.float32)
+    descs_np = np.array([[0.2, 0.2], [0.8, 0.8]], dtype=np.float32)
+    distill_hist = distill_archive(
+        actor64,
+        wm,
+        sols,
+        descs_np,
+        torch.zeros((8, 4), dtype=torch.float32),
+        spec,
+        TrainConfig(distill_epochs=1, distill_steps_per_epoch=2, distill_batch_size=4),
+        seed=1,
+    )
+    assert np.all(np.isfinite(distill_hist["val_mse"]))
+    with pytest.raises(ValueError, match="elite_solutions"):
+        distill_archive(actor64, wm, np.zeros((2, spec.param_dim + 1)), descs_np, torch.zeros((4, 4)), spec, TrainConfig())
+    with pytest.raises(ValueError, match="elite_descriptors"):
+        distill_archive(actor64, wm, sols, np.zeros((2, 3)), torch.zeros((4, 4)), spec, TrainConfig())
+    with pytest.raises(ValueError, match="states must have shape"):
+        distill_archive(actor64, wm, sols, descs_np, torch.zeros((4, 5)), spec, TrainConfig())
+
+    cal = MondrianEnsembleCalibrator(ConformalConfig(alpha=0.10, num_strata=4, min_stratum_episodes=40))
+    p = rng.uniform(0.0, 5.0, size=160)
+    cal.fit_horizon(2, p, p + rng.normal(0.0, 0.1, size=160), np.full(160, 0.1))
+    descs_t = torch.tensor(descs_np)
+    agent_cfg = AgentConfig(online_window=2, mppi_horizon=2, mppi_samples=4, mppi_iterations=1)
+
+    with pytest.raises(ValueError, match="state_delta_anchor"):
+        DualProcessAgent(actor64, wm, cal, descs_t, agent_cfg, uncertainty_source="max")
+    with pytest.raises(ValueError, match="state_delta_anchor"):
+        MultiPolicyRouterBaseline(wm, sols, descs_np, spec, cal, agent_cfg, uncertainty_source="state_delta")
+    with pytest.raises(ValueError, match="finite"):
+        DualProcessAgent(actor64, wm, cal, torch.tensor([[0.2, float("nan")]]), agent_cfg)
+    with pytest.raises(ValueError, match="finite"):
+        MultiPolicyRouterBaseline(wm, sols, np.array([[0.2, np.inf], [0.8, 0.8]]), spec, cal, agent_cfg)
+
+    # Non-finite guards in act() and observe_transition() including when residual_adapter is None.
+    unadapted = UnadaptedOOSMPPIBaseline(actor64, wm, cal, descs_t, agent_cfg)
+    router_no_s2 = MultiPolicyRouterBaseline(wm, sols, descs_np, spec, cal, agent_cfg, allow_system2=False)
+    always_on_no_adapt = AlwaysOnMPCBaseline(wm, descs_t[0], agent_cfg, adapt_residual=False)
+    assert always_on_no_adapt.residual_adapter is None and router_no_s2.residual_adapter is None
+    assert not unadapted._use_residual_adapter
+
+    s_ok = torch.zeros(4)
+    a_ok = torch.zeros(2)
+    s_nan = torch.tensor([0.0, float("nan"), 0.0, 0.0])
+    a_inf = torch.tensor([float("inf"), 0.0])
+    for ctrl in (
+        unadapted,
+        router_no_s2,
+        always_on_no_adapt,
+        SingleElitePolicyAgent(wm, sols[0], spec),
+    ):
+        with pytest.raises(ValueError, match="finite"):
+            ctrl.act(s_nan)
+        if not isinstance(ctrl, SingleElitePolicyAgent):
+            with pytest.raises(ValueError, match="finite"):
+                ctrl.observe_transition(s_ok, a_ok, float("nan"), s_ok)
+            with pytest.raises(ValueError, match="finite"):
+                ctrl.observe_transition(s_ok, a_inf, 1.0, s_ok)
+            with pytest.raises(ValueError, match="finite"):
+                ctrl.observe_transition(s_ok, a_ok, 1.0, s_nan)
+
+
+def test_zero_penalty_with_inf_uncertainty_and_nan_umax() -> None:
+    # Regression for 0.0 * inf -> NaN in score_lcb (breaking unpenalized=True with inf conformal scales).
+    lcb = score_lcb(
+        np.array([10.0, 20.0]),
+        np.array([math.inf, 0.5]),
+        np.array([[math.inf, 0.1], [0.1, 0.1]]),
+        beta_val=0.0,
+        beta_desc=0.0,
+    )
+    assert np.allclose(lcb, [10.0, 20.0])
+
+    wm = ValueEnsemble(
+        4,
+        2,
+        2,
+        config=WorldModelConfig(latent_dim=8, hidden_dim=16, ensemble_size=2, horizon=2, online_window=1),
+    )
+    cal = MondrianEnsembleCalibrator(
+        ConformalConfig(alpha=0.10, num_strata=1, fallback_strata=1, min_stratum_episodes=2)
+    )
+    cal.fit_horizon(2, np.array([1.0, 2.0]), np.array([1.5, 2.5]), np.array([0.1, 0.1]))
+    assert math.isinf(cal.get_table(2).scales[0])
+
+    spec = PolicySpec(latent_dim=8, hidden_dim=4, action_dim=2)
+    _, hist = evolve_repertoire(
+        wm,
+        cal,
+        torch.zeros((2, 4)),
+        spec,
+        get_tensor_descriptor_fn("walker2d"),
+        QDConfig(grid_dims=(4, 4), batch_size=6, num_emitters=1, iterations=2),
+        horizon=2,
+        seed=0,
+        unpenalized=True,
+        require_state_anchor=True,
+    )
+    assert hist["num_elites"] > 0
+
+    # Regression for 0.0 * inf -> NaN in select_ucb_index (argmax selecting inf-uncertainty option).
+    cfg = AgentConfig(online_window=2, ucb_beta_val=0.0, ucb_kappa=0.5)
+    idx, _ = select_ucb_index(
+        np.array([100.0, -50.0, 10.0]),
+        np.array([0.1, math.inf, 0.2]),
+        np.zeros(3, dtype=np.float64),
+        step=0,
+        config=cfg,
+        tau_oos=None,
+    )
+    assert idx == 0
+
+    with pytest.raises(ValueError, match="u_max"):
+        UncertaintyCMAMAE(solution_dim=4, u_max=float("nan"))

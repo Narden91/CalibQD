@@ -19,6 +19,33 @@ from calibqd.policy import LatentActor
 from calibqd.world_model import ValueEnsemble
 
 
+def _world_model_device_dtype(world_model: ValueEnsemble) -> tuple[torch.device, torch.dtype]:
+    wm_param = next(world_model.parameters(), None)
+    if wm_param is not None:
+        return wm_param.device, wm_param.dtype
+    wm_buf = next(world_model.buffers(), None)
+    if wm_buf is not None:
+        return wm_buf.device, wm_buf.dtype
+    return torch.device("cpu"), torch.float32
+
+
+def _align_flat_tensor(
+    tensor: Tensor,
+    expected_dim: int,
+    name: str,
+    device: torch.device,
+    dtype: torch.dtype,
+    *,
+    require_finite: bool = False,
+) -> Tensor:
+    flat = tensor.detach().reshape(-1)
+    if flat.numel() != expected_dim:
+        raise ValueError(f"{name} must have {expected_dim} elements; got {flat.numel()}.")
+    if require_finite and not torch.all(torch.isfinite(flat)):
+        raise ValueError(f"{name} must contain only finite values.")
+    return flat.to(device=device, dtype=dtype)
+
+
 @dataclass(frozen=True)
 class StepInfo:
     mode: str
@@ -66,6 +93,14 @@ class ResidualDynamicsAdapter:
         self._dirty = False
 
     def add(self, state: Tensor, action: Tensor, residual_delta: Tensor) -> None:
+        if state.numel() != self.state_dim:
+            raise ValueError(f"state must have {self.state_dim} elements; got {state.numel()}.")
+        if action.numel() != self.action_dim:
+            raise ValueError(f"action must have {self.action_dim} elements; got {action.numel()}.")
+        if residual_delta.numel() != self.state_dim:
+            raise ValueError(
+                f"residual_delta must have {self.state_dim} elements; got {residual_delta.numel()}."
+            )
         s = state.detach().reshape(-1).to(dtype=torch.float32)
         a = action.detach().reshape(-1).to(dtype=torch.float32)
         r = residual_delta.detach().reshape(-1).to(dtype=torch.float32)
@@ -83,9 +118,20 @@ class ResidualDynamicsAdapter:
             self._dirty = False
             return False
 
-        states = torch.stack([item[0] for item in self._buffer], dim=0)
-        actions = torch.stack([item[1] for item in self._buffer], dim=0)
-        targets = torch.stack([item[2] for item in self._buffer], dim=0)
+        target_device = self._buffer[0][0].device
+        if all(
+            item[0].device == target_device
+            and item[1].device == target_device
+            and item[2].device == target_device
+            for item in self._buffer
+        ):
+            states = torch.stack([item[0] for item in self._buffer], dim=0)
+            actions = torch.stack([item[1] for item in self._buffer], dim=0)
+            targets = torch.stack([item[2] for item in self._buffer], dim=0)
+        else:
+            states = torch.stack([item[0].to(device=target_device) for item in self._buffer], dim=0)
+            actions = torch.stack([item[1].to(device=target_device) for item in self._buffer], dim=0)
+            targets = torch.stack([item[2].to(device=target_device) for item in self._buffer], dim=0)
         ones = torch.ones((states.shape[0], 1), device=states.device, dtype=states.dtype)
         features = torch.cat([states, actions, ones], dim=-1)
 
@@ -111,23 +157,32 @@ class ResidualDynamicsAdapter:
         return True
 
     def predict_correction(self, state: Tensor, action: Tensor) -> Tensor:
+        if state.ndim < 1 or state.shape[-1] != self.state_dim:
+            raise ValueError(
+                f"state must have trailing dim {self.state_dim}; got shape {tuple(state.shape)}."
+            )
+        if action.ndim < 1 or action.shape[-1] != self.action_dim:
+            raise ValueError(
+                f"action must have trailing dim {self.action_dim}; got shape {tuple(action.shape)}."
+            )
+        if state.shape[:-1] != action.shape[:-1]:
+            raise ValueError(
+                f"state leading shape {tuple(state.shape[:-1])} != action leading shape {tuple(action.shape[:-1])}."
+            )
         if self._dirty:
             self.fit()
         if self._weights is None:
             return torch.zeros_like(state)
 
-        was_1d = state.ndim == 1
-        s = state.unsqueeze(0) if was_1d else state
-        a = action.unsqueeze(0) if action.ndim == 1 else action
-        ones = torch.ones((s.shape[0], 1), device=s.device, dtype=s.dtype)
-        features = torch.cat([s, a, ones], dim=-1)
-        weights = self._weights.to(device=s.device, dtype=s.dtype)
+        ones = torch.ones((*state.shape[:-1], 1), device=state.device, dtype=state.dtype)
+        features = torch.cat([state, action, ones], dim=-1)
+        weights = self._weights.to(device=state.device, dtype=state.dtype)
         delta = features @ weights
         if self._clip_min is not None and self._clip_max is not None:
             clip_min = self._clip_min.to(device=delta.device, dtype=delta.dtype)
             clip_max = self._clip_max.to(device=delta.device, dtype=delta.dtype)
             delta = torch.clamp(delta, min=clip_min, max=clip_max)
-        return delta.squeeze(0) if was_1d else delta
+        return delta
 
 
 @torch.no_grad()
@@ -138,15 +193,16 @@ def compute_state_delta_residual(
     next_state: Tensor,
 ) -> Tensor:
     """Compute (next_state - state) minus nominal detached state-delta prediction."""
-    s = state.detach().reshape(-1)
-    a = action.detach().reshape(-1)
-    ns = next_state.detach().reshape(-1)
+    wm_device, wm_dtype = _world_model_device_dtype(world_model)
+    s = _align_flat_tensor(state, world_model.state_dim, "state", wm_device, wm_dtype)
+    a = _align_flat_tensor(action, world_model.action_dim, "action", wm_device, wm_dtype)
+    ns = _align_flat_tensor(next_state, world_model.state_dim, "next_state", wm_device, wm_dtype)
     if world_model.state_delta_anchor is not None:
         anchor_param = next(world_model.state_delta_anchor.parameters())
         s_in = s.to(device=anchor_param.device, dtype=anchor_param.dtype).unsqueeze(0)
         a_in = a.to(device=anchor_param.device, dtype=anchor_param.dtype).unsqueeze(0)
         nom_delta, _ = world_model.state_delta_anchor.predict_stats(s_in, a_in)
-        nom_delta = nom_delta.squeeze(0).to(device=s.device, dtype=s.dtype)
+        nom_delta = nom_delta.squeeze(0).to(device=wm_device, dtype=wm_dtype)
     else:
         nom_delta = torch.zeros_like(s)
     return (ns - s) - nom_delta
@@ -165,15 +221,28 @@ def score_mppi_batch(
     beta_uncertainty: float | None = None,
 ) -> Tensor:
     """Score candidate MPPI action sequences [N, H, A] with K-head state-space dynamics uncertainty."""
-    beta = config.mppi_beta_uncertainty if beta_uncertainty is None else float(beta_uncertainty)
+    wm_device, wm_dtype = _world_model_device_dtype(world_model)
+    s = _align_flat_tensor(state, world_model.state_dim, "state", wm_device, wm_dtype)
+    if actions.ndim != 3 or actions.shape[0] < 1 or actions.shape[1] < 1 or actions.shape[2] != world_model.action_dim:
+        raise ValueError(
+            f"actions must have shape [N>=1, H>=1, {world_model.action_dim}]; got {tuple(actions.shape)}."
+        )
     samples, horizon, _ = actions.shape
+    if desc_batch.ndim != 2 or desc_batch.shape != (samples, world_model.desc_dim):
+        raise ValueError(
+            f"desc_batch must have shape [{samples}, {world_model.desc_dim}]; got {tuple(desc_batch.shape)}."
+        )
+    actions_aligned = actions.to(device=wm_device, dtype=wm_dtype)
+    desc_aligned = desc_batch.to(device=wm_device, dtype=wm_dtype)
+
+    beta = config.mppi_beta_uncertainty if beta_uncertainty is None else float(beta_uncertainty)
     if world_model.state_delta_anchor is not None:
         k = world_model.config.ensemble_size
-        cur_s_k = state.view(1, 1, -1).expand(k, samples, -1).clone()
-        head_returns = torch.zeros((k, samples), device=state.device, dtype=state.dtype)
+        cur_s_k = s.view(1, 1, -1).expand(k, samples, -1).clone()
+        head_returns = torch.zeros((k, samples), device=wm_device, dtype=wm_dtype)
         factor = 1.0
         for step in range(horizon):
-            act_t = actions[:, step, :]
+            act_t = actions_aligned[:, step, :]
             act_k = act_t.unsqueeze(0).expand(k, -1, -1)
             # Encode each head's own diverging state trajectory so MPPI cannot exploit mean collapse.
             z_k = world_model.encode(cur_s_k, detach=True)
@@ -189,14 +258,14 @@ def score_mppi_batch(
                 cur_s_k = cur_s_k + deltas_k
             factor *= config.gamma
         final_z_k = world_model.encode(cur_s_k, detach=True)
-        desc_k = desc_batch.unsqueeze(0).expand(k, -1, -1)
+        desc_k = desc_aligned.unsqueeze(0).expand(k, -1, -1)
         head_returns = head_returns + factor * world_model.predict_values_k(final_z_k, desc_k)
         mean_ret = head_returns.mean(dim=0)
         spread = head_returns.std(dim=0, unbiased=False)
         return mean_ret - beta * spread
 
     stats = world_model.rollout_return_stats(
-        state.unsqueeze(0).expand(samples, -1), actions, desc_batch, gamma=config.gamma
+        s.unsqueeze(0).expand(samples, -1), actions_aligned, desc_aligned, gamma=config.gamma
     )
     return stats.mean_return - beta * stats.value_spread
 
@@ -219,12 +288,13 @@ def run_mppi_plan(
     if not math.isfinite(scale) or scale <= 0.0:
         raise ValueError(f"action_scale must be finite and positive; got {action_scale}.")
 
-    s = state.detach().reshape(-1)
+    device, dtype = _world_model_device_dtype(world_model)
+    s = _align_flat_tensor(state, world_model.state_dim, "state", device, dtype)
+    d = _align_flat_tensor(descriptor, world_model.desc_dim, "descriptor", device, dtype)
     adapted = bool(residual_adapter.fit()) if (adapt_residual and residual_adapter is not None) else False
     horizon = config.mppi_horizon
     samples = config.mppi_samples
     act_dim = world_model.action_dim
-    device, dtype = s.device, s.dtype
 
     if init_mean is not None and init_mean.shape == (horizon, act_dim):
         mean = init_mean.to(device=device, dtype=dtype).clone()
@@ -234,7 +304,7 @@ def run_mppi_plan(
         std = torch.full((horizon, act_dim), 0.5 * scale, device=device, dtype=dtype)
     min_std = 0.05 * scale
     max_std = 1.0 * scale
-    desc_batch = descriptor.to(device=device, dtype=dtype).reshape(-1).unsqueeze(0).expand(samples, -1)
+    desc_batch = d.unsqueeze(0).expand(samples, -1)
 
     for _ in range(config.mppi_iterations):
         noise = torch.randn((samples, horizon, act_dim), device=device, dtype=dtype)
@@ -273,13 +343,22 @@ def compute_window_td_residual(
     uncertainty_source: str,
 ) -> tuple[float, float] | None:
     """Return (td_residual, calibrated_threshold) once online_window transitions are buffered."""
+    wm_device, wm_dtype = _world_model_device_dtype(world_model)
+    cur_s = _align_flat_tensor(current_state, world_model.state_dim, "current_state", wm_device, wm_dtype)
+    desc = _align_flat_tensor(descriptor, world_model.desc_dim, "descriptor", wm_device, wm_dtype).reshape(1, -1)
+
     w = config.online_window
     if len(window) < w:
         return None
 
-    start_state = window[0][0].unsqueeze(0)
-    actions = torch.stack([entry[1] for entry in window], dim=0).unsqueeze(0)
-    desc = descriptor.to(device=start_state.device, dtype=start_state.dtype).reshape(1, -1)
+    start_state = _align_flat_tensor(window[0][0], world_model.state_dim, "window[0][0]", wm_device, wm_dtype).unsqueeze(0)
+    actions = torch.stack(
+        [
+            _align_flat_tensor(entry[1], world_model.action_dim, "window_action", wm_device, wm_dtype)
+            for entry in window
+        ],
+        dim=0,
+    ).unsqueeze(0)
     stats = world_model.rollout_return_stats(start_state, actions, desc, gamma=config.gamma)
 
     g_obs = 0.0
@@ -288,7 +367,6 @@ def compute_window_td_residual(
         g_obs += discount * reward
         discount *= config.gamma
 
-    cur_s = current_state.detach().reshape(-1).to(device=start_state.device, dtype=start_state.dtype)
     v_now = float(world_model.mean_value(cur_s.unsqueeze(0), desc).item())
     pred_return = float(stats.mean_return.item())
     td_residual = abs(pred_return - (g_obs + discount * v_now))
@@ -309,23 +387,27 @@ def select_ucb_index(
     tau_oos: float | None = None,
 ) -> tuple[int, float]:
     """Select archive niche via discounted UCB, preferring in-support options when tau_oos is set."""
+    q_arr = np.asarray(q_values, dtype=np.float64)
+    u_arr = np.asarray(uncertainty, dtype=np.float64)
     ucb_counts *= config.ucb_discount
     log_term = math.log(step + 2.0)
+    penalty = np.where(np.isnan(u_arr), np.nan, 0.0) if config.ucb_beta_val == 0.0 else config.ucb_beta_val * u_arr
     ucb_scores = (
-        q_values
-        - config.ucb_beta_val * uncertainty
+        q_arr
+        - penalty
         + config.ucb_kappa * np.sqrt(log_term / (ucb_counts + 1.0))
     )
+    safe_scores = np.where(np.isnan(ucb_scores), -np.inf, ucb_scores)
     if tau_oos is not None:
-        in_support = np.flatnonzero(np.isfinite(uncertainty) & (uncertainty <= tau_oos))
+        in_support = np.flatnonzero(np.isfinite(u_arr) & (u_arr <= tau_oos))
         if in_support.size > 0:
-            best_idx = int(in_support[int(np.argmax(ucb_scores[in_support]))])
+            best_idx = int(in_support[int(np.argmax(safe_scores[in_support]))])
         else:
-            best_idx = int(np.argmax(ucb_scores))
+            best_idx = int(np.argmax(safe_scores))
     else:
-        best_idx = int(np.argmax(ucb_scores))
+        best_idx = int(np.argmax(safe_scores))
     ucb_counts[best_idx] += 1.0
-    return best_idx, float(np.min(uncertainty))
+    return best_idx, float(np.min(u_arr))
 
 
 class DualProcessAgent:
@@ -342,8 +424,30 @@ class DualProcessAgent:
     ) -> None:
         if archive_descriptors.ndim != 2 or archive_descriptors.shape[0] == 0:
             raise ValueError("archive_descriptors must have shape [num_niches, desc_dim].")
+        if archive_descriptors.shape[1] != world_model.desc_dim:
+            raise ValueError(
+                f"archive_descriptors width {archive_descriptors.shape[1]} != world_model.desc_dim={world_model.desc_dim}."
+            )
+        if not torch.all(torch.isfinite(archive_descriptors)):
+            raise ValueError("archive_descriptors must contain only finite values.")
+        if actor.latent_dim != world_model.config.latent_dim:
+            raise ValueError(
+                f"actor.latent_dim ({actor.latent_dim}) != world_model.config.latent_dim ({world_model.config.latent_dim})."
+            )
+        if actor.action_dim != world_model.action_dim:
+            raise ValueError(
+                f"actor.action_dim ({actor.action_dim}) != world_model.action_dim ({world_model.action_dim})."
+            )
+        if actor.desc_dim != world_model.desc_dim:
+            raise ValueError(
+                f"actor.desc_dim ({actor.desc_dim}) != world_model.desc_dim ({world_model.desc_dim})."
+            )
         if uncertainty_source not in {"value", "state_delta", "max"}:
             raise ValueError("uncertainty_source must be 'value', 'state_delta', or 'max'.")
+        if uncertainty_source in {"state_delta", "max"} and world_model.state_delta_anchor is None:
+            raise ValueError(
+                f"uncertainty_source={uncertainty_source!r} requires world_model.state_delta_anchor to be enabled."
+            )
 
         self.actor = actor
         self.world_model = world_model
@@ -386,10 +490,16 @@ class DualProcessAgent:
 
     def observe_transition(self, state: Tensor, action: Tensor, reward: float, next_state: Tensor) -> None:
         """Record one executed real transition into the TD window and ridge residual buffer."""
-        s = state.detach().reshape(-1)
-        a = action.detach().reshape(-1)
-        ns = next_state.detach().reshape(-1)
-        self._window.append((s, a, float(reward)))
+        reward_f = float(reward)
+        if not math.isfinite(reward_f):
+            raise ValueError(f"reward must be finite; got {reward}.")
+        wm_device, wm_dtype = _world_model_device_dtype(self.world_model)
+        s = _align_flat_tensor(state, self.world_model.state_dim, "state", wm_device, wm_dtype, require_finite=True)
+        a = _align_flat_tensor(action, self.world_model.action_dim, "action", wm_device, wm_dtype, require_finite=True)
+        ns = _align_flat_tensor(
+            next_state, self.world_model.state_dim, "next_state", wm_device, wm_dtype, require_finite=True
+        )
+        self._window.append((s, a, reward_f))
         self._steps_since_check += 1
 
         residual = compute_state_delta_residual(self.world_model, s, a, ns)
@@ -402,20 +512,36 @@ class DualProcessAgent:
             self.config.online_window, val_np, dyn_np, self.uncertainty_source
         )
 
+    def _call_actor(self, z: Tensor, desc: Tensor) -> Tensor:
+        wm_device, wm_dtype = _world_model_device_dtype(self.world_model)
+        actor_param = next(self.actor.parameters(), None)
+        if actor_param is not None:
+            a_device, a_dtype = actor_param.device, actor_param.dtype
+            act = self.actor(z.to(device=a_device, dtype=a_dtype), desc.to(device=a_device, dtype=a_dtype))
+        else:
+            act = self.actor(z, desc)
+        return act.to(device=wm_device, dtype=wm_dtype)
+
     def _system1_action(self, state: Tensor, niche_idx: int) -> Tensor:
-        desc = self.archive_descriptors[niche_idx].to(device=state.device, dtype=state.dtype)
-        z = self.world_model.encode(state.unsqueeze(0), detach=True)
-        return self.actor(z, desc.unsqueeze(0)).squeeze(0)
+        wm_device, wm_dtype = _world_model_device_dtype(self.world_model)
+        s = _align_flat_tensor(state, self.world_model.state_dim, "state", wm_device, wm_dtype)
+        desc = self.archive_descriptors[niche_idx].to(device=wm_device, dtype=wm_dtype)
+        z = self.world_model.encode(s.unsqueeze(0), detach=True)
+        return self._call_actor(z, desc.unsqueeze(0)).squeeze(0)
 
     @torch.no_grad()
     def compute_td_residual(self, current_state: Tensor) -> tuple[float, float] | None:
         """Return (r_t, calibrated_threshold) once w executed transitions are buffered."""
+        wm_device, wm_dtype = _world_model_device_dtype(self.world_model)
+        cur_s = _align_flat_tensor(
+            current_state, self.world_model.state_dim, "current_state", wm_device, wm_dtype
+        )
         return compute_window_td_residual(
             world_model=self.world_model,
             calibrator=self.calibrator,
             window=self._window,
             descriptor=self.archive_descriptors[self._active_niche],
-            current_state=current_state,
+            current_state=cur_s,
             config=self.config,
             uncertainty_source=self.uncertainty_source,
         )
@@ -423,23 +549,25 @@ class DualProcessAgent:
     @torch.no_grad()
     def select_niche_ucb(self, state: Tensor, tau_oos: float | None = None) -> tuple[int, float]:
         """Score all archive descriptors via w-step closed-loop rollouts of LatentActor."""
+        wm_device, wm_dtype = _world_model_device_dtype(self.world_model)
+        s = _align_flat_tensor(state, self.world_model.state_dim, "state", wm_device, wm_dtype)
         w = self.config.online_window
         num_niches = self.archive_descriptors.shape[0]
-        descs = self.archive_descriptors.to(device=state.device, dtype=state.dtype)
-        cur_z = self.world_model.encode(state.unsqueeze(0), detach=True).expand(num_niches, -1)
+        descs = self.archive_descriptors.to(device=wm_device, dtype=wm_dtype)
+        cur_z = self.world_model.encode(s.unsqueeze(0), detach=True).expand(num_niches, -1)
 
         actions_list: list[Tensor] = []
         for _ in range(w):
-            act = self.actor(cur_z, descs)
+            act = self._call_actor(cur_z, descs)
             actions_list.append(act)
             cur_z = self.world_model.step_canonical_latent(cur_z, act)
 
         actions = torch.stack(actions_list, dim=1)
         stats = self.world_model.rollout_return_stats(
-            state.unsqueeze(0).expand(num_niches, -1), actions, descs, gamma=self.config.gamma
+            s.unsqueeze(0).expand(num_niches, -1), actions, descs, gamma=self.config.gamma
         )
         raw_spread = self._select_raw_spread(stats.value_spread, stats.state_delta_spread)
-        q_np = stats.mean_return.cpu().numpy()
+        q_np = stats.mean_return.detach().cpu().numpy()
         u_cal = self.calibrator.scale(w, q_np, raw_spread)
         return select_ucb_index(q_np, u_cal, self._ucb_counts, self._step, self.config, tau_oos=tau_oos)
 
@@ -451,19 +579,22 @@ class DualProcessAgent:
         adapt_residual: bool | None = None,
     ) -> tuple[Tensor, bool]:
         """Run uncertainty-penalized MPPI warm-started from System 1 with optional ridge adaptation."""
+        wm_device, wm_dtype = _world_model_device_dtype(self.world_model)
+        s = _align_flat_tensor(state, self.world_model.state_dim, "state", wm_device, wm_dtype)
+        desc = _align_flat_tensor(descriptor, self.world_model.desc_dim, "descriptor", wm_device, wm_dtype)
         use_adapter = self._use_residual_adapter if adapt_residual is None else bool(adapt_residual)
-        desc_1 = descriptor.to(device=state.device, dtype=state.dtype).reshape(1, -1)
-        cur_z = self.world_model.encode(state.reshape(1, -1), detach=True)
+        desc_1 = desc.reshape(1, -1)
+        cur_z = self.world_model.encode(s.reshape(1, -1), detach=True)
         warm_actions: list[Tensor] = []
         for _ in range(self.config.mppi_horizon):
-            act = self.actor(cur_z, desc_1)
+            act = self._call_actor(cur_z, desc_1)
             warm_actions.append(act.squeeze(0))
             cur_z = self.world_model.step_canonical_latent(cur_z, act)
         init_mean = torch.stack(warm_actions, dim=0)
         return run_mppi_plan(
             world_model=self.world_model,
-            state=state,
-            descriptor=descriptor,
+            state=s,
+            descriptor=desc,
             config=self.config,
             residual_adapter=self.residual_adapter,
             adapt_residual=use_adapter,
@@ -476,9 +607,10 @@ class DualProcessAgent:
     def act(self, state: Tensor) -> tuple[Tensor, StepInfo]:
         """Select action via fast System 1, zero-search UCB niche switch, or RA-MPPI."""
         t0 = time.perf_counter()
+        wm_device, wm_dtype = _world_model_device_dtype(self.world_model)
+        s = _align_flat_tensor(state, self.world_model.state_dim, "state", wm_device, wm_dtype, require_finite=True)
         self._step += 1
-        s = state.detach().reshape(-1)
-        device, dtype = s.device, s.dtype
+        device, dtype = wm_device, wm_dtype
         w = self.config.online_window
         should_check = len(self._window) >= w and (self._steps_since_check >= w or self._in_alert)
         residual_check = self.compute_td_residual(s) if should_check else None

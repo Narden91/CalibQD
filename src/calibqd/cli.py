@@ -61,11 +61,12 @@ def _cmd_verify_config(config_path: str) -> int:
         return 1
     try:
         cfg = CalibQDConfig.from_json(path)
+        serialized = json.dumps(cfg.to_dict(), indent=2, allow_nan=False)
     except (OSError, json.JSONDecodeError, ValueError, TypeError) as exc:
         print(f"Error: invalid CalibQDConfig in {path}: {exc}", file=sys.stderr)
         return 1
 
-    print(json.dumps(cfg.to_dict(), indent=2))
+    print(serialized)
     return 0
 
 

@@ -6,6 +6,7 @@ functions so core ``calibqd`` modules stay independent of MuJoCo.
 
 from __future__ import annotations
 
+import math
 import time
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass
@@ -32,8 +33,17 @@ class DynamicsPerturbation:
     def __post_init__(self) -> None:
         if not self.name:
             raise ValueError("perturbation name must be non-empty.")
-        if self.mass_scale <= 0.0 or self.friction_scale <= 0.0 or self.actuator_gain <= 0.0:
-            raise ValueError("mass_scale, friction_scale, and actuator_gain must all be > 0.")
+        if (
+            not math.isfinite(self.mass_scale)
+            or self.mass_scale <= 0.0
+            or not math.isfinite(self.friction_scale)
+            or self.friction_scale <= 0.0
+            or not math.isfinite(self.actuator_gain)
+            or self.actuator_gain <= 0.0
+        ):
+            raise ValueError(
+                "mass_scale, friction_scale, and actuator_gain must all be finite and > 0."
+            )
 
 
 STANDARD_PERTURBATIONS: tuple[DynamicsPerturbation, ...] = (

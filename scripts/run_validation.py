@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import time
 from collections.abc import Mapping
 from dataclasses import replace
@@ -62,6 +63,8 @@ def _collect_env_probe_slices(
     rollout_steps: int = 120,
 ) -> dict[str, torch.Tensor]:
     """Collect one random w-step slice per real rollout to match offline mid-episode coverage."""
+    if num_slices < 1:
+        raise ValueError(f"num_slices must be >= 1, got {num_slices}.")
     env = make_perturbed_env(env_id, perturbation, seed=seed, env_kwargs=env_kwargs)
     slice_rng = np.random.default_rng(seed)
     states_list: list[np.ndarray] = []
@@ -307,6 +310,8 @@ def _train_and_calibrate(
         rho_val = val_eval["spearman_rho"][src]
         val_rho_by_source[src] = float(rho_val) if rho_val is not None else -1.0
 
+    if not val_rho_by_source:
+        raise ValueError("No calibrators were fitted; val_rho_by_source is empty.")
     selected_source = max(val_rho_by_source, key=lambda k: val_rho_by_source[k])
     return world_model, history, calibrators, val_rho_by_source, selected_source
 
@@ -326,6 +331,8 @@ def _evaluate_calibration_and_probes(
     device: torch.device,
 ) -> tuple[dict[str, Any], dict[str, float]]:
     """Measure offline Mondrian coverage on split.test and Spearman ranking across ID + OOS probes."""
+    if probe_slices < 1:
+        raise ValueError(f"probe_slices must be >= 1, got {probe_slices}.")
     w, gamma = cfg.world_model.online_window, cfg.world_model.gamma
     test_slices_w = sample_calibration_slices(
         test_eps,
@@ -338,11 +345,12 @@ def _evaluate_calibration_and_probes(
     random_slices_w = _collect_env_probe_slices(
         env_id, DynamicsPerturbation("nominal"), w, probe_slices, cfg.seed + 10, device, descriptor_fn, env_kwargs
     )
+    shifted_slices = max(1, probe_slices // 2)
     shifted_mass_slices_w = _collect_env_probe_slices(
         env_id,
         DynamicsPerturbation("mass_1.5x", mass_scale=1.5),
         w,
-        probe_slices // 2,
+        shifted_slices,
         cfg.seed + 20,
         device,
         descriptor_fn,
@@ -353,7 +361,7 @@ def _evaluate_calibration_and_probes(
         env_id,
         DynamicsPerturbation("actuator_0.7x", actuator_gain=0.7),
         w,
-        probe_slices // 2,
+        shifted_slices,
         cfg.seed + 30,
         device,
         descriptor_fn,
@@ -460,11 +468,11 @@ def _evaluate_archive_and_niches(
         env_id, env_kwargs, world_model, sol_unpen, obj_unpen, policy_spec, tensor_desc_fn, h, gamma,
         nominal_pert, top_elites_eval, eval_episodes, max_eval_steps, cfg.seed + 100, device, base_policy=base_policy,
     )
-    pen_gap = float(np.mean([r["abs_discounted_gap"] for r in pen_nom_records])) if pen_nom_records else float("inf")
-    unpen_gap = float(np.mean([r["abs_discounted_gap"] for r in unpen_nom_records])) if unpen_nom_records else float("inf")
+    pen_gap = float(np.mean([r["abs_discounted_gap"] for r in pen_nom_records])) if pen_nom_records else None
+    unpen_gap = float(np.mean([r["abs_discounted_gap"] for r in unpen_nom_records])) if unpen_nom_records else None
     gap_reduction = (
         (unpen_gap - pen_gap) / max(unpen_gap, 1e-8)
-        if np.isfinite(pen_gap) and np.isfinite(unpen_gap)
+        if pen_gap is not None and unpen_gap is not None and np.isfinite(pen_gap) and np.isfinite(unpen_gap)
         else 0.0
     )
 
@@ -541,6 +549,10 @@ def run_task_validation(
         cal_frac=float(splits_cfg.get("cal_frac", 0.15)),
         seed=cfg.seed,
     )
+    if len(split.train) < 2:
+        raise ValueError(
+            f"split.train must contain at least 2 episodes to carve wm_val and wm_train, got {len(split.train)}."
+        )
 
     # Carve 10% of train as wm_val so split.cal and split.test remain untouched during model/source selection.
     rng = np.random.default_rng(cfg.seed)
@@ -715,6 +727,24 @@ def run_task_validation(
     }
 
 
+def _sanitize_json(obj: Any) -> Any:
+    """Recursively convert non-finite floats to None for strict JSON serialization."""
+    if isinstance(obj, bool):
+        return obj
+    if isinstance(obj, (float, np.floating)):
+        val = float(obj)
+        return None if not math.isfinite(val) else val
+    if isinstance(obj, np.integer):
+        return int(obj)
+    if isinstance(obj, np.bool_):
+        return bool(obj)
+    if isinstance(obj, Mapping):
+        return {k: _sanitize_json(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_sanitize_json(v) for v in obj]
+    return obj
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run single-seed CalibQD validation suite.")
     parser.add_argument("--config", type=Path, default=Path("configs/walker2d_validation.json"))
@@ -747,7 +777,7 @@ def main(argv: list[str] | None = None) -> int:
         "cli_args": {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()},
     }
     (args.output_dir / "effective_config.json").write_text(
-        json.dumps(effective_meta, indent=2) + "\n", encoding="utf-8"
+        json.dumps(_sanitize_json(effective_meta), indent=2, allow_nan=False) + "\n", encoding="utf-8"
     )
 
     datasets_map: dict[str, list[str]] = raw_cfg.get("datasets", {})
@@ -774,8 +804,8 @@ def main(argv: list[str] | None = None) -> int:
     overall = "GO" if all(r["verdict"] == "GO" for r in results.values()) else "NO_GO"
     payload = {"overall_verdict": overall, "tasks": results}
     out_file = args.output_dir / "results.json"
-    out_file.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-    print(json.dumps({"overall_verdict": overall, "output": str(out_file)}, indent=2))
+    out_file.write_text(json.dumps(_sanitize_json(payload), indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    print(json.dumps({"overall_verdict": overall, "output": str(out_file)}, indent=2, allow_nan=False))
     return 0
 
 

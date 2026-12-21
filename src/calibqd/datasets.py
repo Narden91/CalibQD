@@ -490,6 +490,10 @@ def sample_uniform_states(
     rng: np.random.Generator,
 ) -> Float32Array:
     """Sample states uniformly across all episodes and timesteps."""
+    if not episodes:
+        raise ValueError("episodes must be non-empty.")
+    if max_states < 1:
+        raise ValueError(f"max_states must be >= 1; got {max_states}.")
     all_states = np.concatenate([ep.states for ep in episodes], axis=0)
     if all_states.shape[0] <= max_states:
         return all_states
@@ -503,6 +507,10 @@ def sample_uniform_state_actions(
     rng: np.random.Generator,
 ) -> tuple[Float32Array, Float32Array]:
     """Sample paired (state, action) transitions uniformly across episodes."""
+    if not episodes:
+        raise ValueError("episodes must be non-empty.")
+    if max_samples < 1:
+        raise ValueError(f"max_samples must be >= 1; got {max_samples}.")
     states = np.concatenate([ep.states for ep in episodes], axis=0)
     actions = np.concatenate([ep.actions for ep in episodes], axis=0)
     if states.shape[0] <= max_samples:
@@ -517,6 +525,10 @@ def sample_initial_states(
     rng: np.random.Generator,
 ) -> Float32Array:
     """Sample episode launch states (t=0) without replacement."""
+    if not episodes:
+        raise ValueError("episodes must be non-empty.")
+    if count < 1:
+        raise ValueError(f"count must be >= 1; got {count}.")
     n_pick = min(count, len(episodes))
     idx = rng.choice(len(episodes), size=n_pick, replace=False)
     return np.stack([episodes[int(i)].states[0] for i in idx], axis=0).astype(np.float32)

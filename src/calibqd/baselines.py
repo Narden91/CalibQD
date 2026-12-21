@@ -18,6 +18,8 @@ from calibqd.agent import (
     DualProcessAgent,
     ResidualDynamicsAdapter,
     StepInfo,
+    _align_flat_tensor,
+    _world_model_device_dtype,
     compute_state_delta_residual,
     compute_window_td_residual,
     run_mppi_plan,
@@ -41,6 +43,8 @@ def _as_1d_descriptor(descriptor: ArrayLike | Tensor, expected_dim: int) -> Tens
             f"descriptor must have shape [{expected_dim}] (or [1, {expected_dim}]); "
             f"got {tuple(tensor.shape)}."
         )
+    if not torch.all(torch.isfinite(tensor)):
+        raise ValueError("descriptor must contain only finite values.")
     return tensor
 
 
@@ -69,6 +73,8 @@ class AlwaysOnMPCBaseline:
         self.beta_uncertainty = beta
         self.adapt_residual = bool(adapt_residual)
         self.action_scale = float(action_scale)
+        if not math.isfinite(self.action_scale) or self.action_scale <= 0.0:
+            raise ValueError(f"action_scale must be finite and positive; got {action_scale}.")
         self.residual_adapter: ResidualDynamicsAdapter | None = (
             ResidualDynamicsAdapter(
                 state_dim=world_model.state_dim,
@@ -96,24 +102,30 @@ class AlwaysOnMPCBaseline:
         reward: float,
         next_state: Tensor,
     ) -> None:
-        del reward
+        reward_f = float(reward)
+        if not math.isfinite(reward_f):
+            raise ValueError(f"reward must be finite; got {reward}.")
+        wm_device, wm_dtype = _world_model_device_dtype(self.world_model)
+        s = _align_flat_tensor(state, self.world_model.state_dim, "state", wm_device, wm_dtype, require_finite=True)
+        a = _align_flat_tensor(action, self.world_model.action_dim, "action", wm_device, wm_dtype, require_finite=True)
+        ns = _align_flat_tensor(
+            next_state, self.world_model.state_dim, "next_state", wm_device, wm_dtype, require_finite=True
+        )
         if self.residual_adapter is None:
             return
-        s = state.detach().reshape(-1)
-        a = action.detach().reshape(-1)
-        ns = next_state.detach().reshape(-1)
         residual = compute_state_delta_residual(self.world_model, s, a, ns)
         self.residual_adapter.add(s, a, residual)
 
     @torch.no_grad()
     def act(self, state: Tensor) -> tuple[Tensor, StepInfo]:
         t0 = time.perf_counter()
+        wm_device, wm_dtype = _world_model_device_dtype(self.world_model)
+        s = _align_flat_tensor(state, self.world_model.state_dim, "state", wm_device, wm_dtype, require_finite=True)
         self._step += 1
-        s = state.detach().reshape(-1)
         action, adapted = run_mppi_plan(
             world_model=self.world_model,
             state=s,
-            descriptor=self.descriptor,
+            descriptor=self.descriptor.to(device=wm_device, dtype=wm_dtype),
             config=self.config,
             residual_adapter=self.residual_adapter,
             adapt_residual=self.adapt_residual,
@@ -190,6 +202,16 @@ class SingleElitePolicyAgent:
                 f"policy_param length {param_tensor.numel()} does not match "
                 f"policy_spec.param_dim={policy_spec.param_dim}."
             )
+        if not torch.all(torch.isfinite(param_tensor)):
+            raise ValueError("policy_param must contain only finite values.")
+        if policy_spec.latent_dim != world_model.config.latent_dim:
+            raise ValueError(
+                f"policy_spec.latent_dim ({policy_spec.latent_dim}) != world_model.config.latent_dim ({world_model.config.latent_dim})."
+            )
+        if policy_spec.action_dim != world_model.action_dim:
+            raise ValueError(
+                f"policy_spec.action_dim ({policy_spec.action_dim}) != world_model.action_dim ({world_model.action_dim})."
+            )
         self.world_model = world_model
         self.policy_param = param_tensor
         self.policy_spec = policy_spec
@@ -223,7 +245,8 @@ class SingleElitePolicyAgent:
     @torch.no_grad()
     def act(self, state: Tensor) -> tuple[Tensor, StepInfo]:
         t0 = time.perf_counter()
-        s = state.detach().reshape(-1)
+        wm_device, wm_dtype = _world_model_device_dtype(self.world_model)
+        s = _align_flat_tensor(state, self.world_model.state_dim, "state", wm_device, wm_dtype, require_finite=True)
         z = self.world_model.encode(s.unsqueeze(0), detach=True)
         action = self._single_policy_action(
             self._param_for(z), z, self.policy_spec, base_policy=self.base_policy
@@ -258,14 +281,30 @@ class MultiPolicyRouterBaseline:
             raise ValueError(
                 f"elite_solutions width {solutions.shape[1]} != policy_spec.param_dim={policy_spec.param_dim}."
             )
+        if not torch.all(torch.isfinite(solutions)):
+            raise ValueError("elite_solutions must contain only finite values.")
         if descriptors.ndim != 2 or descriptors.shape[0] != solutions.shape[0]:
             raise ValueError("elite_descriptors must have shape [num_elites, desc_dim] matching elite_solutions.")
         if descriptors.shape[1] != world_model.desc_dim:
             raise ValueError(
                 f"elite_descriptors width {descriptors.shape[1]} != world_model.desc_dim={world_model.desc_dim}."
             )
+        if not torch.all(torch.isfinite(descriptors)):
+            raise ValueError("elite_descriptors must contain only finite values.")
+        if policy_spec.latent_dim != world_model.config.latent_dim:
+            raise ValueError(
+                f"policy_spec.latent_dim ({policy_spec.latent_dim}) != world_model.config.latent_dim ({world_model.config.latent_dim})."
+            )
+        if policy_spec.action_dim != world_model.action_dim:
+            raise ValueError(
+                f"policy_spec.action_dim ({policy_spec.action_dim}) != world_model.action_dim ({world_model.action_dim})."
+            )
         if uncertainty_source not in {"value", "state_delta", "max"}:
             raise ValueError("uncertainty_source must be 'value', 'state_delta', or 'max'.")
+        if uncertainty_source in {"state_delta", "max"} and world_model.state_delta_anchor is None:
+            raise ValueError(
+                f"uncertainty_source={uncertainty_source!r} requires world_model.state_delta_anchor to be enabled."
+            )
 
         self.world_model = world_model
         self.elite_solutions = solutions
@@ -320,10 +359,16 @@ class MultiPolicyRouterBaseline:
         reward: float,
         next_state: Tensor,
     ) -> None:
-        s = state.detach().reshape(-1)
-        a = action.detach().reshape(-1)
-        ns = next_state.detach().reshape(-1)
-        self._window.append((s, a, float(reward)))
+        reward_f = float(reward)
+        if not math.isfinite(reward_f):
+            raise ValueError(f"reward must be finite; got {reward}.")
+        wm_device, wm_dtype = _world_model_device_dtype(self.world_model)
+        s = _align_flat_tensor(state, self.world_model.state_dim, "state", wm_device, wm_dtype, require_finite=True)
+        a = _align_flat_tensor(action, self.world_model.action_dim, "action", wm_device, wm_dtype, require_finite=True)
+        ns = _align_flat_tensor(
+            next_state, self.world_model.state_dim, "next_state", wm_device, wm_dtype, require_finite=True
+        )
+        self._window.append((s, a, reward_f))
         self._steps_since_check += 1
         if self.residual_adapter is not None:
             residual = compute_state_delta_residual(self.world_model, s, a, ns)
@@ -348,6 +393,10 @@ class MultiPolicyRouterBaseline:
 
     @torch.no_grad()
     def compute_td_residual(self, current_state: Tensor) -> tuple[float, float] | None:
+        wm_device, wm_dtype = _world_model_device_dtype(self.world_model)
+        cur_s = _align_flat_tensor(
+            current_state, self.world_model.state_dim, "current_state", wm_device, wm_dtype
+        )
         if self.calibrator is None:
             return None
         return compute_window_td_residual(
@@ -355,7 +404,7 @@ class MultiPolicyRouterBaseline:
             calibrator=self.calibrator,
             window=self._window,
             descriptor=self.elite_descriptors[self._active_niche],
-            current_state=current_state,
+            current_state=cur_s,
             config=self.config,
             uncertainty_source=self.uncertainty_source,
         )
@@ -363,11 +412,13 @@ class MultiPolicyRouterBaseline:
     @torch.no_grad()
     def select_elite_ucb(self, state: Tensor, tau_oos: float | None = None) -> tuple[int, float]:
         """Score all K archive elite policies via parallel w-step latent rollouts and UCB."""
+        wm_device, wm_dtype = _world_model_device_dtype(self.world_model)
+        s = _align_flat_tensor(state, self.world_model.state_dim, "state", wm_device, wm_dtype)
         w = self.config.online_window
         num_elites = self.elite_solutions.shape[0]
-        elites = self.elite_solutions.to(device=state.device, dtype=state.dtype)
-        descs = self.elite_descriptors.to(device=state.device, dtype=state.dtype)
-        cur_z = self.world_model.encode(state.unsqueeze(0), detach=True).expand(num_elites, -1)
+        elites = self.elite_solutions.to(device=wm_device, dtype=wm_dtype)
+        descs = self.elite_descriptors.to(device=wm_device, dtype=wm_dtype)
+        cur_z = self.world_model.encode(s.unsqueeze(0), detach=True).expand(num_elites, -1)
 
         actions_list: list[Tensor] = []
         for _ in range(w):
@@ -377,16 +428,18 @@ class MultiPolicyRouterBaseline:
 
         actions = torch.stack(actions_list, dim=1)
         stats = self.world_model.rollout_return_stats(
-            state.unsqueeze(0).expand(num_elites, -1), actions, descs, gamma=self.config.gamma
+            s.unsqueeze(0).expand(num_elites, -1), actions, descs, gamma=self.config.gamma
         )
         raw_np = self._select_raw_spread(stats.value_spread, stats.state_delta_spread)
-        q_np = stats.mean_return.cpu().numpy()
+        q_np = stats.mean_return.detach().cpu().numpy()
         u_score = self.calibrator.scale(w, q_np, raw_np) if self.calibrator is not None else raw_np
         return select_ucb_index(q_np, u_score, self._ucb_counts, self._step, self.config, tau_oos=tau_oos)
 
     def _elite_action(self, state: Tensor, elite_idx: int) -> Tensor:
-        z = self.world_model.encode(state.unsqueeze(0), detach=True)
-        param = self.elite_solutions[elite_idx].to(device=z.device, dtype=z.dtype)
+        wm_device, wm_dtype = _world_model_device_dtype(self.world_model)
+        s = _align_flat_tensor(state, self.world_model.state_dim, "state", wm_device, wm_dtype)
+        z = self.world_model.encode(s.unsqueeze(0), detach=True)
+        param = self.elite_solutions[elite_idx].to(device=wm_device, dtype=wm_dtype)
         return self._single_policy_action(
             param, z, self.policy_spec, base_policy=self.base_policy
         ).reshape(
@@ -396,8 +449,9 @@ class MultiPolicyRouterBaseline:
     @torch.no_grad()
     def act(self, state: Tensor) -> tuple[Tensor, StepInfo]:
         t0 = time.perf_counter()
+        wm_device, wm_dtype = _world_model_device_dtype(self.world_model)
+        s = _align_flat_tensor(state, self.world_model.state_dim, "state", wm_device, wm_dtype, require_finite=True)
         self._step += 1
-        s = state.detach().reshape(-1)
         w = self.config.online_window
 
         if self.calibrator is None:

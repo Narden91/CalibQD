@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -80,10 +81,20 @@ class QDConfig:
             raise ValueError("All grid_dims entries must be >= 1.")
         if any(not (math.isfinite(lo) and math.isfinite(hi) and lo < hi) for lo, hi in self.desc_ranges):
             raise ValueError("Each desc_ranges pair must have finite bounds with lo < hi.")
-        if self.beta_val < 0.0 or self.beta_desc < 0.0:
-            raise ValueError("Uncertainty penalties must be non-negative.")
-        if self.learning_rate <= 0.0 or self.sigma0 <= 0.0:
-            raise ValueError("learning_rate and sigma0 must be positive.")
+        if (
+            not math.isfinite(self.beta_val)
+            or self.beta_val < 0.0
+            or not math.isfinite(self.beta_desc)
+            or self.beta_desc < 0.0
+        ):
+            raise ValueError("Uncertainty penalties must be finite and non-negative.")
+        if (
+            not math.isfinite(self.learning_rate)
+            or self.learning_rate <= 0.0
+            or not math.isfinite(self.sigma0)
+            or self.sigma0 <= 0.0
+        ):
+            raise ValueError("learning_rate and sigma0 must be finite and positive.")
         if self.batch_size < 1 or self.num_emitters < 1 or self.iterations < 1:
             raise ValueError("batch_size, num_emitters, and iterations must be >= 1.")
 
@@ -113,18 +124,30 @@ class AgentConfig:
             raise ValueError("gamma must lie in (0, 1].")
         if self.online_window < 1:
             raise ValueError("online_window must be >= 1.")
+        if (
+            not math.isfinite(self.ucb_beta_val)
+            or self.ucb_beta_val < 0.0
+            or not math.isfinite(self.ucb_kappa)
+            or self.ucb_kappa < 0.0
+        ):
+            raise ValueError("ucb_beta_val and ucb_kappa must be finite and non-negative.")
         if not 0.0 < self.ucb_discount <= 1.0:
             raise ValueError("ucb_discount must lie in (0, 1].")
-        if self.tau_oos_multiplier <= 0.0:
-            raise ValueError("tau_oos_multiplier must be positive.")
+        if not math.isfinite(self.tau_oos_multiplier) or self.tau_oos_multiplier <= 0.0:
+            raise ValueError("tau_oos_multiplier must be finite and positive.")
         if self.residual_min_steps < 1 or self.residual_buffer_size < self.residual_min_steps:
             raise ValueError("Require 1 <= residual_min_steps <= residual_buffer_size.")
         if self.mppi_horizon < 1 or self.mppi_samples < 1 or self.mppi_iterations < 1:
             raise ValueError("mppi_horizon, mppi_samples, and mppi_iterations must be >= 1.")
-        if self.mppi_temperature <= 0.0 or self.ridge_lambda <= 0.0:
-            raise ValueError("mppi_temperature and ridge_lambda must be positive.")
-        if self.mppi_beta_uncertainty < 0.0:
-            raise ValueError("mppi_beta_uncertainty must be non-negative.")
+        if (
+            not math.isfinite(self.mppi_temperature)
+            or self.mppi_temperature <= 0.0
+            or not math.isfinite(self.ridge_lambda)
+            or self.ridge_lambda <= 0.0
+        ):
+            raise ValueError("mppi_temperature and ridge_lambda must be finite and positive.")
+        if not math.isfinite(self.mppi_beta_uncertainty) or self.mppi_beta_uncertainty < 0.0:
+            raise ValueError("mppi_beta_uncertainty must be finite and non-negative.")
         if self.confirm_windows < 1:
             raise ValueError("confirm_windows must be >= 1.")
 
@@ -157,10 +180,17 @@ class TrainConfig:
             or self.distill_batch_size < 1
         ):
             raise ValueError("Training batch sizes, epochs, steps, val_batches, and patience must be >= 1.")
-        if self.lr <= 0.0 or self.distill_lr <= 0.0 or self.grad_clip <= 0.0:
-            raise ValueError("lr, distill_lr, and grad_clip must be positive.")
-        if self.weight_decay < 0.0:
-            raise ValueError("weight_decay must be non-negative.")
+        if (
+            not math.isfinite(self.lr)
+            or self.lr <= 0.0
+            or not math.isfinite(self.distill_lr)
+            or self.distill_lr <= 0.0
+            or not math.isfinite(self.grad_clip)
+            or self.grad_clip <= 0.0
+        ):
+            raise ValueError("lr, distill_lr, and grad_clip must be finite and positive.")
+        if not math.isfinite(self.weight_decay) or self.weight_decay < 0.0:
+            raise ValueError("weight_decay must be finite and non-negative.")
 
 
 @dataclass(frozen=True)
@@ -195,10 +225,24 @@ class CalibQDConfig:
 
     @classmethod
     def from_json(cls, path: str | Path) -> CalibQDConfig:
-        raw = json.loads(Path(path).read_text(encoding="utf-8"))
-        if not isinstance(raw, dict):
+        def _reject_nonfinite(constant: str) -> Any:
+            raise ValueError(f"Non-finite JSON constant {constant!r} is not allowed in config.")
+
+        raw = json.loads(Path(path).read_text(encoding="utf-8"), parse_constant=_reject_nonfinite)
+        if not isinstance(raw, Mapping):
             raise ValueError("Config JSON root must be an object.")
-        qd_raw = dict(raw.get("qd", {}))
+        seed_raw = raw.get("seed", 42)
+        if isinstance(seed_raw, bool):
+            raise ValueError("Config field 'seed' must be an integer, not a boolean.")
+
+        sections: dict[str, dict[str, Any]] = {}
+        for name in ("world_model", "conformal", "qd", "agent", "train"):
+            sec = raw.get(name, {})
+            if not isinstance(sec, Mapping):
+                raise ValueError(f"Config section {name!r} must be a JSON object.")
+            sections[name] = dict(sec)
+
+        qd_raw = sections["qd"]
         if "grid_dims" in qd_raw:
             qd_raw["grid_dims"] = tuple(int(v) for v in qd_raw["grid_dims"])
         if "desc_ranges" in qd_raw:
@@ -206,10 +250,10 @@ class CalibQDConfig:
                 (float(lo), float(hi)) for lo, hi in qd_raw["desc_ranges"]
             )
         return cls(
-            seed=int(raw.get("seed", 42)),
-            world_model=WorldModelConfig(**raw.get("world_model", {})),
-            conformal=ConformalConfig(**raw.get("conformal", {})),
+            seed=int(seed_raw),
+            world_model=WorldModelConfig(**sections["world_model"]),
+            conformal=ConformalConfig(**sections["conformal"]),
             qd=QDConfig(**qd_raw),
-            agent=AgentConfig(**raw.get("agent", {})),
-            train=TrainConfig(**raw.get("train", {})),
+            agent=AgentConfig(**sections["agent"]),
+            train=TrainConfig(**sections["train"]),
         )

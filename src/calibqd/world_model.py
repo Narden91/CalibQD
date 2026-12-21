@@ -378,12 +378,42 @@ class ValueEnsemble(nn.Module):
         mc_returns_start: Tensor | None = None,
     ) -> dict[str, Tensor]:
         """Compute normalized horizon-averaged L_WM across K heads plus detached state-delta loss."""
-        if actions.ndim != 3 or actions.shape[1] < 1:
-            raise ValueError(f"actions must have shape [B, H, A] with H >= 1; got {tuple(actions.shape)}")
-        horizon = actions.shape[1]
+        if (
+            actions.ndim != 3
+            or actions.shape[0] < 1
+            or actions.shape[1] < 1
+            or actions.shape[2] != self.action_dim
+        ):
+            raise ValueError(
+                f"actions must have shape [B, H, {self.action_dim}] with B >= 1, H >= 1; "
+                f"got {tuple(actions.shape)}"
+            )
+        batch_size, horizon, _ = actions.shape
+        if states.ndim != 3 or states.shape != (batch_size, horizon + 1, self.state_dim):
+            raise ValueError(
+                f"states must have shape [{batch_size}, {horizon + 1}, {self.state_dim}]; "
+                f"got {tuple(states.shape)}"
+            )
+        if rewards.ndim != 2 or rewards.shape != (batch_size, horizon):
+            raise ValueError(
+                f"rewards must have shape [{batch_size}, {horizon}]; got {tuple(rewards.shape)}"
+            )
+        if mc_returns.ndim != 2 or mc_returns.shape != (batch_size, horizon):
+            raise ValueError(
+                f"mc_returns must have shape [{batch_size}, {horizon}]; got {tuple(mc_returns.shape)}"
+            )
+        if aux_targets.ndim != 3 or aux_targets.shape != (batch_size, horizon, self.aux_dim):
+            raise ValueError(
+                f"aux_targets must have shape [{batch_size}, {horizon}, {self.aux_dim}]; "
+                f"got {tuple(aux_targets.shape)}"
+            )
+        if descriptors.ndim != 2 or descriptors.shape != (batch_size, self.desc_dim):
+            raise ValueError(
+                f"descriptors must have shape [{batch_size}, {self.desc_dim}]; "
+                f"got {tuple(descriptors.shape)}"
+            )
         k = self.config.ensemble_size
         discount = self.config.gamma
-        batch_size = states.shape[0]
 
         if mc_returns_start is not None and (
             mc_returns_start.ndim != 1 or mc_returns_start.shape[0] != batch_size

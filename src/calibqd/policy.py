@@ -124,6 +124,14 @@ def train_base_bc_policy(
     seed: int = 42,
 ) -> tuple[BaseBCPolicy, dict[str, list[float]]]:
     """Train a fast offline BC base policy on detached train latents (zero leakage)."""
+    if states.ndim != 2 or states.shape[0] < 1 or states.shape[1] != world_model.state_dim:
+        raise ValueError(
+            f"states must have shape [N, {world_model.state_dim}] with N >= 1; got {tuple(states.shape)}."
+        )
+    if actions.ndim != 2 or actions.shape[0] != states.shape[0] or actions.shape[1] != world_model.action_dim:
+        raise ValueError(
+            f"actions must have shape [{states.shape[0]}, {world_model.action_dim}]; got {tuple(actions.shape)}."
+        )
     set_seed(seed)
     wm_param = next(world_model.parameters())
     device, dtype = wm_param.device, wm_param.dtype
@@ -199,6 +207,13 @@ def distill_archive(
             f"policy_spec (latent={policy_spec.latent_dim}, action={policy_spec.action_dim}) "
             f"does not match actor (latent={actor.latent_dim}, action={actor.action_dim})."
         )
+    if actor.latent_dim != world_model.config.latent_dim or actor.action_dim != world_model.action_dim:
+        raise ValueError(
+            f"actor (latent={actor.latent_dim}, action={actor.action_dim}) does not match "
+            f"world_model (latent={world_model.config.latent_dim}, action={world_model.action_dim})."
+        )
+    if actor.desc_dim != world_model.desc_dim:
+        raise ValueError(f"actor.desc_dim ({actor.desc_dim}) != world_model.desc_dim ({world_model.desc_dim}).")
     if not math.isclose(policy_spec.action_scale, actor.action_scale, rel_tol=1e-6, abs_tol=1e-6):
         raise ValueError(
             f"policy_spec.action_scale ({policy_spec.action_scale}) != actor.action_scale ({actor.action_scale})."
@@ -208,26 +223,42 @@ def distill_archive(
     wm_param = next(world_model.parameters())
     device = actor_param.device if actor_param.device.type != "cpu" else wm_param.device
     dtype = actor_param.dtype
+
+    elites_raw = torch.as_tensor(elite_solutions)
+    descs_raw = torch.as_tensor(elite_descriptors)
+    if elites_raw.ndim != 2 or elites_raw.shape[0] < 1 or elites_raw.shape[1] != policy_spec.param_dim:
+        raise ValueError(
+            f"elite_solutions must have shape [num_elites>=1, {policy_spec.param_dim}]; "
+            f"got {tuple(elites_raw.shape)}."
+        )
+    if descs_raw.ndim != 2 or descs_raw.shape[0] != elites_raw.shape[0] or descs_raw.shape[1] != actor.desc_dim:
+        raise ValueError(
+            f"elite_descriptors must have shape [{elites_raw.shape[0]}, {actor.desc_dim}]; "
+            f"got {tuple(descs_raw.shape)}."
+        )
+    if states.ndim != 2 or states.shape[0] < 1 or states.shape[1] != world_model.state_dim:
+        raise ValueError(
+            f"states must have shape [N>=1, {world_model.state_dim}]; got {tuple(states.shape)}."
+        )
+
     actor.to(device=device)
     if wm_param.device != device:
         world_model.to(device=device)
+    wm_param = next(world_model.parameters())
+    wm_device, wm_dtype = wm_param.device, wm_param.dtype
     if base_policy is not None:
         base_policy.to(device=device)
         base_policy.eval()
 
-    elites_t = torch.as_tensor(elite_solutions, device=device, dtype=dtype)
-    descs_t = torch.as_tensor(elite_descriptors, device=device, dtype=dtype)
-    if elites_t.ndim != 2 or elites_t.shape[0] == 0:
-        raise ValueError("elite_solutions must have shape [num_elites, param_dim] with num_elites >= 1.")
-    if descs_t.ndim != 2 or descs_t.shape[0] != elites_t.shape[0]:
-        raise ValueError("elite_descriptors must match elite_solutions leading dimension.")
-    if states.ndim != 2 or states.shape[0] < 1:
-        raise ValueError("states must have shape [N, state_dim] with N >= 1.")
+    elites_t = elites_raw.to(device=device, dtype=dtype)
+    descs_t = descs_raw.to(device=device, dtype=dtype)
 
     was_training = world_model.training
     world_model.eval()
     with torch.no_grad():
-        z_all = world_model.encode(states.to(device=device, dtype=dtype), detach=True)
+        z_all = world_model.encode(
+            states.to(device=wm_device, dtype=wm_dtype), detach=True
+        ).to(device=device, dtype=dtype)
     world_model.train(was_training)
 
     n_states = z_all.shape[0]
