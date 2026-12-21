@@ -30,6 +30,7 @@ class MondrianTable:
     u_max: float
     value_ref_scale: float = 1.0
     state_delta_ref_scale: float = 1.0
+    dyn_rmse_threshold: float | None = None
 
     def stratum_index(self, pred_returns: FloatArray) -> NDArray[np.intp]:
         # side="left" keeps values equal to each upper bin edge inside the same stratum as fit_horizon.
@@ -63,6 +64,22 @@ def _exact_split_conformal_quantile(scores: FloatArray, alpha: float) -> float:
     if rank > m:
         return math.inf
     return float(np.sort(scores)[rank - 1])
+
+
+def _exact_pac_split_conformal_quantile(scores: FloatArray, alpha: float, delta_stratum: float) -> float:
+    """Select smallest r in {1..m} with P(Beta(r, m+1-r) >= 1-alpha) >= 1-delta_stratum in log-space."""
+    m = scores.size
+    target = 1.0 - delta_stratum
+    log_q = math.log(1.0 - alpha)
+    log_a = math.log(alpha)
+    lgamma_m1 = math.lgamma(m + 1)
+    cdf = 0.0
+    for j in range(m):
+        log_pmf = lgamma_m1 - math.lgamma(j + 1) - math.lgamma(m - j + 1) + j * log_q + (m - j) * log_a
+        cdf += math.exp(min(log_pmf, 0.0))
+        if cdf >= target:
+            return float(np.sort(scores)[j])
+    return math.inf
 
 
 def _select_stratum_count(num_episodes: int, config: ConformalConfig) -> int:
@@ -102,6 +119,8 @@ class MondrianEnsembleCalibrator:
         *,
         value_ref_scale: float = 1.0,
         state_delta_ref_scale: float = 1.0,
+        use_pac: bool | None = None,
+        dyn_rmse_threshold: float | None = None,
     ) -> MondrianTable:
         """Fit one Mondrian scale table using one independent slice per calibration episode."""
         if horizon < 1:
@@ -114,6 +133,14 @@ class MondrianEnsembleCalibrator:
             raise ValueError(
                 f"state_delta_ref_scale must be finite and non-negative; got {state_delta_ref_scale}."
             )
+        dyn_thresh: float | None = None
+        if dyn_rmse_threshold is not None:
+            dyn_thresh = float(dyn_rmse_threshold)
+            if not math.isfinite(dyn_thresh) or dyn_thresh <= 0.0:
+                raise ValueError(
+                    f"dyn_rmse_threshold must be None or finite and positive; got {dyn_rmse_threshold}."
+                )
+        apply_pac = (self.config.pac_delta is not None) and (True if use_pac is None else bool(use_pac))
         preds = _as_1d_float(pred_returns, "pred_returns")
         targets = _as_1d_float(target_returns, "target_returns")
         spreads = _as_1d_float(raw_spreads, "raw_spreads")
@@ -129,10 +156,21 @@ class MondrianEnsembleCalibrator:
         order = np.argsort(preds, kind="mergesort")
         groups = np.array_split(order, num_strata)
         bin_edges = np.array([preds[g[-1]] for g in groups[:-1]], dtype=np.float64)
-        scales = np.array(
-            [_exact_split_conformal_quantile(residuals[g], self.config.alpha) for g in groups],
-            dtype=np.float64,
-        )
+        if apply_pac:
+            assert self.config.pac_delta is not None
+            delta_stratum = self.config.pac_delta / len(groups)
+            scales = np.array(
+                [
+                    _exact_pac_split_conformal_quantile(residuals[g], self.config.alpha, delta_stratum)
+                    for g in groups
+                ],
+                dtype=np.float64,
+            )
+        else:
+            scales = np.array(
+                [_exact_split_conformal_quantile(residuals[g], self.config.alpha) for g in groups],
+                dtype=np.float64,
+            )
         bin_edges.setflags(write=False)
         scales.setflags(write=False)
         counts = tuple(int(g.size) for g in groups)
@@ -155,6 +193,7 @@ class MondrianEnsembleCalibrator:
             u_max=u_max,
             value_ref_scale=max(val_ref, 1e-8),
             state_delta_ref_scale=max(dyn_ref, 1e-8),
+            dyn_rmse_threshold=dyn_thresh,
         )
         self._tables[horizon] = table
         return table

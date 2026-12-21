@@ -43,6 +43,7 @@ class WorldModelConfig:
 @dataclass(frozen=True)
 class ConformalConfig:
     alpha: float = 0.10
+    pac_delta: float | None = 0.10
     num_strata: int = 4
     fallback_strata: int = 3
     min_stratum_episodes: int = 40
@@ -52,6 +53,8 @@ class ConformalConfig:
     def __post_init__(self) -> None:
         if not 0.0 < self.alpha < 1.0:
             raise ValueError("alpha must lie in (0, 1).")
+        if self.pac_delta is not None and (not math.isfinite(self.pac_delta) or not 0.0 < self.pac_delta < 1.0):
+            raise ValueError("pac_delta must be None or lie in (0, 1).")
         if self.fallback_strata < 1 or self.num_strata < self.fallback_strata:
             raise ValueError("Require 1 <= fallback_strata <= num_strata.")
         if self.min_stratum_episodes < 1:

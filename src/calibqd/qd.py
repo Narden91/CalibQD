@@ -574,6 +574,36 @@ def evaluate_candidates_in_world_model(
     return j_hat_np, b_hat_np, u_cal_h, sigma_b_np
 
 
+@torch.no_grad()
+def compute_bc_descriptor(
+    world_model: ValueEnsemble,
+    calibrator: MondrianEnsembleCalibrator,
+    start_states: Tensor,
+    policy_spec: PolicySpec,
+    descriptor_fn: Callable[[Tensor, Tensor], Tensor],
+    horizon: int,
+    uncertainty_source: str = "value",
+    base_policy: nn.Module | None = None,
+) -> FloatArray:
+    """Evaluate theta=0 inside the world model on start_states to obtain descriptor c_bc."""
+    zero_param = np.zeros((1, policy_spec.param_dim), dtype=np.float64)
+    _, b_hat, _, _ = evaluate_candidates_in_world_model(
+        world_model=world_model,
+        calibrator=calibrator,
+        solutions=zero_param,
+        start_states=start_states,
+        policy_spec=policy_spec,
+        horizon=horizon,
+        descriptor_fn=descriptor_fn,
+        uncertainty_source=uncertainty_source,
+        base_policy=base_policy,
+    )
+    c_bc = np.asarray(b_hat[0], dtype=np.float64).reshape(-1)
+    if not np.all(np.isfinite(c_bc)):
+        raise ValueError("compute_bc_descriptor produced non-finite values.")
+    return c_bc
+
+
 def _estimate_threshold_min(
     world_model: ValueEnsemble,
     calibrator: MondrianEnsembleCalibrator,
@@ -708,6 +738,7 @@ def evolve_repertoire(
         "threshold_min": float(resolved_threshold_min),
         "es": qd.es,
         "unpenalized": bool(unpenalized),
+        "bc_descriptor": [float(x) for x in seed_b[0]],
     }
 
     total_admitted = 0

@@ -73,9 +73,12 @@ class ResidualDynamicsAdapter:
         self.min_steps = min_steps
         self.ridge_lambda = ridge_lambda
         self._buffer: deque[tuple[Tensor, Tensor, Tensor]] = deque(maxlen=buffer_size)
+        self._affine_buffer: deque[tuple[Tensor, Tensor]] = deque(maxlen=buffer_size)
         self._weights: Tensor | None = None
         self._clip_min: Tensor | None = None
         self._clip_max: Tensor | None = None
+        self._affine_gain: Tensor | None = None
+        self._affine_bias: Tensor | None = None
         self._dirty = False
 
     def __len__(self) -> int:
@@ -87,12 +90,21 @@ class ResidualDynamicsAdapter:
 
     def reset(self) -> None:
         self._buffer.clear()
+        self._affine_buffer.clear()
         self._weights = None
         self._clip_min = None
         self._clip_max = None
+        self._affine_gain = None
+        self._affine_bias = None
         self._dirty = False
 
-    def add(self, state: Tensor, action: Tensor, residual_delta: Tensor) -> None:
+    def add(
+        self,
+        state: Tensor,
+        action: Tensor,
+        residual_delta: Tensor,
+        nom_delta: Tensor | None = None,
+    ) -> None:
         if state.numel() != self.state_dim:
             raise ValueError(f"state must have {self.state_dim} elements; got {state.numel()}.")
         if action.numel() != self.action_dim:
@@ -106,18 +118,57 @@ class ResidualDynamicsAdapter:
         r = residual_delta.detach().reshape(-1).to(dtype=torch.float32)
         if not (torch.all(torch.isfinite(s)) and torch.all(torch.isfinite(a)) and torch.all(torch.isfinite(r))):
             raise ValueError("ResidualDynamicsAdapter.add requires finite state, action, and residual_delta.")
+        if nom_delta is not None:
+            if nom_delta.numel() != self.state_dim:
+                raise ValueError(f"nom_delta must have {self.state_dim} elements; got {nom_delta.numel()}.")
+            nd = nom_delta.detach().reshape(-1).to(dtype=torch.float32)
+            if not torch.all(torch.isfinite(nd)):
+                raise ValueError("ResidualDynamicsAdapter.add requires finite nom_delta.")
+            self._affine_buffer.append((nd, r + nd))
+        else:
+            self._affine_buffer.clear()
         self._buffer.append((s, a, r))
         self._dirty = True
 
     def fit(self) -> bool:
-        """Fit closed-form ridge residual model W = (X^T X + lambda I)^(-1) X^T Y."""
+        """Fit diagonal affine dynamics scaling when nominal deltas are buffered, else ridge residual."""
         if not self.is_ready:
             self._weights = None
             self._clip_min = None
             self._clip_max = None
+            self._affine_gain = None
+            self._affine_bias = None
             self._dirty = False
             return False
 
+        if len(self._affine_buffer) == len(self._buffer):
+            target_device = self._affine_buffer[0][0].device
+            if all(
+                item[0].device == target_device and item[1].device == target_device
+                for item in self._affine_buffer
+            ):
+                dn = torch.stack([item[0] for item in self._affine_buffer], dim=0)
+                da = torch.stack([item[1] for item in self._affine_buffer], dim=0)
+            else:
+                dn = torch.stack([item[0].to(device=target_device) for item in self._affine_buffer], dim=0)
+                da = torch.stack([item[1].to(device=target_device) for item in self._affine_buffer], dim=0)
+            dn_mean = dn.mean(dim=0, keepdim=True)
+            da_mean = da.mean(dim=0, keepdim=True)
+            damp = max(float(self.ridge_lambda), 1.0)
+            cov = ((dn - dn_mean) * (da - da_mean)).sum(dim=0)
+            var = ((dn - dn_mean) ** 2).sum(dim=0)
+            g = torch.clamp((cov + damp) / (var + damp), 0.2, 1.5)
+            b = (da - g.unsqueeze(0) * dn).mean(dim=0)
+            self._affine_gain = g
+            self._affine_bias = b
+            self._weights = None
+            self._clip_min = None
+            self._clip_max = None
+            self._dirty = False
+            return True
+
+        self._affine_gain = None
+        self._affine_bias = None
         target_device = self._buffer[0][0].device
         if all(
             item[0].device == target_device
@@ -184,15 +235,24 @@ class ResidualDynamicsAdapter:
             delta = torch.clamp(delta, min=clip_min, max=clip_max)
         return delta
 
+    def apply_dynamics_correction(self, deltas: Tensor, state: Tensor, action: Tensor) -> Tensor:
+        if self._dirty:
+            self.fit()
+        if self._affine_gain is not None and self._affine_bias is not None:
+            g = self._affine_gain.to(device=deltas.device, dtype=deltas.dtype)
+            b = self._affine_bias.to(device=deltas.device, dtype=deltas.dtype)
+            return g * deltas + b
+        return deltas + self.predict_correction(state, action)
+
 
 @torch.no_grad()
-def compute_state_delta_residual(
+def compute_state_delta_residual_and_nominal(
     world_model: ValueEnsemble,
     state: Tensor,
     action: Tensor,
     next_state: Tensor,
-) -> Tensor:
-    """Compute (next_state - state) minus nominal detached state-delta prediction."""
+) -> tuple[Tensor, Tensor]:
+    """Compute ((next_state - state) - nom_delta, nom_delta) in a single anchor pass."""
     wm_device, wm_dtype = _world_model_device_dtype(world_model)
     s = _align_flat_tensor(state, world_model.state_dim, "state", wm_device, wm_dtype)
     a = _align_flat_tensor(action, world_model.action_dim, "action", wm_device, wm_dtype)
@@ -205,7 +265,19 @@ def compute_state_delta_residual(
         nom_delta = nom_delta.squeeze(0).to(device=wm_device, dtype=wm_dtype)
     else:
         nom_delta = torch.zeros_like(s)
-    return (ns - s) - nom_delta
+    return (ns - s) - nom_delta, nom_delta
+
+
+@torch.no_grad()
+def compute_state_delta_residual(
+    world_model: ValueEnsemble,
+    state: Tensor,
+    action: Tensor,
+    next_state: Tensor,
+) -> Tensor:
+    """Compute (next_state - state) minus nominal detached state-delta prediction."""
+    residual, _ = compute_state_delta_residual_and_nominal(world_model, state, action, next_state)
+    return residual
 
 
 @torch.no_grad()
@@ -249,11 +321,7 @@ def score_mppi_batch(
             head_returns = head_returns + factor * world_model.predict_rewards_k(z_k, act_k)
             deltas_k = world_model.state_delta_anchor.predict_deltas_per_head(cur_s_k, act_k)
             if adapted and residual_adapter is not None:
-                corr = residual_adapter.predict_correction(
-                    cur_s_k.reshape(-1, world_model.state_dim),
-                    act_k.reshape(-1, world_model.action_dim),
-                ).reshape(k, samples, world_model.state_dim)
-                cur_s_k = cur_s_k + deltas_k + corr
+                cur_s_k = cur_s_k + residual_adapter.apply_dynamics_correction(deltas_k, cur_s_k, act_k)
             else:
                 cur_s_k = cur_s_k + deltas_k
             factor *= config.gamma
@@ -324,7 +392,8 @@ def run_mppi_plan(
             scores,
             torch.full_like(scores, -1e9),
         )
-        weights = torch.softmax((safe_scores - safe_scores.max()) / config.mppi_temperature, dim=0)
+        temp = config.mppi_temperature * max(float(safe_scores.std(unbiased=False).item()), 1.0)
+        weights = torch.softmax((safe_scores - safe_scores.max()) / temp, dim=0)
         mean = torch.einsum("n,nha->ha", weights, actions)
         var = torch.einsum("n,nha->ha", weights, (actions - mean.unsqueeze(0)) ** 2)
         std = torch.clamp(torch.sqrt(var + (1e-4 * scale * scale)), min_std, max_std)
@@ -385,10 +454,13 @@ def select_ucb_index(
     step: int,
     config: AgentConfig,
     tau_oos: float | None = None,
+    exclude_niche: int | None = None,
 ) -> tuple[int, float]:
     """Select archive niche via discounted UCB, preferring in-support options when tau_oos is set."""
     q_arr = np.asarray(q_values, dtype=np.float64)
     u_arr = np.asarray(uncertainty, dtype=np.float64)
+    if exclude_niche is not None and not (0 <= exclude_niche < u_arr.size):
+        raise ValueError(f"exclude_niche {exclude_niche} out of range [0, {u_arr.size}).")
     ucb_counts *= config.ucb_discount
     log_term = math.log(step + 2.0)
     penalty = np.where(np.isnan(u_arr), np.nan, 0.0) if config.ucb_beta_val == 0.0 else config.ucb_beta_val * u_arr
@@ -398,16 +470,23 @@ def select_ucb_index(
         + config.ucb_kappa * np.sqrt(log_term / (ucb_counts + 1.0))
     )
     safe_scores = np.where(np.isnan(ucb_scores), -np.inf, ucb_scores)
+    valid_mask = np.ones(u_arr.size, dtype=bool)
+    if exclude_niche is not None and u_arr.size > 1:
+        valid_mask[exclude_niche] = False
+        safe_scores = np.where(valid_mask, safe_scores, -np.inf)
+
     if tau_oos is not None:
-        in_support = np.flatnonzero(np.isfinite(u_arr) & (u_arr <= tau_oos))
+        in_support = np.flatnonzero(valid_mask & np.isfinite(u_arr) & (u_arr <= tau_oos))
         if in_support.size > 0:
             best_idx = int(in_support[int(np.argmax(safe_scores[in_support]))])
         else:
-            best_idx = int(np.argmax(safe_scores))
+            valid_indices = np.flatnonzero(valid_mask)
+            best_idx = int(valid_indices[int(np.argmax(safe_scores[valid_indices]))])
     else:
-        best_idx = int(np.argmax(safe_scores))
+        valid_indices = np.flatnonzero(valid_mask)
+        best_idx = int(valid_indices[int(np.argmax(safe_scores[valid_indices]))])
     ucb_counts[best_idx] += 1.0
-    return best_idx, float(np.min(u_arr))
+    return best_idx, float(np.min(u_arr[valid_mask]))
 
 
 class DualProcessAgent:
@@ -421,9 +500,15 @@ class DualProcessAgent:
         archive_descriptors: Tensor,
         config: AgentConfig | None = None,
         uncertainty_source: str = "value",
+        nominal_niche: int = 0,
+        use_base_on_nominal: bool = True,
     ) -> None:
         if archive_descriptors.ndim != 2 or archive_descriptors.shape[0] == 0:
             raise ValueError("archive_descriptors must have shape [num_niches, desc_dim].")
+        if not 0 <= nominal_niche < archive_descriptors.shape[0]:
+            raise ValueError(
+                f"nominal_niche {nominal_niche} out of range [0, {archive_descriptors.shape[0]})."
+            )
         if archive_descriptors.shape[1] != world_model.desc_dim:
             raise ValueError(
                 f"archive_descriptors width {archive_descriptors.shape[1]} != world_model.desc_dim={world_model.desc_dim}."
@@ -455,6 +540,8 @@ class DualProcessAgent:
         self.archive_descriptors = archive_descriptors.detach()
         self.config = config or AgentConfig()
         self.uncertainty_source = uncertainty_source
+        self.nominal_niche = int(nominal_niche)
+        self.use_base_on_nominal = bool(use_base_on_nominal)
 
         self._allow_niche_switch = bool(self.config.allow_niche_switch)
         self._use_residual_adapter = bool(self.config.use_residual_adapter)
@@ -467,26 +554,31 @@ class DualProcessAgent:
             ridge_lambda=self.config.ridge_lambda,
         )
         self._window: deque[tuple[Tensor, Tensor, float]] = deque(maxlen=self.config.online_window)
+        self._dyn_rmse_window: deque[float] = deque(maxlen=self.config.online_window)
         self._ucb_counts = np.zeros(archive_descriptors.shape[0], dtype=np.float64)
-        self._active_niche = 0
+        self._active_niche = self.nominal_niche
         self._step = 0
         self._steps_since_check = 0
         self._violation_streak = 0
         self._in_alert = False
+        self._switched_from_nominal = False
 
-    def reset_episode(self, initial_niche: int = 0) -> None:
-        if not 0 <= initial_niche < self.archive_descriptors.shape[0]:
+    def reset_episode(self, initial_niche: int | None = None) -> None:
+        niche = self.nominal_niche if initial_niche is None else int(initial_niche)
+        if not 0 <= niche < self.archive_descriptors.shape[0]:
             raise ValueError(
-                f"initial_niche {initial_niche} out of range [0, {self.archive_descriptors.shape[0]})."
+                f"initial_niche {niche} out of range [0, {self.archive_descriptors.shape[0]})."
             )
         self._window.clear()
+        self._dyn_rmse_window.clear()
         self.residual_adapter.reset()
         self._ucb_counts.fill(0.0)
-        self._active_niche = int(initial_niche)
+        self._active_niche = niche
         self._step = 0
         self._steps_since_check = 0
         self._violation_streak = 0
         self._in_alert = False
+        self._switched_from_nominal = False
 
     def observe_transition(self, state: Tensor, action: Tensor, reward: float, next_state: Tensor) -> None:
         """Record one executed real transition into the TD window and ridge residual buffer."""
@@ -502,8 +594,13 @@ class DualProcessAgent:
         self._window.append((s, a, reward_f))
         self._steps_since_check += 1
 
-        residual = compute_state_delta_residual(self.world_model, s, a, ns)
-        self.residual_adapter.add(s, a, residual)
+        residual, nom_delta = compute_state_delta_residual_and_nominal(self.world_model, s, a, ns)
+        anchor = self.world_model.state_delta_anchor
+        self.residual_adapter.add(s, a, residual, nom_delta=nom_delta if anchor is not None else None)
+        if anchor is not None:
+            delta_std = anchor.delta_std.to(device=residual.device, dtype=residual.dtype)
+            step_rmse = float(((residual / delta_std) ** 2).mean().sqrt().item())
+            self._dyn_rmse_window.append(step_rmse)
 
     def _select_raw_spread(self, value_spread: Tensor, state_delta_spread: Tensor | None) -> np.ndarray:
         val_np = value_spread.detach().cpu().numpy()
@@ -522,11 +619,28 @@ class DualProcessAgent:
             act = self.actor(z, desc)
         return act.to(device=wm_device, dtype=wm_dtype)
 
+    def _call_base_policy(self, z: Tensor) -> Tensor:
+        if self.actor.base_policy is None:
+            raise RuntimeError("actor.base_policy is None; cannot compute base policy action.")
+        wm_device, wm_dtype = _world_model_device_dtype(self.world_model)
+        bp_ref = next(self.actor.base_policy.parameters(), None)
+        if bp_ref is None:
+            bp_ref = next(self.actor.base_policy.buffers(), None)
+        with torch.no_grad():
+            if bp_ref is not None:
+                act = self.actor.base_policy(z.to(device=bp_ref.device, dtype=bp_ref.dtype))
+            else:
+                act = self.actor.base_policy(z)
+        act = torch.clamp(act, -self.actor.action_scale, self.actor.action_scale)
+        return act.to(device=wm_device, dtype=wm_dtype)
+
     def _system1_action(self, state: Tensor, niche_idx: int) -> Tensor:
         wm_device, wm_dtype = _world_model_device_dtype(self.world_model)
         s = _align_flat_tensor(state, self.world_model.state_dim, "state", wm_device, wm_dtype)
-        desc = self.archive_descriptors[niche_idx].to(device=wm_device, dtype=wm_dtype)
         z = self.world_model.encode(s.unsqueeze(0), detach=True)
+        if self.use_base_on_nominal and self.actor.base_policy is not None and niche_idx == self.nominal_niche:
+            return self._call_base_policy(z).squeeze(0)
+        desc = self.archive_descriptors[niche_idx].to(device=wm_device, dtype=wm_dtype)
         return self._call_actor(z, desc.unsqueeze(0)).squeeze(0)
 
     @torch.no_grad()
@@ -536,7 +650,7 @@ class DualProcessAgent:
         cur_s = _align_flat_tensor(
             current_state, self.world_model.state_dim, "current_state", wm_device, wm_dtype
         )
-        return compute_window_td_residual(
+        result = compute_window_td_residual(
             world_model=self.world_model,
             calibrator=self.calibrator,
             window=self._window,
@@ -545,9 +659,24 @@ class DualProcessAgent:
             config=self.config,
             uncertainty_source=self.uncertainty_source,
         )
+        if result is None:
+            return None
+        td_residual, threshold = result
+        w = self.config.online_window
+        table = self.calibrator.get_table(w)
+        if table.dyn_rmse_threshold is not None and len(self._dyn_rmse_window) == w:
+            mean_dyn_rmse = sum(self._dyn_rmse_window) / len(self._dyn_rmse_window)
+            if mean_dyn_rmse > table.dyn_rmse_threshold:
+                td_residual = max(td_residual, threshold * (mean_dyn_rmse / table.dyn_rmse_threshold))
+        return td_residual, threshold
 
     @torch.no_grad()
-    def select_niche_ucb(self, state: Tensor, tau_oos: float | None = None) -> tuple[int, float]:
+    def select_niche_ucb(
+        self,
+        state: Tensor,
+        tau_oos: float | None = None,
+        exclude_niche: int | None = None,
+    ) -> tuple[int, float]:
         """Score all archive descriptors via w-step closed-loop rollouts of LatentActor."""
         wm_device, wm_dtype = _world_model_device_dtype(self.world_model)
         s = _align_flat_tensor(state, self.world_model.state_dim, "state", wm_device, wm_dtype)
@@ -557,8 +686,13 @@ class DualProcessAgent:
         cur_z = self.world_model.encode(s.unsqueeze(0), detach=True).expand(num_niches, -1)
 
         actions_list: list[Tensor] = []
+        use_base_nominal = self.use_base_on_nominal and self.actor.base_policy is not None
         for _ in range(w):
             act = self._call_actor(cur_z, descs)
+            if use_base_nominal:
+                base_act = self._call_base_policy(cur_z[self.nominal_niche : self.nominal_niche + 1])
+                act = act.clone()
+                act[self.nominal_niche] = base_act.squeeze(0)
             actions_list.append(act)
             cur_z = self.world_model.step_canonical_latent(cur_z, act)
 
@@ -569,7 +703,15 @@ class DualProcessAgent:
         raw_spread = self._select_raw_spread(stats.value_spread, stats.state_delta_spread)
         q_np = stats.mean_return.detach().cpu().numpy()
         u_cal = self.calibrator.scale(w, q_np, raw_spread)
-        return select_ucb_index(q_np, u_cal, self._ucb_counts, self._step, self.config, tau_oos=tau_oos)
+        return select_ucb_index(
+            q_np,
+            u_cal,
+            self._ucb_counts,
+            self._step,
+            self.config,
+            tau_oos=tau_oos,
+            exclude_niche=exclude_niche,
+        )
 
     @torch.no_grad()
     def plan_mppi(
@@ -577,17 +719,29 @@ class DualProcessAgent:
         state: Tensor,
         descriptor: Tensor,
         adapt_residual: bool | None = None,
+        use_base_warmstart: bool | None = None,
     ) -> tuple[Tensor, bool]:
         """Run uncertainty-penalized MPPI warm-started from System 1 with optional ridge adaptation."""
         wm_device, wm_dtype = _world_model_device_dtype(self.world_model)
         s = _align_flat_tensor(state, self.world_model.state_dim, "state", wm_device, wm_dtype)
         desc = _align_flat_tensor(descriptor, self.world_model.desc_dim, "descriptor", wm_device, wm_dtype)
         use_adapter = self._use_residual_adapter if adapt_residual is None else bool(adapt_residual)
+        if use_base_warmstart is None:
+            nom_desc = self.archive_descriptors[self.nominal_niche].to(device=desc.device, dtype=desc.dtype)
+            use_base = bool(
+                self.use_base_on_nominal
+                and self.actor.base_policy is not None
+                and torch.allclose(desc, nom_desc, atol=1e-6)
+            )
+        else:
+            use_base = bool(
+                use_base_warmstart and self.use_base_on_nominal and self.actor.base_policy is not None
+            )
         desc_1 = desc.reshape(1, -1)
         cur_z = self.world_model.encode(s.reshape(1, -1), detach=True)
         warm_actions: list[Tensor] = []
         for _ in range(self.config.mppi_horizon):
-            act = self._call_actor(cur_z, desc_1)
+            act = self._call_base_policy(cur_z) if use_base else self._call_actor(cur_z, desc_1)
             warm_actions.append(act.squeeze(0))
             cur_z = self.world_model.step_canonical_latent(cur_z, act)
         init_mean = torch.stack(warm_actions, dim=0)
@@ -633,20 +787,27 @@ class DualProcessAgent:
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             return action, StepInfo("system1", self._active_niche, td_res, thresh, None, False, elapsed_ms)
 
-        if not self._allow_niche_switch:
+        if not self._allow_niche_switch or self._switched_from_nominal:
             self._in_alert = True
             desc = self.archive_descriptors[self._active_niche].to(device=device, dtype=dtype)
-            action, adapted = self.plan_mppi(s, desc)
+            action, adapted = self.plan_mppi(
+                s,
+                desc,
+                use_base_warmstart=(self._active_niche == self.nominal_niche),
+            )
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             return action, StepInfo("system2_ra_mppi", self._active_niche, td_res, thresh, None, adapted, elapsed_ms)
 
         tau_oos = self.config.tau_oos_multiplier * self.calibrator.u_max(w)
-        best_niche, min_u_cal = self.select_niche_ucb(s, tau_oos=tau_oos)
+        exclude_niche = self._active_niche if self.archive_descriptors.shape[0] > 1 else None
+        best_niche, min_u_cal = self.select_niche_ucb(s, tau_oos=tau_oos, exclude_niche=exclude_niche)
 
         if min_u_cal <= tau_oos:
             self._active_niche = best_niche
+            self._switched_from_nominal = True
             # Flush pre-switch transitions so the newly selected niche is judged on its own clean w-step window.
             self._window.clear()
+            self._dyn_rmse_window.clear()
             self._steps_since_check = 0
             self._violation_streak = 0
             self._in_alert = False
@@ -656,6 +817,10 @@ class DualProcessAgent:
 
         self._in_alert = True
         desc = self.archive_descriptors[best_niche].to(device=device, dtype=dtype)
-        action, adapted = self.plan_mppi(s, desc)
+        action, adapted = self.plan_mppi(
+            s,
+            desc,
+            use_base_warmstart=(best_niche == self.nominal_niche),
+        )
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         return action, StepInfo("system2_ra_mppi", best_niche, td_res, thresh, min_u_cal, adapted, elapsed_ms)

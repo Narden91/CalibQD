@@ -35,6 +35,7 @@ from calibqd import (
     ValueEnsemble,
     WorldModelConfig,
     compute_bootstrapped_td_targets,
+    compute_bc_descriptor,
     compute_mc_returns,
     distill_archive,
     evaluate_policies_imagined_return,
@@ -367,3 +368,185 @@ def test_scripts_edge_cases_and_strict_json(tmp_path: Path, monkeypatch: pytest.
     assert qd_res["pen_gap"] is None
     assert qd_res["gap_reduction"] == 0.0
     json.dumps(run_val._sanitize_json({"pen_gap": qd_res["pen_gap"], "unpen_gap": qd_res["unpen_gap"]}), allow_nan=False)
+
+
+def test_c_bc_anchoring_and_benchmark_metrics(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    pytest.importorskip("mujoco")
+    run_val = _load_script_module("calibqd_test_run_val_cbc", "scripts/run_validation.py")
+    run_bench = _load_script_module("calibqd_test_run_bench_cbc", "scripts/run_benchmark.py")
+
+    eps = _make_dummy_episodes(18, length=10, state_dim=17, action_dim=6)
+    small_cfg = CalibQDConfig(
+        world_model=WorldModelConfig(latent_dim=8, hidden_dim=16, ensemble_size=2, horizon=3, online_window=2),
+        conformal=ConformalConfig(alpha=0.10, num_strata=1, fallback_strata=1, min_stratum_episodes=2, pac_delta=None),
+        agent=AgentConfig(online_window=2, mppi_horizon=2, mppi_samples=4, mppi_iterations=1),
+        train=TrainConfig(epochs=1, steps_per_epoch=1, val_batches=1, batch_size=4, distill_epochs=1, distill_steps_per_epoch=1, distill_batch_size=4, device="cpu"),
+        qd=QDConfig(grid_dims=(4, 4), batch_size=4, num_emitters=1, iterations=1),
+    )
+
+    # 1. Verify evolve_repertoire records history["bc_descriptor"] matching compute_bc_descriptor.
+    wm = ValueEnsemble(17, 6, 2, aux_dim=2, config=small_cfg.world_model)
+    wm.fit_normalizers(eps)
+    cal = MondrianEnsembleCalibrator(small_cfg.conformal)
+    slices = sample_calibration_slices(eps, horizon=3, rng=np.random.default_rng(0), device=torch.device("cpu"))
+    preds, targets, val_sp, dyn_sp = compute_bootstrapped_td_targets(wm, slices, gamma=0.99)
+    cal.fit_horizon(3, preds, targets, np.maximum(val_sp, dyn_sp))
+    spec = PolicySpec(latent_dim=8, hidden_dim=8, action_dim=6)
+    base_pol = BaseBCPolicy(latent_dim=8, action_dim=6, hidden_dim=16)
+    start_states = torch.as_tensor(np.stack([ep.states[0] for ep in eps[:2]], axis=0), dtype=torch.float32)
+    t_desc_fn = get_tensor_descriptor_fn("walker2d")
+    expected_c_bc = compute_bc_descriptor(
+        wm, cal, start_states, spec, t_desc_fn, horizon=3, uncertainty_source="max", base_policy=base_pol
+    )
+    _, qd_hist = evolve_repertoire(
+        wm, cal, start_states, spec, t_desc_fn, small_cfg.qd, horizon=3,
+        seed=0, uncertainty_source="max", require_state_anchor=True, base_policy=base_pol,
+    )
+    assert "bc_descriptor" in qd_hist
+    assert len(qd_hist["bc_descriptor"]) == 2
+    assert np.allclose(qd_hist["bc_descriptor"], expected_c_bc, atol=1e-6)
+
+    # 2. Verify run_validation & run_benchmark anchor DualProcessAgent on c_bc (nominal_niche=0) and include bc_base.
+    splits_cfg = {"train_frac": 0.67, "cal_frac": 0.17}
+    monkeypatch.setattr(run_val, "load_minari_episodes", lambda **kw: (eps, "Walker2d-v5", {}))
+    monkeypatch.setattr(run_bench, "load_minari_episodes", lambda **kw: (eps, "Walker2d-v5", {}))
+    monkeypatch.setattr(run_bench, "STANDARD_PERTURBATIONS", (DynamicsPerturbation("nominal"),))
+
+    recorded_agents: list[tuple[str, int, bool, np.ndarray]] = []
+    recorded_c_bcs: list[np.ndarray] = []
+
+    def _spy_evolve(tag: str, orig_fn):
+        def _wrapped(*args, **kwargs):
+            qd, hist = orig_fn(*args, **kwargs)
+            if not kwargs.get("unpenalized", False) and "bc_descriptor" in hist:
+                recorded_c_bcs.append(np.asarray(hist["bc_descriptor"], dtype=np.float64))
+            return qd, hist
+        return _wrapped
+
+    def _spy_agent(tag: str, orig_cls):
+        class _SpyDualProcessAgent(orig_cls):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                recorded_agents.append(
+                    (
+                        tag,
+                        self.nominal_niche,
+                        self.use_base_on_nominal,
+                        self.archive_descriptors[self.nominal_niche].detach().cpu().numpy().astype(np.float64),
+                    )
+                )
+        return _SpyDualProcessAgent
+
+    monkeypatch.setattr(run_val, "evolve_repertoire", _spy_evolve("val", run_val.evolve_repertoire))
+    monkeypatch.setattr(run_val, "DualProcessAgent", _spy_agent("val", DualProcessAgent))
+    monkeypatch.setattr(run_bench, "evolve_repertoire", _spy_evolve("bench", run_bench.evolve_repertoire))
+    monkeypatch.setattr(run_bench, "DualProcessAgent", _spy_agent("bench", DualProcessAgent))
+
+    val_res = run_val.run_task_validation(
+        "walker2d", ["dummy"], small_cfg, splits_cfg, {}, tmp_path,
+        probe_slices=1, top_elites_eval=1, eval_episodes=1, ra_mppi_episodes=1, max_eval_steps=5,
+    )
+    assert val_res["verdict"] in {"GO", "NO_GO"}
+    assert any(tag == "val" and niche == 0 and use_bc for tag, niche, use_bc, _ in recorded_agents)
+    val_c0 = [c0 for tag, _, _, c0 in recorded_agents if tag == "val"][-1]
+    assert np.allclose(val_c0, recorded_c_bcs[0], atol=1e-5)
+
+    seed0 = run_bench.run_single_seed(
+        "walker2d", ["dummy"], small_cfg, splits_cfg, seed=0, eval_episodes=1, max_eval_steps=5, uncertainty_source="max"
+    )
+    seed1 = run_bench.run_single_seed(
+        "walker2d", ["dummy"], small_cfg, splits_cfg, seed=1, eval_episodes=1, max_eval_steps=5, uncertainty_source="max"
+    )
+    assert "bc_base" in seed0["methods"]
+    assert "calibqd" in seed0["methods"]
+    bench_c0 = [c0 for tag, niche, use_bc, c0 in recorded_agents if tag == "bench" and niche == 0 and use_bc]
+    assert len(bench_c0) >= 2
+    assert np.allclose(bench_c0[0], recorded_c_bcs[1], atol=1e-5)
+
+    agg = run_bench.aggregate_seed_runs([seed0, seed1])
+    for metric_key in (
+        "num_seeds",
+        "return_mean",
+        "return_ci95",
+        "mean_step_ms",
+        "p_value_vs_calibqd",
+        "discounted_return_mean",
+        "s2_rate_mean",
+        "niche_switch_rate_mean",
+        "adapted_rate_mean",
+    ):
+        assert metric_key in agg["nominal"]["calibqd"]
+        assert metric_key in agg["nominal"]["bc_base"]
+
+
+def test_benchmark_resume_checkpoints(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    run_bench = _load_script_module("calibqd_test_run_bench_resume", "scripts/run_benchmark.py")
+
+    cfg_path = tmp_path / "cfg.json"
+    CalibQDConfig().to_json(cfg_path)
+    out_dir = tmp_path / "out"
+
+    calls: list[int] = []
+
+    def _fake_seed(task, dataset_ids, cfg, splits_cfg, seed, eval_episodes, max_eval_steps, uncertainty_source, max_episodes=None):
+        calls.append(seed)
+        base_summary = {
+            "mean_return": 10.0 + seed,
+            "mean_discounted_return": 8.0 + seed,
+            "mean_step_ms": 1.0,
+            "s2_rate": 0.1,
+            "niche_switch_rate": 0.05,
+            "adapted_rate": 0.02,
+        }
+        return {
+            "seed": seed,
+            "task": task,
+            "env_id": "Walker2d-v5",
+            "env_kwargs": {},
+            "methods": {"calibqd": {"nominal": base_summary}, "bc_base": {"nominal": base_summary}},
+        }
+
+    monkeypatch.setattr(run_bench, "run_single_seed", _fake_seed)
+
+    base_args = [
+        "--config", str(cfg_path),
+        "--task", "walker2d",
+        "--seeds", "0", "1",
+        "--eval-episodes", "1",
+        "--max-eval-steps", "5",
+        "--resume",
+        "--output-dir", str(out_dir),
+    ]
+    assert run_bench.main(base_args) == 0
+    assert calls == [0, 1]
+    assert (out_dir / "walker2d" / "seed_0.json").is_file()
+    assert (out_dir / "walker2d" / "seed_1.json").is_file()
+    assert (out_dir / "walker2d" / "results.json").is_file()
+
+    # Exact rerun with --resume skips both cached seeds.
+    calls.clear()
+    assert run_bench.main(base_args) == 0
+    assert calls == []
+
+    # Changing eval_episodes invalidates the cached seed_0.json and forces recomputation.
+    calls.clear()
+    changed_args = [
+        "--config", str(cfg_path),
+        "--task", "walker2d",
+        "--seeds", "0",
+        "--eval-episodes", "2",
+        "--max-eval-steps", "5",
+        "--resume",
+        "--output-dir", str(out_dir),
+    ]
+    assert run_bench.main(changed_args) == 0
+    assert calls == [0]
+
+    # Tampering config inside seed_0.json also invalidates the cache on --resume.
+    seed0_path = out_dir / "walker2d" / "seed_0.json"
+    seed0_data = json.loads(seed0_path.read_text(encoding="utf-8"))
+    seed0_data["config"]["world_model"]["horizon"] = 999
+    seed0_path.write_text(json.dumps(seed0_data), encoding="utf-8")
+    calls.clear()
+    assert run_bench.main(changed_args) == 0
+    assert calls == [0]

@@ -23,9 +23,11 @@ from calibqd import (
     LatentActor,
     MultiPolicyRouterBaseline,
     PolicySpec,
+    SingleElitePolicyAgent,
     UnadaptedOOSMPPIBaseline,
     ValueEnsemble,
     bootstrap_ci,
+    compute_bc_descriptor,
     distill_archive,
     evaluate_agent_in_env,
     evolve_repertoire,
@@ -157,7 +159,7 @@ def run_single_seed(
         device=device,
     )
     policy_spec = PolicySpec(cfg_seed.world_model.latent_dim, 8, action_dim, action_scale=1.0, residual_scale=0.5)
-    qd, _ = evolve_repertoire(
+    qd, hist = evolve_repertoire(
         wm,
         calibrator,
         start_states,
@@ -177,6 +179,21 @@ def run_single_seed(
         order = np.argsort(objs)[::-1]
         sols, descs, objs = sols[order], descs[order], objs[order]
 
+    raw_c_bc = hist.get("bc_descriptor")
+    if raw_c_bc is None:
+        raw_c_bc = compute_bc_descriptor(
+            world_model=wm,
+            calibrator=calibrator,
+            start_states=start_states,
+            policy_spec=policy_spec,
+            descriptor_fn=tensor_desc_fn,
+            horizon=h,
+            uncertainty_source=uncertainty_source,
+            base_policy=base_policy,
+        )
+    c_bc_np = np.asarray(raw_c_bc, dtype=np.float32).reshape(-1)
+    c_bc_t = torch.as_tensor(c_bc_np, dtype=torch.float32, device=device)
+
     actor = LatentActor(
         cfg_seed.world_model.latent_dim,
         desc_dim,
@@ -192,22 +209,36 @@ def run_single_seed(
     )
     if sols.shape[0] > 0:
         distill_archive(actor, wm, sols, descs, distill_states, policy_spec, cfg_seed.train, seed=seed, base_policy=base_policy)
-        archive_descs_t = torch.as_tensor(descs, dtype=torch.float32, device=device)
+        descs_t = torch.as_tensor(descs, dtype=torch.float32, device=device)
+        archive_descs_t = torch.cat([c_bc_t.unsqueeze(0), descs_t], dim=0)
     else:
-        archive_descs_t = torch.full((1, desc_dim), 0.5, dtype=torch.float32, device=device)
+        archive_descs_t = c_bc_t.unsqueeze(0)
 
     top_desc = archive_descs_t[0]
+    zero_param = np.zeros(policy_spec.param_dim, dtype=np.float32)
     agents: dict[str, Any] = {
-        "calibqd": DualProcessAgent(actor, wm, calibrator, archive_descs_t, cfg_seed.agent, uncertainty_source),
-        "direct_takeover": DirectTakeoverBaseline(actor, wm, calibrator, archive_descs_t, cfg_seed.agent, uncertainty_source),
-        "unadapted_oos_mppi": UnadaptedOOSMPPIBaseline(actor, wm, calibrator, archive_descs_t, cfg_seed.agent, uncertainty_source),
+        "calibqd": DualProcessAgent(
+            actor, wm, calibrator, archive_descs_t, cfg_seed.agent, uncertainty_source,
+            nominal_niche=0, use_base_on_nominal=True,
+        ),
+        "bc_base": SingleElitePolicyAgent(wm, zero_param, policy_spec, niche_index=0, base_policy=base_policy),
+        "direct_takeover": DirectTakeoverBaseline(
+            actor, wm, calibrator, archive_descs_t, cfg_seed.agent, uncertainty_source,
+            nominal_niche=0, use_base_on_nominal=True,
+        ),
+        "unadapted_oos_mppi": UnadaptedOOSMPPIBaseline(
+            actor, wm, calibrator, archive_descs_t, cfg_seed.agent, uncertainty_source,
+            nominal_niche=0, use_base_on_nominal=True,
+        ),
         "always_on_mpc": AlwaysOnMPCBaseline(wm, top_desc, cfg_seed.agent, beta_uncertainty=0.0, adapt_residual=False),
         "soda_mpc_style": AlwaysOnMPCBaseline(wm, top_desc, cfg_seed.agent, beta_uncertainty=cfg_seed.agent.mppi_beta_uncertainty, adapt_residual=False),
         "always_on_ra_mppi": AlwaysOnMPCBaseline(wm, top_desc, cfg_seed.agent, beta_uncertainty=cfg_seed.agent.mppi_beta_uncertainty, adapt_residual=True),
     }
     if sols.shape[0] > 0:
+        elites_with_bc = np.concatenate([zero_param[None, :], np.asarray(sols, dtype=np.float32)], axis=0)
+        descs_with_bc = np.concatenate([c_bc_np[None, :], np.asarray(descs, dtype=np.float32)], axis=0)
         agents["multi_policy_router"] = MultiPolicyRouterBaseline(
-            wm, sols, descs, policy_spec, calibrator, cfg_seed.agent, uncertainty_source, allow_system2=True, base_policy=base_policy,
+            wm, elites_with_bc, descs_with_bc, policy_spec, calibrator, cfg_seed.agent, uncertainty_source, allow_system2=True, base_policy=base_policy,
         )
 
     per_method: dict[str, dict[str, Any]] = {}
@@ -234,19 +265,18 @@ def aggregate_seed_runs(seed_runs: list[dict[str, Any]]) -> dict[str, Any]:
     for pert in pert_names:
         summary[pert] = {}
         for method in method_names:
+            method_runs = [run["methods"][method][pert] for run in seed_runs if method in run["methods"]]
             paired_calib = [
                 run["methods"]["calibqd"][pert]["mean_return"]
                 for run in seed_runs
                 if method in run["methods"]
             ]
-            rets = np.array(
-                [run["methods"][method][pert]["mean_return"] for run in seed_runs if method in run["methods"]],
-                dtype=np.float64,
-            )
-            lat = np.array(
-                [run["methods"][method][pert]["mean_step_ms"] for run in seed_runs if method in run["methods"]],
-                dtype=np.float64,
-            )
+            rets = np.array([m["mean_return"] for m in method_runs], dtype=np.float64)
+            lat = np.array([m["mean_step_ms"] for m in method_runs], dtype=np.float64)
+            disc_rets = np.array([m["mean_discounted_return"] for m in method_runs], dtype=np.float64)
+            s2_rates = np.array([m["s2_rate"] for m in method_runs], dtype=np.float64)
+            switch_rates = np.array([m["niche_switch_rate"] for m in method_runs], dtype=np.float64)
+            adapted_rates = np.array([m["adapted_rate"] for m in method_runs], dtype=np.float64)
             mean_r, lo_r, hi_r = bootstrap_ci(rets, seed=42)
             p_val = (
                 1.0
@@ -259,6 +289,10 @@ def aggregate_seed_runs(seed_runs: list[dict[str, Any]]) -> dict[str, Any]:
                 "return_ci95": [lo_r, hi_r],
                 "mean_step_ms": float(np.mean(lat)),
                 "p_value_vs_calibqd": p_val,
+                "discounted_return_mean": float(np.mean(disc_rets)),
+                "s2_rate_mean": float(np.mean(s2_rates)),
+                "niche_switch_rate_mean": float(np.mean(switch_rates)),
+                "adapted_rate_mean": float(np.mean(adapted_rates)),
             }
     return summary
 
@@ -290,6 +324,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--eval-episodes", type=int, default=5)
     parser.add_argument("--max-eval-steps", type=int, default=1000)
     parser.add_argument("--max-episodes", type=int, default=None)
+    parser.add_argument("--resume", action="store_true")
     parser.add_argument("--output-dir", type=Path, default=Path("outputs/benchmarks"))
     args = parser.parse_args(argv)
 
@@ -313,13 +348,61 @@ def main(argv: list[str] | None = None) -> int:
         json.dumps(_sanitize_json(effective_meta), indent=2, allow_nan=False) + "\n", encoding="utf-8"
     )
 
-    runs = [
-        run_single_seed(
-            args.task, dataset_ids, cfg, splits_cfg, seed, args.eval_episodes, args.max_eval_steps,
-            args.uncertainty_source, max_episodes=args.max_episodes,
+    runs: list[dict[str, Any]] = []
+    for seed in args.seeds:
+        seed_meta = _sanitize_json(
+            {
+                "task": args.task,
+                "seed": seed,
+                "config": cfg.to_dict(),
+                "uncertainty_source": args.uncertainty_source,
+                "eval_episodes": args.eval_episodes,
+                "max_eval_steps": args.max_eval_steps,
+                "max_episodes": args.max_episodes,
+                "dataset_ids": dataset_ids,
+                "splits": dict(splits_cfg),
+            }
         )
-        for seed in args.seeds
-    ]
+        seed_file = out_dir / f"seed_{seed}.json"
+        cached_run: dict[str, Any] | None = None
+        if args.resume and seed_file.is_file():
+            try:
+                cached = json.loads(seed_file.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                cached = None
+            if (
+                isinstance(cached, Mapping)
+                and isinstance(cached.get("methods"), Mapping)
+                and all(k in cached and _sanitize_json(cached[k]) == expected for k, expected in seed_meta.items())
+            ):
+                cached_run = {
+                    "seed": cached["seed"],
+                    "task": cached["task"],
+                    "env_id": cached.get("env_id"),
+                    "env_kwargs": cached.get("env_kwargs", {}),
+                    "methods": cached["methods"],
+                }
+
+        if cached_run is not None:
+            runs.append(cached_run)
+            continue
+
+        run_result = run_single_seed(
+            args.task,
+            dataset_ids,
+            cfg,
+            splits_cfg,
+            seed,
+            args.eval_episodes,
+            args.max_eval_steps,
+            args.uncertainty_source,
+            max_episodes=args.max_episodes,
+        )
+        seed_payload = {**run_result, **seed_meta}
+        seed_file.write_text(
+            json.dumps(_sanitize_json(seed_payload), indent=2, allow_nan=False) + "\n", encoding="utf-8"
+        )
+        runs.append(run_result)
     aggregated = aggregate_seed_runs(runs)
     payload = {"task": args.task, "seeds": args.seeds, "aggregated": aggregated, "seed_runs": runs}
     (out_dir / "results.json").write_text(

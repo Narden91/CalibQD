@@ -26,6 +26,7 @@ from calibqd import (
     SingleElitePolicyAgent,
     UnadaptedOOSMPPIBaseline,
     ValueEnsemble,
+    compute_bc_descriptor,
     distill_archive,
     evaluate_agent_in_env,
     evaluate_policies_imagined_return,
@@ -496,9 +497,24 @@ def _evaluate_archive_and_niches(
             1 for idx, ret in shift_by_idx.items() if idx != nom_top1_idx and ret >= threshold_ret
         )
 
+    raw_c_bc = hist_pen.get("bc_descriptor")
+    if raw_c_bc is None:
+        raw_c_bc = compute_bc_descriptor(
+            world_model=world_model,
+            calibrator=calibrator,
+            start_states=start_states,
+            policy_spec=policy_spec,
+            descriptor_fn=tensor_desc_fn,
+            horizon=h,
+            uncertainty_source=selected_source,
+            base_policy=base_policy,
+        )
+    bc_descriptor = np.asarray(raw_c_bc, dtype=np.float32).reshape(-1)
+
     return {
         "sol_pen": sol_pen,
         "desc_pen": desc_pen,
+        "bc_descriptor": bc_descriptor,
         "archive_fill": archive_fill,
         "unpen_fill": unpen_fill,
         "unpen_elites": int(sol_unpen.shape[0]),
@@ -614,6 +630,27 @@ def run_task_validation(
         dtype=torch.float32,
         device=device,
     )
+    raw_c_bc = qd_res.get("hist_pen", {}).get("bc_descriptor")
+    if raw_c_bc is None:
+        raw_c_bc = qd_res.get("bc_descriptor")
+    if raw_c_bc is None:
+        bc_start_states = torch.as_tensor(
+            sample_initial_states(wm_train_eps, count=4, rng=np.random.default_rng(cfg.seed + 8)),
+            dtype=torch.float32,
+            device=device,
+        )
+        raw_c_bc = compute_bc_descriptor(
+            world_model=world_model,
+            calibrator=selected_calibrator,
+            start_states=bc_start_states,
+            policy_spec=policy_spec,
+            descriptor_fn=tensor_desc_fn,
+            horizon=h,
+            uncertainty_source=selected_source,
+            base_policy=base_policy,
+        )
+    c_bc_t = torch.as_tensor(raw_c_bc, dtype=torch.float32, device=device).reshape(-1)
+
     distill_hist: dict[str, list[float]] = {"train_mse": [], "val_mse": []}
     if sol_pen.shape[0] > 0:
         distill_hist = distill_archive(
@@ -627,9 +664,10 @@ def run_task_validation(
             seed=cfg.seed,
             base_policy=base_policy,
         )
-        archive_descs_t = torch.as_tensor(desc_pen, dtype=torch.float32, device=device)
+        descs_t = torch.as_tensor(desc_pen, dtype=torch.float32, device=device)
+        archive_descs_t = torch.cat([c_bc_t.unsqueeze(0), descs_t], dim=0)
     else:
-        archive_descs_t = torch.full((1, world_model.desc_dim), 0.5, dtype=torch.float32, device=device)
+        archive_descs_t = c_bc_t.unsqueeze(0)
 
     nominal_pert = DynamicsPerturbation("nominal")
     shift_pert = DynamicsPerturbation("mass_1.5x_act_0.7x", mass_scale=1.5, actuator_gain=0.7)
@@ -645,9 +683,25 @@ def run_task_validation(
     )
 
     severe_agent_cfg = replace(cfg.agent, allow_niche_switch=False)
-    ra_agent = DualProcessAgent(actor, world_model, selected_calibrator, archive_descs_t, severe_agent_cfg, selected_source)
+    ra_agent = DualProcessAgent(
+        actor,
+        world_model,
+        selected_calibrator,
+        archive_descs_t,
+        severe_agent_cfg,
+        selected_source,
+        nominal_niche=0,
+        use_base_on_nominal=True,
+    )
     unadapted_agent = UnadaptedOOSMPPIBaseline(
-        actor, world_model, selected_calibrator, archive_descs_t, severe_agent_cfg, selected_source
+        actor,
+        world_model,
+        selected_calibrator,
+        archive_descs_t,
+        severe_agent_cfg,
+        selected_source,
+        nominal_niche=0,
+        use_base_on_nominal=True,
     )
     ra_summary = evaluate_agent_in_env(
         env_id, ra_agent, severe_pert, ra_mppi_episodes, max_eval_steps, cfg.seed + 400, device,
@@ -659,7 +713,16 @@ def run_task_validation(
     )
     ra_gain = (ra_summary.mean_return - unadapted_summary.mean_return) / max(abs(unadapted_summary.mean_return), 1.0)
 
-    full_agent = DualProcessAgent(actor, world_model, selected_calibrator, archive_descs_t, cfg.agent, selected_source)
+    full_agent = DualProcessAgent(
+        actor,
+        world_model,
+        selected_calibrator,
+        archive_descs_t,
+        cfg.agent,
+        selected_source,
+        nominal_niche=0,
+        use_base_on_nominal=True,
+    )
     full_nom_summary = evaluate_agent_in_env(
         env_id, full_agent, nominal_pert, eval_episodes, max_eval_steps, cfg.seed + 500, device,
         gamma=gamma, env_kwargs=env_kwargs,

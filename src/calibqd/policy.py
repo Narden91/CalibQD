@@ -83,7 +83,11 @@ class LatentActor(nn.Module):
         delta = torch.tanh(self.net(zc))
         if self.base_policy is not None:
             with torch.no_grad():
-                base_act = self.base_policy(z_det)
+                bp_ref = next(self.base_policy.parameters(), None)
+                if bp_ref is None:
+                    bp_ref = next(self.base_policy.buffers(), None)
+                z_bp = z_det.to(device=bp_ref.device, dtype=bp_ref.dtype) if bp_ref is not None else z_det
+                base_act = self.base_policy(z_bp).to(device=z_det.device, dtype=z_det.dtype)
             return torch.clamp(
                 base_act + delta * (self.residual_scale * self.action_scale),
                 -self.action_scale,

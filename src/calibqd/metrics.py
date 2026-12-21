@@ -229,6 +229,26 @@ def fit_calibrators(
 
     calibrators = {src: MondrianEnsembleCalibrator(cfg.conformal) for src in sources}
     for horizon, slices in slices_by_h.items():
+        use_pac = horizon == w
+        dyn_rmse_threshold: float | None = None
+        if horizon == w and world_model.state_delta_anchor is not None:
+            anchor = world_model.state_delta_anchor
+            was_anchor_training = anchor.training
+            anchor.eval()
+            try:
+                with torch.no_grad():
+                    a_param = next(anchor.parameters())
+                    s_seq = slices["states"].to(device=a_param.device, dtype=a_param.dtype)
+                    a_seq = slices["actions"].to(device=a_param.device, dtype=a_param.dtype)
+                    s_in = s_seq[:, :-1, :]
+                    ns_in = s_seq[:, 1:, :]
+                    nom_delta, _ = anchor.predict_stats(s_in, a_seq)
+                    norm_err = (ns_in - s_in - nom_delta) / anchor.delta_std
+                    errs = norm_err.pow(2).mean(dim=(1, 2)).sqrt().detach().cpu().numpy()
+                dyn_rmse_threshold = max(float(np.quantile(errs, 0.95)) * 1.75, 1e-6)
+            finally:
+                anchor.train(was_anchor_training)
+
         preds, targets, val_spread, dyn_spread = compute_bootstrapped_td_targets(
             world_model, slices, gamma=cfg.world_model.gamma
         )
@@ -248,10 +268,19 @@ def fit_calibrators(
                     raw_by_source[src],
                     value_ref_scale=val_ref,
                     state_delta_ref_scale=dyn_ref,
+                    use_pac=use_pac,
+                    dyn_rmse_threshold=dyn_rmse_threshold,
                 )
         else:
             if "value" in calibrators:
-                calibrators["value"].fit_horizon(horizon, preds, targets, val_spread)
+                calibrators["value"].fit_horizon(
+                    horizon,
+                    preds,
+                    targets,
+                    val_spread,
+                    use_pac=use_pac,
+                    dyn_rmse_threshold=dyn_rmse_threshold,
+                )
             calibrators.pop("state_delta", None)
             calibrators.pop("max", None)
     return calibrators

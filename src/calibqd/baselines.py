@@ -20,7 +20,7 @@ from calibqd.agent import (
     StepInfo,
     _align_flat_tensor,
     _world_model_device_dtype,
-    compute_state_delta_residual,
+    compute_state_delta_residual_and_nominal,
     compute_window_td_residual,
     run_mppi_plan,
     select_ucb_index,
@@ -113,8 +113,13 @@ class AlwaysOnMPCBaseline:
         )
         if self.residual_adapter is None:
             return
-        residual = compute_state_delta_residual(self.world_model, s, a, ns)
-        self.residual_adapter.add(s, a, residual)
+        residual, nom_delta = compute_state_delta_residual_and_nominal(self.world_model, s, a, ns)
+        self.residual_adapter.add(
+            s,
+            a,
+            residual,
+            nom_delta=nom_delta if self.world_model.state_delta_anchor is not None else None,
+        )
 
     @torch.no_grad()
     def act(self, state: Tensor) -> tuple[Tensor, StepInfo]:
@@ -148,6 +153,8 @@ class DirectTakeoverBaseline(DualProcessAgent):
         archive_descriptors: Tensor,
         config: AgentConfig | None = None,
         uncertainty_source: str = "value",
+        nominal_niche: int = 0,
+        use_base_on_nominal: bool = True,
     ) -> None:
         patched = replace(config or AgentConfig(), allow_niche_switch=False)
         super().__init__(
@@ -157,6 +164,8 @@ class DirectTakeoverBaseline(DualProcessAgent):
             archive_descriptors=archive_descriptors,
             config=patched,
             uncertainty_source=uncertainty_source,
+            nominal_niche=nominal_niche,
+            use_base_on_nominal=use_base_on_nominal,
         )
 
 
@@ -171,6 +180,8 @@ class UnadaptedOOSMPPIBaseline(DualProcessAgent):
         archive_descriptors: Tensor,
         config: AgentConfig | None = None,
         uncertainty_source: str = "value",
+        nominal_niche: int = 0,
+        use_base_on_nominal: bool = True,
     ) -> None:
         patched = replace(config or AgentConfig(), use_residual_adapter=False)
         super().__init__(
@@ -180,6 +191,8 @@ class UnadaptedOOSMPPIBaseline(DualProcessAgent):
             archive_descriptors=archive_descriptors,
             config=patched,
             uncertainty_source=uncertainty_source,
+            nominal_niche=nominal_niche,
+            use_base_on_nominal=use_base_on_nominal,
         )
 
 
@@ -371,8 +384,13 @@ class MultiPolicyRouterBaseline:
         self._window.append((s, a, reward_f))
         self._steps_since_check += 1
         if self.residual_adapter is not None:
-            residual = compute_state_delta_residual(self.world_model, s, a, ns)
-            self.residual_adapter.add(s, a, residual)
+            residual, nom_delta = compute_state_delta_residual_and_nominal(self.world_model, s, a, ns)
+            self.residual_adapter.add(
+                s,
+                a,
+                residual,
+                nom_delta=nom_delta if self.world_model.state_delta_anchor is not None else None,
+            )
 
     def _select_raw_spread(self, value_spread: Tensor, state_delta_spread: Tensor | None) -> np.ndarray:
         val_np = value_spread.detach().cpu().numpy()
@@ -410,7 +428,12 @@ class MultiPolicyRouterBaseline:
         )
 
     @torch.no_grad()
-    def select_elite_ucb(self, state: Tensor, tau_oos: float | None = None) -> tuple[int, float]:
+    def select_elite_ucb(
+        self,
+        state: Tensor,
+        tau_oos: float | None = None,
+        exclude_niche: int | None = None,
+    ) -> tuple[int, float]:
         """Score all K archive elite policies via parallel w-step latent rollouts and UCB."""
         wm_device, wm_dtype = _world_model_device_dtype(self.world_model)
         s = _align_flat_tensor(state, self.world_model.state_dim, "state", wm_device, wm_dtype)
@@ -433,7 +456,15 @@ class MultiPolicyRouterBaseline:
         raw_np = self._select_raw_spread(stats.value_spread, stats.state_delta_spread)
         q_np = stats.mean_return.detach().cpu().numpy()
         u_score = self.calibrator.scale(w, q_np, raw_np) if self.calibrator is not None else raw_np
-        return select_ucb_index(q_np, u_score, self._ucb_counts, self._step, self.config, tau_oos=tau_oos)
+        return select_ucb_index(
+            q_np,
+            u_score,
+            self._ucb_counts,
+            self._step,
+            self.config,
+            tau_oos=tau_oos,
+            exclude_niche=exclude_niche,
+        )
 
     def _elite_action(self, state: Tensor, elite_idx: int) -> Tensor:
         wm_device, wm_dtype = _world_model_device_dtype(self.world_model)
@@ -488,7 +519,8 @@ class MultiPolicyRouterBaseline:
             return action, StepInfo("system1", self._active_niche, td_res, thresh, None, False, elapsed_ms)
 
         tau_oos = self.config.tau_oos_multiplier * self.calibrator.u_max(w)
-        best_idx, min_u_cal = self.select_elite_ucb(s, tau_oos=tau_oos)
+        exclude_niche = self._active_niche if self.elite_solutions.shape[0] > 1 else None
+        best_idx, min_u_cal = self.select_elite_ucb(s, tau_oos=tau_oos, exclude_niche=exclude_niche)
 
         if self.allow_system2 and min_u_cal > tau_oos:
             self._in_alert = True

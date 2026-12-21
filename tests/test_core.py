@@ -31,6 +31,7 @@ from calibqd import (
     ValueEnsemble,
     WorldModelConfig,
     batched_policy_actions,
+    compute_bc_descriptor,
     compute_mc_returns,
     distill_archive,
     evaluate_candidates_in_world_model,
@@ -325,11 +326,22 @@ def test_controllers_dtype_device_and_residual_adapter_shapes() -> None:
         assert next(actor.parameters()).dtype == torch.float64
         assert next(base_policy.parameters()).dtype == torch.float64
 
-    # Check batched_policy_actions / single_policy_action dtype & empty-batch rollout guards.
+    # Check batched_policy_actions / single_policy_action / LatentActor cross-dtype & empty-batch rollout guards.
     z32 = torch.zeros((2, latent_dim), dtype=torch.float32)
     assert batched_policy_actions(sols, z32, spec, base_policy=base_policy).shape == (2, action_dim)
     assert single_policy_action(sols[0], z32[:1], spec, base_policy=base_policy).shape == (1, action_dim)
     assert next(base_policy.parameters()).dtype == torch.float64
+    base_pol_f32 = BaseBCPolicy(latent_dim=latent_dim, action_dim=action_dim, hidden_dim=16)
+    actor_f64_mixed = LatentActor(
+        latent_dim=latent_dim, desc_dim=desc_dim, action_dim=action_dim, hidden_dim=16, base_policy=base_pol_f32
+    ).to(dtype=torch.float64)
+    base_pol_f32.to(dtype=torch.float32)
+    out_f64 = actor_f64_mixed(
+        torch.zeros((2, latent_dim), dtype=torch.float64),
+        torch.zeros((2, desc_dim), dtype=torch.float64),
+    )
+    assert out_f64.dtype == torch.float64 and torch.all(torch.isfinite(out_f64))
+    assert next(base_pol_f32.parameters()).dtype == torch.float32
     empty_act = batched_policy_actions(torch.empty((0, spec.param_dim)), torch.empty((0, latent_dim)), spec)
     assert empty_act.shape == (0, action_dim)
     with pytest.raises(ValueError, match="start_states"):
@@ -603,3 +615,300 @@ def test_zero_penalty_with_inf_uncertainty_and_nan_umax() -> None:
 
     with pytest.raises(ValueError, match="u_max"):
         UncertaintyCMAMAE(solution_dim=4, u_max=float("nan"))
+
+
+@pytest.mark.parametrize("bad_delta", [0.0, -0.05, 1.0, 1.2, float("nan"), float("inf")])
+def test_pac_beta_binomial_invalid_delta(bad_delta: float) -> None:
+    with pytest.raises(ValueError, match="pac_delta"):
+        ConformalConfig(alpha=0.10, pac_delta=bad_delta)
+
+
+def test_pac_beta_binomial_calibration() -> None:
+    rng = np.random.default_rng(101)
+
+    def make_cal_data(n: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        preds = np.linspace(0.0, 100.0, n)
+        spreads = np.full(n, 0.25)
+        # Distinct, non-constant residuals within each stratum ensure higher rank r* yields strictly larger scale.
+        residuals = rng.uniform(0.5, 3.0, size=n)
+        targets = preds + residuals * spreads
+        return preds, targets, spreads
+
+    # 1. On m_g >= 113 (4 * 113 = 452), pac_delta=0.10 selects higher rank r* -> strictly larger scales than None.
+    preds_4, targets_4, spreads_4 = make_cal_data(452)
+    cal_marginal = MondrianEnsembleCalibrator(
+        ConformalConfig(alpha=0.10, num_strata=4, fallback_strata=3, min_stratum_episodes=40, pac_delta=None)
+    )
+    cal_pac = MondrianEnsembleCalibrator(
+        ConformalConfig(alpha=0.10, num_strata=4, fallback_strata=3, min_stratum_episodes=40, pac_delta=0.10)
+    )
+    t_marg_4 = cal_marginal.fit_horizon(5, preds_4, targets_4, spreads_4)
+    t_pac_4 = cal_pac.fit_horizon(5, preds_4, targets_4, spreads_4)
+    assert t_pac_4.num_strata == 4
+    assert np.all(np.isfinite(t_pac_4.scales))
+    assert np.all(t_pac_4.scales > t_marg_4.scales)
+
+    # 2. Fallback to G=3 strata (135 episodes -> m_g=45) remains finite and tighter than marginal.
+    preds_3, targets_3, spreads_3 = make_cal_data(135)
+    t_marg_3 = cal_marginal.fit_horizon(5, preds_3, targets_3, spreads_3)
+    t_pac_3 = cal_pac.fit_horizon(5, preds_3, targets_3, spreads_3)
+    assert t_pac_3.num_strata == 3
+    assert np.all(np.isfinite(t_pac_3.scales))
+    assert np.all(t_pac_3.scales > t_marg_3.scales)
+
+    # 3. Large m (m_g = 1500 -> 6000 episodes) runs cleanly in log-space without overflow.
+    preds_lg, targets_lg, spreads_lg = make_cal_data(6000)
+    t_marg_lg = cal_marginal.fit_horizon(5, preds_lg, targets_lg, spreads_lg)
+    t_pac_lg = cal_pac.fit_horizon(5, preds_lg, targets_lg, spreads_lg)
+    assert t_pac_lg.num_strata == 4
+    assert np.all(np.isfinite(t_pac_lg.scales))
+    assert np.all(t_pac_lg.scales >= t_marg_lg.scales)
+
+    # 4. use_pac=False/True per-horizon override and dyn_rmse_threshold validation.
+    t_override_false = cal_pac.fit_horizon(25, preds_4, targets_4, spreads_4, use_pac=False, dyn_rmse_threshold=0.5)
+    t_override_true = cal_pac.fit_horizon(26, preds_4, targets_4, spreads_4, use_pac=True)
+    assert np.allclose(t_override_false.scales, t_marg_4.scales)
+    assert np.allclose(t_override_true.scales, t_pac_4.scales)
+    assert t_override_false.dyn_rmse_threshold == pytest.approx(0.5)
+    for bad_thresh in (0.0, -0.5, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="dyn_rmse_threshold"):
+            cal_pac.fit_horizon(5, preds_4, targets_4, spreads_4, dyn_rmse_threshold=bad_thresh)
+
+
+def test_dual_process_agent_bc_startup_and_exclude_niche() -> None:
+    torch.manual_seed(42)
+    state_dim, action_dim, desc_dim, latent_dim = 4, 2, 2, 8
+
+    def build_system(desc1_spread: float) -> tuple[DualProcessAgent, BaseBCPolicy, LatentActor, ValueEnsemble]:
+        wm = ValueEnsemble(
+            state_dim=state_dim,
+            action_dim=action_dim,
+            desc_dim=desc_dim,
+            config=WorldModelConfig(
+                latent_dim=latent_dim,
+                hidden_dim=16,
+                ensemble_size=2,
+                horizon=3,
+                online_window=2,
+                use_state_delta_anchor=True,
+            ),
+        )
+        # Zero encoder/dynamics/reward/value linears while keeping LayerNorm weights=1;
+        # make value_heads agree on desc=[0, 0] (spread=0) and disagree on desc=[1, 1] (spread ~ desc1_spread).
+        with torch.no_grad():
+            for module in (wm.encoder, wm.dynamics_heads, wm.reward_heads, wm.aux_heads, wm.value_heads):
+                for p in module.parameters():
+                    p.zero_()
+            for ln in wm.value_heads.norms:
+                ln.weight.fill_(1.0)
+            if wm.state_delta_anchor is not None:
+                for p in wm.state_delta_anchor.parameters():
+                    p.zero_()
+            half = wm.config.hidden_dim // 2
+            wm.value_heads.linears[0].weight[:, -desc_dim:, :half] = 1.0
+            wm.value_heads.linears[0].weight[:, -desc_dim:, half:] = -1.0
+            wm.value_heads.linears[1].weight[:, :half, :half] = 1.0
+            wm.value_heads.linears[1].weight[:, :half, half:] = -1.0
+            wm.value_heads.out_layer.weight[0, :half, 0] = desc1_spread
+            wm.value_heads.out_layer.weight[1, :half, 0] = -desc1_spread
+
+        base_policy = BaseBCPolicy(latent_dim=latent_dim, action_dim=action_dim, hidden_dim=16)
+        with torch.no_grad():
+            for p in base_policy.parameters():
+                p.zero_()
+            # Base policy outputs tanh([0.4, -0.4]), distinct from actor residual.
+            base_policy.net[-1].bias.copy_(torch.tensor([0.4, -0.4]))
+
+        actor = LatentActor(
+            latent_dim=latent_dim,
+            desc_dim=desc_dim,
+            action_dim=action_dim,
+            hidden_dim=16,
+            base_policy=base_policy,
+            residual_scale=0.5,
+        )
+        with torch.no_grad():
+            for p in actor.net.parameters():
+                p.zero_()
+            actor.net[-1].bias.copy_(torch.tensor([-2.0, 2.0]))
+
+        cal = MondrianEnsembleCalibrator(ConformalConfig(alpha=0.10, num_strata=4, min_stratum_episodes=40, pac_delta=None))
+        rng = np.random.default_rng(7)
+        p = rng.uniform(-5.0, 5.0, size=160)
+        cal.fit_horizon(2, p, p + rng.normal(0.0, 0.05, size=160), np.full(160, 0.05))
+
+        descs = torch.tensor([[0.0, 0.0], [1.0, 1.0]], dtype=torch.float32)
+        cfg = AgentConfig(
+            online_window=2,
+            confirm_windows=1,
+            tau_oos_multiplier=1.25,
+            mppi_horizon=2,
+            mppi_samples=6,
+            mppi_iterations=1,
+        )
+        agent = DualProcessAgent(
+            actor=actor,
+            world_model=wm,
+            calibrator=cal,
+            archive_descriptors=descs,
+            config=cfg,
+            uncertainty_source="value",
+            nominal_niche=0,
+            use_base_on_nominal=True,
+        )
+        return agent, base_policy, actor, wm
+
+    # 1. Nominal BC startup & validation of nominal_niche bounds.
+    agent_switch, base_pol, actor, wm = build_system(desc1_spread=0.0)
+    with pytest.raises(ValueError, match="nominal_niche"):
+        DualProcessAgent(actor, wm, agent_switch.calibrator, agent_switch.archive_descriptors, nominal_niche=2)
+    with pytest.raises(ValueError, match="nominal_niche"):
+        DualProcessAgent(actor, wm, agent_switch.calibrator, agent_switch.archive_descriptors, nominal_niche=-1)
+
+    agent_switch.reset_episode()
+    assert agent_switch._active_niche == 0
+    s0 = torch.zeros(state_dim)
+    z0 = wm.encode(s0.unsqueeze(0), detach=True)
+    expected_bc = torch.clamp(base_pol(z0), -actor.action_scale, actor.action_scale).squeeze(0)
+    distorted_actor = actor(z0, agent_switch.archive_descriptors[0].unsqueeze(0)).squeeze(0)
+    assert not torch.allclose(expected_bc, distorted_actor, atol=1e-2)
+
+    act0, info0 = agent_switch.act(s0)
+    assert info0.mode == "system1"
+    assert info0.active_niche == 0
+    assert torch.allclose(act0, expected_bc, atol=1e-6)
+    assert torch.allclose(agent_switch._system1_action(s0, 0), expected_bc, atol=1e-6)
+
+    # 2. Confirmed TD violation with another niche in support -> switches to niche != 0,
+    #    and a subsequent violation on niche 1 escalates directly to system2_ra_mppi (_switched_from_nominal).
+    for _ in range(2):
+        agent_switch.observe_transition(s0, act0, 1000.0, s0)
+    act_sw, info_sw = agent_switch.act(s0)
+    assert info_sw.mode == "niche_switch"
+    assert info_sw.active_niche == 1
+    assert torch.all(torch.isfinite(act_sw))
+
+    for _ in range(2):
+        agent_switch.observe_transition(s0, act_sw, 1000.0, s0)
+    act_post_sw, info_post_sw = agent_switch.act(s0)
+    assert info_post_sw.mode == "system2_ra_mppi"
+    assert info_post_sw.active_niche == 1
+    assert torch.all(torch.isfinite(act_post_sw))
+
+    # 3. Failing niche 0 is in support (u_cal[0] <= tau_oos) while niche 1 is OOS (u_cal[1] > tau_oos):
+    #    exclude_niche=0 must mask niche 0 out of min_u so it escalates to system2_ra_mppi instead of niche_switch.
+    agent_oos, _, _, _ = build_system(desc1_spread=50.0)
+    agent_oos.reset_episode()
+    for _ in range(2):
+        a_step, _ = agent_oos.act(s0)
+        agent_oos.observe_transition(s0, a_step, 1000.0, s0)
+    act_s2, info_s2 = agent_oos.act(s0)
+    assert info_s2.mode == "system2_ra_mppi"
+    assert torch.all(torch.isfinite(act_s2))
+
+    # Direct boundary check on select_ucb_index(exclude_niche=...).
+    ucb_cfg = AgentConfig(online_window=2)
+    with pytest.raises(ValueError, match="exclude_niche"):
+        select_ucb_index(np.array([1.0, 2.0]), np.array([0.1, 0.2]), np.zeros(2), 0, ucb_cfg, exclude_niche=2)
+    idx, min_u = select_ucb_index(
+        np.array([10.0, 1.0]), np.array([0.05, 50.0]), np.zeros(2), 0, ucb_cfg, tau_oos=1.0, exclude_niche=0
+    )
+    assert idx == 1
+    assert np.isclose(min_u, 50.0)
+
+
+def test_compute_bc_descriptor() -> None:
+    torch.manual_seed(55)
+    state_dim, action_dim, desc_dim, latent_dim = 4, 2, 2, 8
+    wm = ValueEnsemble(
+        state_dim=state_dim,
+        action_dim=action_dim,
+        desc_dim=desc_dim,
+        config=WorldModelConfig(
+            latent_dim=latent_dim,
+            hidden_dim=16,
+            ensemble_size=2,
+            horizon=3,
+            online_window=2,
+            use_state_delta_anchor=True,
+        ),
+    )
+    cal = MondrianEnsembleCalibrator(ConformalConfig(alpha=0.10, num_strata=4, min_stratum_episodes=40))
+    rng = np.random.default_rng(55)
+    p = rng.uniform(0.0, 5.0, size=160)
+    cal.fit_horizon(3, p, p + rng.normal(0.0, 0.1, size=160), np.full(160, 0.1))
+
+    spec = PolicySpec(latent_dim=latent_dim, hidden_dim=4, action_dim=action_dim, residual_scale=0.5)
+    base_pol = BaseBCPolicy(latent_dim=latent_dim, action_dim=action_dim, hidden_dim=16)
+    start_states = torch.randn(3, state_dim)
+    desc_fn = get_tensor_descriptor_fn("walker2d")
+
+    c_bc = compute_bc_descriptor(
+        wm, cal, start_states, spec, desc_fn, horizon=3, uncertainty_source="max", base_policy=base_pol
+    )
+    assert isinstance(c_bc, np.ndarray)
+    assert c_bc.shape == (desc_dim,)
+    assert np.all(np.isfinite(c_bc))
+
+    _, b_hat, _, _ = evaluate_candidates_in_world_model(
+        wm,
+        cal,
+        np.zeros((1, spec.param_dim), dtype=np.float64),
+        start_states,
+        spec,
+        horizon=3,
+        descriptor_fn=desc_fn,
+        uncertainty_source="max",
+        require_state_anchor=True,
+        base_policy=base_pol,
+    )
+    assert np.allclose(c_bc, b_hat[0], atol=1e-6)
+
+
+def test_residual_adapter_diagonal_affine_and_fallback() -> None:
+    torch.manual_seed(77)
+    state_dim, action_dim = 4, 2
+    g_true = torch.tensor([0.65, 1.35, 3.0, 0.05], dtype=torch.float32)
+    b_true = torch.tensor([0.1, -0.2, 0.0, 0.05], dtype=torch.float32)
+
+    adapter_aff = ResidualDynamicsAdapter(
+        state_dim=state_dim, action_dim=action_dim, buffer_size=64, min_steps=10, ridge_lambda=1e-4
+    )
+    for _ in range(50):
+        s = torch.randn(state_dim)
+        a = torch.randn(action_dim)
+        nom_d = torch.randn(state_dim) * 2.0
+        actual_d = g_true * nom_d + b_true
+        adapter_aff.add(s, a, actual_d - nom_d, nom_delta=nom_d)
+
+    assert adapter_aff.fit()
+    assert adapter_aff._affine_gain is not None
+    assert torch.all(adapter_aff._affine_gain >= 0.2) and torch.all(adapter_aff._affine_gain <= 1.5)
+
+    test_nom = torch.randn(32, state_dim) * 2.0
+    test_actual = g_true * test_nom + b_true
+    pred_actual = adapter_aff.apply_dynamics_correction(
+        test_nom, torch.zeros(32, state_dim), torch.zeros(32, action_dim)
+    )
+    # Check > 90% MSE reduction on unclamped channels [0, 1] and clamped g on extreme channels [2, 3].
+    unadapted_mse = float(torch.mean((test_actual[:, :2] - test_nom[:, :2]) ** 2).item())
+    adapted_mse = float(torch.mean((test_actual[:, :2] - pred_actual[:, :2]) ** 2).item())
+    assert adapted_mse < 0.1 * unadapted_mse
+
+    # Without nom_delta, ResidualDynamicsAdapter falls back to linear ridge via apply_dynamics_correction.
+    adapter_lin = ResidualDynamicsAdapter(
+        state_dim=state_dim, action_dim=action_dim, buffer_size=64, min_steps=10, ridge_lambda=1e-4
+    )
+    for _ in range(20):
+        s = torch.randn(state_dim)
+        a = torch.randn(action_dim)
+        adapter_lin.add(s, a, 0.2 * s, nom_delta=None)
+    assert adapter_lin.fit()
+    probe_d = torch.ones(4, state_dim)
+    probe_s = torch.randn(4, state_dim)
+    probe_a = torch.randn(4, action_dim)
+    assert torch.allclose(
+        adapter_lin.apply_dynamics_correction(probe_d, probe_s, probe_a),
+        probe_d + adapter_lin.predict_correction(probe_s, probe_a),
+        atol=1e-6,
+    )
