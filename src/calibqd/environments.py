@@ -21,6 +21,12 @@ _DICT_OBS_KEY_ORDER: tuple[str, ...] = ("observation", "achieved_goal", "desired
 _ROBOTICS_REGISTERED = False
 
 
+def _is_real_number(value: Any) -> bool:
+    return isinstance(value, (int, float, np.integer, np.floating)) and not isinstance(
+        value, (bool, np.bool_)
+    )
+
+
 @dataclass(frozen=True)
 class DynamicsPerturbation:
     """Multiplicative physics shift applied to a MuJoCo evaluation environment."""
@@ -28,22 +34,57 @@ class DynamicsPerturbation:
     name: str
     mass_scale: float = 1.0
     friction_scale: float = 1.0
-    actuator_gain: float = 1.0
+    actuator_gain: float | tuple[float, ...] = 1.0
+    fault_onset_step: int = 0
 
     def __post_init__(self) -> None:
         if not self.name:
             raise ValueError("perturbation name must be non-empty.")
         if (
-            not math.isfinite(self.mass_scale)
-            or self.mass_scale <= 0.0
-            or not math.isfinite(self.friction_scale)
-            or self.friction_scale <= 0.0
-            or not math.isfinite(self.actuator_gain)
-            or self.actuator_gain <= 0.0
+            not _is_real_number(self.mass_scale)
+            or not math.isfinite(float(self.mass_scale))
+            or float(self.mass_scale) <= 0.0
+            or not _is_real_number(self.friction_scale)
+            or not math.isfinite(float(self.friction_scale))
+            or float(self.friction_scale) <= 0.0
         ):
+            raise ValueError("mass_scale and friction_scale must both be finite and > 0.")
+
+        object.__setattr__(self, "mass_scale", float(self.mass_scale))
+        object.__setattr__(self, "friction_scale", float(self.friction_scale))
+
+        gain = self.actuator_gain
+        if _is_real_number(gain):
+            gain_f = float(gain)
+            if not math.isfinite(gain_f) or gain_f < 0.0:
+                raise ValueError("Scalar actuator_gain must be finite and >= 0.")
+            object.__setattr__(self, "actuator_gain", gain_f)
+        elif isinstance(gain, (tuple, list, np.ndarray)):
+            if isinstance(gain, np.ndarray) and gain.ndim != 1:
+                raise ValueError(f"actuator_gain array must be 1D; got shape {gain.shape}.")
+            seq = list(gain)
+            if not seq:
+                raise ValueError("actuator_gain sequence must be non-empty.")
+            validated: list[float] = []
+            for elem in seq:
+                if not _is_real_number(elem):
+                    raise ValueError(f"actuator_gain elements must be real numbers; got {elem!r}.")
+                elem_f = float(elem)
+                if not math.isfinite(elem_f) or elem_f < 0.0:
+                    raise ValueError("All actuator_gain elements must be finite and >= 0.")
+                validated.append(elem_f)
+            object.__setattr__(self, "actuator_gain", tuple(validated))
+        else:
             raise ValueError(
-                "mass_scale, friction_scale, and actuator_gain must all be finite and > 0."
+                "actuator_gain must be a finite scalar >= 0 or a non-empty 1D sequence of values >= 0."
             )
+
+        if (
+            not isinstance(self.fault_onset_step, int)
+            or isinstance(self.fault_onset_step, bool)
+            or self.fault_onset_step < 0
+        ):
+            raise ValueError("fault_onset_step must be an integer >= 0.")
 
 
 STANDARD_PERTURBATIONS: tuple[DynamicsPerturbation, ...] = (
@@ -54,6 +95,91 @@ STANDARD_PERTURBATIONS: tuple[DynamicsPerturbation, ...] = (
     DynamicsPerturbation(name="actuator_0.7x", mass_scale=1.0, friction_scale=1.0, actuator_gain=0.7),
     DynamicsPerturbation(name="friction_0.5x", mass_scale=1.0, friction_scale=0.5, actuator_gain=1.0),
 )
+
+FAULT_PERTURBATIONS_BY_TASK: Mapping[str, tuple[DynamicsPerturbation, ...]] = {
+    "walker2d": (
+        DynamicsPerturbation(
+            name="right_leg_weak_0.2x",
+            actuator_gain=(0.2, 0.2, 0.2, 1.0, 1.0, 1.0),
+        ),
+        DynamicsPerturbation(
+            name="knee_locked_0.0x",
+            actuator_gain=(1.0, 0.0, 1.0, 1.0, 1.0, 1.0),
+        ),
+        DynamicsPerturbation(
+            name="sudden_mass_2.0x_t150",
+            mass_scale=2.0,
+            fault_onset_step=150,
+        ),
+        DynamicsPerturbation(
+            name="sudden_right_leg_weak_t150",
+            actuator_gain=(0.2, 0.2, 0.2, 1.0, 1.0, 1.0),
+            fault_onset_step=150,
+        ),
+    ),
+    "hopper": (
+        DynamicsPerturbation(
+            name="foot_weak_0.2x",
+            actuator_gain=(1.0, 1.0, 0.2),
+        ),
+        DynamicsPerturbation(
+            name="leg_locked_0.0x",
+            actuator_gain=(1.0, 0.0, 1.0),
+        ),
+        DynamicsPerturbation(
+            name="sudden_mass_2.0x_t150",
+            mass_scale=2.0,
+            fault_onset_step=150,
+        ),
+        DynamicsPerturbation(
+            name="sudden_foot_weak_t150",
+            actuator_gain=(1.0, 1.0, 0.2),
+            fault_onset_step=150,
+        ),
+    ),
+    "halfcheetah": (
+        DynamicsPerturbation(
+            name="front_leg_weak_0.2x",
+            actuator_gain=(1.0, 1.0, 1.0, 0.2, 0.2, 0.2),
+        ),
+        DynamicsPerturbation(
+            name="sudden_mass_2.0x_t150",
+            mass_scale=2.0,
+            fault_onset_step=150,
+        ),
+    ),
+    "pen": (
+        DynamicsPerturbation(
+            name="sudden_mass_2.0x_t40",
+            mass_scale=2.0,
+            fault_onset_step=40,
+        ),
+        DynamicsPerturbation(
+            name="sudden_friction_0.5x_t40",
+            friction_scale=0.5,
+            fault_onset_step=40,
+        ),
+    ),
+}
+
+
+def get_task_perturbations(task: str, suite: str = "all") -> tuple[DynamicsPerturbation, ...]:
+    """Return perturbation presets for ``task`` under suite in {'standard', 'faults', 'all'}."""
+    task_key = task.strip().lower()
+    if task_key not in FAULT_PERTURBATIONS_BY_TASK:
+        raise ValueError(
+            f"Unsupported task {task!r}. Expected one of {tuple(FAULT_PERTURBATIONS_BY_TASK)}."
+        )
+    suite_key = suite.strip().lower()
+    if suite_key == "standard":
+        return STANDARD_PERTURBATIONS
+    if suite_key == "faults":
+        return FAULT_PERTURBATIONS_BY_TASK[task_key]
+    if suite_key == "all":
+        return STANDARD_PERTURBATIONS + FAULT_PERTURBATIONS_BY_TASK[task_key]
+    raise ValueError(
+        f"Unsupported perturbation suite {suite!r}. Expected 'standard', 'faults', or 'all'."
+    )
 
 
 def flatten_observation(obs: Any) -> NDArray[np.float32]:
@@ -82,15 +208,18 @@ def _sync_mujoco_constants(model: Any, data: Any | None) -> None:
         return
     import mujoco  # Lazy import keeps core calibqd independent of mujoco.
 
-    mujoco.mj_setConst(model, data)
+    # mj_setConst overwrites data.qpos with model.qpos0; sync model constants on a
+    # scratch MjData and refresh live kinematics/mass matrices with mj_forward.
+    scratch = mujoco.MjData(model)
+    mujoco.mj_setConst(model, scratch)
+    mujoco.mj_forward(model, data)
 
 
-def apply_mujoco_perturbation(
+def _capture_mujoco_constants(
     env: Any,
     perturbation: DynamicsPerturbation,
 ) -> tuple[NDArray[np.float64] | None, NDArray[np.float64] | None, NDArray[np.float64] | None]:
-    """Scale MuJoCo mass, uniform-density inertia, and friction in place; return originals."""
-    model, data = _locate_mujoco_handles(env)
+    model, _ = _locate_mujoco_handles(env)
     if model is None:
         if perturbation.mass_scale != 1.0 or perturbation.friction_scale != 1.0:
             raise AttributeError(
@@ -104,32 +233,113 @@ def apply_mujoco_perturbation(
     orig_inertia = (
         np.array(model.body_inertia, copy=True) if hasattr(model, "body_inertia") else None
     )
+    return orig_mass, orig_friction, orig_inertia
 
-    if perturbation.mass_scale != 1.0:
+
+def _apply_perturbation_from_orig(
+    env: Any,
+    perturbation: DynamicsPerturbation,
+    orig_mass: NDArray[np.float64] | None,
+    orig_friction: NDArray[np.float64] | None,
+    orig_inertia: NDArray[np.float64] | None,
+) -> bool:
+    if perturbation.mass_scale == 1.0 and perturbation.friction_scale == 1.0:
+        return False
+    model, data = _locate_mujoco_handles(env)
+    if model is None:
+        raise AttributeError(
+            f"Cannot apply mass/friction perturbation {perturbation.name!r}: "
+            "environment exposes no MuJoCo model."
+        )
+    if perturbation.mass_scale != 1.0 and orig_mass is not None:
         model.body_mass[:] = orig_mass * perturbation.mass_scale
-        if orig_inertia is not None:
+        if orig_inertia is not None and hasattr(model, "body_inertia"):
             # Uniform-density scaling keeps rotational inertia physically consistent with mass.
             model.body_inertia[:] = orig_inertia * perturbation.mass_scale
         _sync_mujoco_constants(model, data)
-
-    if perturbation.friction_scale != 1.0:
+    if perturbation.friction_scale != 1.0 and orig_friction is not None:
         model.geom_friction[:] = orig_friction * perturbation.friction_scale
+    return True
 
+
+def _restore_nominal_from_orig(
+    env: Any,
+    perturbation: DynamicsPerturbation,
+    orig_mass: NDArray[np.float64] | None,
+    orig_friction: NDArray[np.float64] | None,
+    orig_inertia: NDArray[np.float64] | None,
+) -> None:
+    model, data = _locate_mujoco_handles(env)
+    if model is None:
+        return
+    mass_changed = orig_mass is not None and perturbation.mass_scale != 1.0
+    if orig_mass is not None:
+        model.body_mass[:] = orig_mass
+    if orig_inertia is not None and hasattr(model, "body_inertia"):
+        model.body_inertia[:] = orig_inertia
+    if orig_friction is not None:
+        model.geom_friction[:] = orig_friction
+    if mass_changed:
+        _sync_mujoco_constants(model, data)
+
+
+def apply_mujoco_perturbation(
+    env: Any,
+    perturbation: DynamicsPerturbation,
+) -> tuple[NDArray[np.float64] | None, NDArray[np.float64] | None, NDArray[np.float64] | None]:
+    """Scale MuJoCo mass, uniform-density inertia, and friction in place; return originals."""
+    orig_mass, orig_friction, orig_inertia = _capture_mujoco_constants(env, perturbation)
+    _apply_perturbation_from_orig(env, perturbation, orig_mass, orig_friction, orig_inertia)
     return orig_mass, orig_friction, orig_inertia
 
 
 class PerturbedMuJoCoWrapper:
-    """Wrapper applying mass/inertia/friction scaling on init, actuator gain in step, and restore on close."""
+    """Wrapper applying mass/inertia/friction scaling and actuator gain (with optional onset step)."""
 
     def __init__(self, env: Any, perturbation: DynamicsPerturbation) -> None:
         self.env = env
         self.perturbation = perturbation
         self.action_space = env.action_space
         self.observation_space = env.observation_space
-        self._orig_mass, self._orig_friction, self._orig_inertia = apply_mujoco_perturbation(
+
+        if isinstance(perturbation.actuator_gain, tuple):
+            action_shape = getattr(self.action_space, "shape", None)
+            if (
+                action_shape is None
+                or len(action_shape) != 1
+                or int(action_shape[0]) != len(perturbation.actuator_gain)
+            ):
+                raise ValueError(
+                    f"actuator_gain length ({len(perturbation.actuator_gain)}) does not match "
+                    f"env.action_space.shape {action_shape}."
+                )
+            self._actuator_gain: float | NDArray[np.float32] = np.asarray(
+                perturbation.actuator_gain, dtype=np.float32
+            )
+        else:
+            self._actuator_gain = float(perturbation.actuator_gain)
+
+        self._orig_mass, self._orig_friction, self._orig_inertia = _capture_mujoco_constants(
             env, perturbation
         )
-        self._restored = False
+        self._act_low = getattr(self.action_space, "low", None)
+        self._act_high = getattr(self.action_space, "high", None)
+        self._act_dtype = getattr(self.action_space, "dtype", None)
+        self._has_actuator_gain = not (
+            isinstance(self._actuator_gain, float) and self._actuator_gain == 1.0
+        )
+        self._step_count: int = 0
+        self._fault_active: bool = perturbation.fault_onset_step == 0
+        self._physics_modified: bool = False
+        if self._fault_active:
+            self._physics_modified = _apply_perturbation_from_orig(
+                self.env,
+                self.perturbation,
+                self._orig_mass,
+                self._orig_friction,
+                self._orig_inertia,
+            )
+        self._closed = False
 
     @property
     def unwrapped(self) -> Any:
@@ -141,39 +351,75 @@ class PerturbedMuJoCoWrapper:
         seed: int | None = None,
         options: dict[str, Any] | None = None,
     ) -> tuple[Any, dict[str, Any]]:
+        if self.perturbation.fault_onset_step == 0:
+            self._step_count = 0
+            self._fault_active = True
+            if not self._physics_modified:
+                self._physics_modified = _apply_perturbation_from_orig(
+                    self.env,
+                    self.perturbation,
+                    self._orig_mass,
+                    self._orig_friction,
+                    self._orig_inertia,
+                )
+        else:
+            if self._physics_modified:
+                _restore_nominal_from_orig(
+                    self.env,
+                    self.perturbation,
+                    self._orig_mass,
+                    self._orig_friction,
+                    self._orig_inertia,
+                )
+                self._physics_modified = False
+            self._step_count = 0
+            self._fault_active = False
         if options is None:
             return self.env.reset(seed=seed)
         return self.env.reset(seed=seed, options=options)
 
     def step(self, action: Any) -> tuple[Any, float, bool, bool, dict[str, Any]]:
+        if not self._fault_active and self._step_count >= self.perturbation.fault_onset_step:
+            self._physics_modified = _apply_perturbation_from_orig(
+                self.env,
+                self.perturbation,
+                self._orig_mass,
+                self._orig_friction,
+                self._orig_inertia,
+            )
+            self._fault_active = True
+
         arr = np.asarray(action, dtype=np.float32)
-        low = getattr(self.action_space, "low", None)
-        high = getattr(self.action_space, "high", None)
+        low = self._act_low
+        high = self._act_high
         if low is not None and high is not None:
             # Clip before actuator_gain so policies cannot bypass actuator degradation via saturation.
             arr = np.clip(arr, low, high)
-        arr = arr * float(self.perturbation.actuator_gain)
-        if low is not None and high is not None:
-            arr = np.clip(arr, low, high)
-        space_dtype = getattr(self.action_space, "dtype", None)
+        if self._fault_active and self._has_actuator_gain:
+            arr = arr * self._actuator_gain
+            if low is not None and high is not None:
+                arr = np.clip(arr, low, high)
+        space_dtype = self._act_dtype
         if space_dtype is not None:
             arr = arr.astype(space_dtype, copy=False)
-        return self.env.step(arr)
+        out = self.env.step(arr)
+        self._step_count += 1
+        return out
 
     def close(self) -> None:
-        if not self._restored:
-            model, data = _locate_mujoco_handles(self.env)
-            if model is not None:
-                mass_changed = self._orig_mass is not None and self.perturbation.mass_scale != 1.0
-                if self._orig_mass is not None:
-                    model.body_mass[:] = self._orig_mass
-                if self._orig_inertia is not None and hasattr(model, "body_inertia"):
-                    model.body_inertia[:] = self._orig_inertia
-                if self._orig_friction is not None:
-                    model.geom_friction[:] = self._orig_friction
-                if mass_changed:
-                    _sync_mujoco_constants(model, data)
-            self._restored = True
+        if not self._closed:
+            if self._physics_modified:
+                _restore_nominal_from_orig(
+                    self.env,
+                    self.perturbation,
+                    self._orig_mass,
+                    self._orig_friction,
+                    self._orig_inertia,
+                )
+                self._physics_modified = False
+            self._step_count = 0
+            self._fault_active = self.perturbation.fault_onset_step == 0
+            self._closed = True
         self.env.close()
 
     def __getattr__(self, name: str) -> Any:
@@ -263,6 +509,7 @@ def evaluate_agent_in_env(
     device: torch.device,
     gamma: float = 0.99,
     env_kwargs: Mapping[str, Any] | None = None,
+    env: Any | None = None,
 ) -> RolloutSummary:
     """Run real perturbed MuJoCo rollouts and collect return, discounted return, latency, and routing stats."""
     if num_episodes < 1:
@@ -272,7 +519,8 @@ def evaluate_agent_in_env(
     if not 0.0 < gamma <= 1.0:
         raise ValueError(f"gamma must lie in (0, 1]; got {gamma}.")
 
-    env = make_perturbed_env(env_id, perturbation, env_kwargs=env_kwargs)
+    owns_env = env is None
+    active_env = make_perturbed_env(env_id, perturbation, env_kwargs=env_kwargs) if owns_env else env
     episode_returns: list[float] = []
     discounted_returns: list[float] = []
     initial_states: list[NDArray[np.float32]] = []
@@ -293,16 +541,18 @@ def evaluate_agent_in_env(
             if is_cuda:
                 torch.cuda.manual_seed_all(ep_seed)
 
-            obs_raw, _ = env.reset(seed=ep_seed)
+            obs_raw, _ = active_env.reset(seed=ep_seed)
             obs_np = flatten_observation(obs_raw)
             initial_states.append(obs_np.copy())
             agent.reset_episode()
             ep_return = 0.0
             ep_disc_return = 0.0
             discount = 1.0
+            obs_tensor = torch.as_tensor(obs_np, dtype=torch.float32, device=device)
+            if bool(np.all(np.isfinite(obs_np))):
+                obs_tensor._calibqd_finite = True  # type: ignore[attr-defined]
 
             for _ in range(max_steps):
-                obs_tensor = torch.as_tensor(obs_np, dtype=torch.float32, device=device)
                 if is_cuda:
                     torch.cuda.synchronize(device)
                 t0 = time.perf_counter()
@@ -317,13 +567,22 @@ def evaluate_agent_in_env(
                 else:
                     action_np = np.asarray(action_out, dtype=np.float32).reshape(-1)
                     action_tensor = torch.as_tensor(action_np, dtype=torch.float32, device=device)
+                if bool(np.all(np.isfinite(action_np))):
+                    action_tensor._calibqd_finite = True  # type: ignore[attr-defined]
 
-                next_obs_raw, reward, terminated, truncated, _ = env.step(action_np)
+                next_obs_raw, reward, terminated, truncated, _ = active_env.step(action_np)
                 next_obs_np = flatten_observation(next_obs_raw)
                 reward_f = float(reward)
 
-                if has_observe:
+                done = terminated or truncated
+                next_obs_tensor: Tensor | None = None
+                if has_observe or not done:
                     next_obs_tensor = torch.as_tensor(next_obs_np, dtype=torch.float32, device=device)
+                    if bool(np.all(np.isfinite(next_obs_np))):
+                        next_obs_tensor._calibqd_finite = True  # type: ignore[attr-defined]
+
+                if has_observe:
+                    assert next_obs_tensor is not None
                     agent.observe_transition(obs_tensor, action_tensor, reward_f, next_obs_tensor)
 
                 ep_return += reward_f
@@ -340,14 +599,16 @@ def evaluate_agent_in_env(
                 if mode_lower == "niche_switch" or "switch" in mode_lower:
                     niche_switch_steps += 1
 
-                obs_np = next_obs_np
-                if terminated or truncated:
+                if done:
                     break
+                assert next_obs_tensor is not None
+                obs_tensor = next_obs_tensor
 
             episode_returns.append(ep_return)
             discounted_returns.append(ep_disc_return)
     finally:
-        env.close()
+        if owns_env:
+            active_env.close()
 
     returns_arr = np.asarray(episode_returns, dtype=np.float64)
     disc_arr = np.asarray(discounted_returns, dtype=np.float64)

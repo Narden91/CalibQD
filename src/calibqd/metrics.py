@@ -165,9 +165,13 @@ def compute_bootstrapped_td_targets(
             stats = world_model.rollout_return_stats(
                 states[:, 0, :], actions, descriptors, gamma=gamma
             )
-            discounts = torch.pow(
-                torch.full((horizon,), float(gamma), device=device, dtype=dtype),
-                torch.arange(horizon, device=device, dtype=dtype),
+            discounts = (
+                world_model._get_discounts(horizon, float(gamma), device, dtype)
+                if hasattr(world_model, "_get_discounts")
+                else torch.pow(
+                    torch.full((horizon,), float(gamma), device=device, dtype=dtype),
+                    torch.arange(horizon, device=device, dtype=dtype),
+                )
             )
             g_obs = torch.sum(rewards * discounts.unsqueeze(0), dim=1)
             v_end = world_model.mean_value(states[:, -1, :], descriptors)
@@ -203,10 +207,10 @@ def fit_calibrators(
     rng: np.random.Generator,
     device: torch.device,
     descriptor_fn: DescriptorFn | None = None,
-    sources: Sequence[str] = ("value", "state_delta", "max"),
+    sources: Sequence[str] = ("value", "state_delta", "max", "rms"),
 ) -> dict[str, MondrianEnsembleCalibrator]:
     """Fit paired offline Mondrian calibrators across (online_window, horizon) on cal_episodes."""
-    valid_sources = {"value", "state_delta", "max"}
+    valid_sources = {"value", "state_delta", "max", "rms"}
     invalid = [src for src in sources if src not in valid_sources]
     if invalid:
         raise ValueError(f"Unsupported uncertainty sources {invalid}; expected subset of {sorted(valid_sources)}.")
@@ -231,6 +235,8 @@ def fit_calibrators(
     for horizon, slices in slices_by_h.items():
         use_pac = horizon == w
         dyn_rmse_threshold: float | None = None
+        step_dyn_rmse_threshold: float | None = None
+        cal_dyn_errs: FloatArray | None = None
         if horizon == w and world_model.state_delta_anchor is not None:
             anchor = world_model.state_delta_anchor
             was_anchor_training = anchor.training
@@ -245,7 +251,10 @@ def fit_calibrators(
                     nom_delta, _ = anchor.predict_stats(s_in, a_seq)
                     norm_err = (ns_in - s_in - nom_delta) / anchor.delta_std
                     errs = norm_err.pow(2).mean(dim=(1, 2)).sqrt().detach().cpu().numpy()
+                    ep_max_step = norm_err.pow(2).mean(dim=2).sqrt().amax(dim=1).detach().cpu().numpy()
+                cal_dyn_errs = errs
                 dyn_rmse_threshold = max(float(np.quantile(errs, 0.95)) * 1.75, 1e-6)
+                step_dyn_rmse_threshold = max(float(np.quantile(ep_max_step, 0.99)) * 1.35, 1e-6)
             finally:
                 anchor.train(was_anchor_training)
 
@@ -259,6 +268,7 @@ def fit_calibrators(
                 "value": val_spread,
                 "state_delta": dyn_spread,
                 "max": np.maximum(val_spread / val_ref, dyn_spread / dyn_ref),
+                "rms": np.hypot(val_spread / val_ref, dyn_spread / dyn_ref),
             }
             for src, cal in calibrators.items():
                 cal.fit_horizon(
@@ -270,6 +280,8 @@ def fit_calibrators(
                     state_delta_ref_scale=dyn_ref,
                     use_pac=use_pac,
                     dyn_rmse_threshold=dyn_rmse_threshold,
+                    cal_dyn_errs=cal_dyn_errs,
+                    step_dyn_rmse_threshold=step_dyn_rmse_threshold,
                 )
         else:
             if "value" in calibrators:
@@ -280,9 +292,12 @@ def fit_calibrators(
                     val_spread,
                     use_pac=use_pac,
                     dyn_rmse_threshold=dyn_rmse_threshold,
+                    cal_dyn_errs=cal_dyn_errs,
+                    step_dyn_rmse_threshold=step_dyn_rmse_threshold,
                 )
             calibrators.pop("state_delta", None)
             calibrators.pop("max", None)
+            calibrators.pop("rms", None)
     return calibrators
 
 
@@ -293,17 +308,29 @@ def evaluate_uncertainty_ranking(
     slices: Mapping[str, Tensor],
     gamma: float,
     uncertainty_source: str = "value",
+    precomputed_td: tuple[FloatArray, FloatArray, FloatArray, FloatArray | None] | None = None,
 ) -> dict[str, Any]:
     """Compare Spearman error ranking across uncertainty signals plus raw vs Mondrian coverage."""
-    if uncertainty_source not in {"value", "state_delta", "max"}:
-        raise ValueError("uncertainty_source must be 'value', 'state_delta', or 'max'.")
+    if uncertainty_source not in {"value", "state_delta", "max", "rms"}:
+        raise ValueError("uncertainty_source must be 'value', 'state_delta', 'max', or 'rms'.")
     slice_horizon = int(slices["actions"].shape[1])
     if slice_horizon != horizon:
         raise ValueError(f"Slice action horizon ({slice_horizon}) != requested horizon ({horizon}).")
 
-    pred_returns, td_targets, value_spreads, state_delta_spreads = compute_bootstrapped_td_targets(
-        world_model, slices, gamma
-    )
+    if precomputed_td is not None:
+        pred_returns, td_targets, value_spreads, state_delta_spreads = precomputed_td
+        expected_n = int(slices["actions"].shape[0])
+        if (
+            pred_returns.shape[0] != expected_n
+            or td_targets.shape[0] != expected_n
+            or value_spreads.shape[0] != expected_n
+            or (state_delta_spreads is not None and state_delta_spreads.shape[0] != expected_n)
+        ):
+            raise ValueError(f"precomputed_td batch size does not match slices batch size ({expected_n}).")
+    else:
+        pred_returns, td_targets, value_spreads, state_delta_spreads = compute_bootstrapped_td_targets(
+            world_model, slices, gamma
+        )
     abs_errors = np.abs(pred_returns - td_targets)
 
     rho_value = spearman_rho(value_spreads, abs_errors)
@@ -311,12 +338,14 @@ def evaluate_uncertainty_ranking(
         rho_state_delta: float | None = spearman_rho(state_delta_spreads, abs_errors)
         norm_max = calibrator.combine_spreads(horizon, value_spreads, state_delta_spreads, "max")
         rho_max = spearman_rho(norm_max, abs_errors)
+        norm_rms = calibrator.combine_spreads(horizon, value_spreads, state_delta_spreads, "rms")
+        rho_rms: float | None = spearman_rho(norm_rms, abs_errors)
     else:
         rho_state_delta = None
-        norm_max = value_spreads
         rho_max = rho_value
+        rho_rms = rho_value
 
-    if uncertainty_source in {"state_delta", "max"} and state_delta_spreads is None:
+    if uncertainty_source in {"state_delta", "max", "rms"} and state_delta_spreads is None:
         raise ValueError(
             f"uncertainty_source={uncertainty_source!r} requested, but world_model has no anchor."
         )
@@ -342,6 +371,7 @@ def evaluate_uncertainty_ranking(
             "value": float(rho_value),
             "state_delta": float(rho_state_delta) if rho_state_delta is not None else None,
             "max": float(rho_max),
+            "rms": float(rho_rms) if rho_rms is not None else None,
         },
         "raw_1sigma_coverage": raw_1sigma_coverage,
         "mondrian_overall_coverage": mondrian_overall_coverage,

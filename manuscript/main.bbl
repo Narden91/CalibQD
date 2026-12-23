@@ -1,0 +1,269 @@
+\begin{thebibliography}{35}
+\providecommand{\natexlab}[1]{#1}
+\providecommand{\url}[1]{\texttt{#1}}
+\expandafter\ifx\csname urlstyle\endcsname\relax
+  \providecommand{\doi}[1]{doi: #1}\else
+  \providecommand{\doi}{doi: \begingroup \urlstyle{rm}\Url}\fi
+
+\bibitem[Anakewat et~al.(2026)Anakewat, Osa, and Harada]{anakewat2026qdos}
+Tanachai Anakewat, Takayuki Osa, and Tatsuya Harada.
+\newblock {Learning Hierarchical Skill Policies with Offline Quality-Diversity
+  Reinforcement Learning}.
+\newblock \emph{arXiv preprint arXiv:2608.19684}, 2026.
+\newblock URL \url{https://arxiv.org/abs/2608.19684}.
+
+\bibitem[Angelopoulos and Bates(2023)]{angelopoulos2023conformal}
+Anastasios~N. Angelopoulos and Stephen Bates.
+\newblock {Conformal Prediction: A Gentle Introduction}.
+\newblock \emph{Foundations and Trends in Machine Learning}, 16\penalty0
+  (4):\penalty0 494--591, 2023.
+\newblock \doi{10.1561/2200000101}.
+
+\bibitem[Bendib et~al.(2026)Bendib, Perrin-Gilbert, and
+  Sigaud]{bendib2026bfmqd}
+Nazim Bendib, Nicolas Perrin-Gilbert, and Olivier Sigaud.
+\newblock {Behavioral Foundation Models for Quality Diversity}.
+\newblock \emph{arXiv preprint arXiv:2609.35615}, 2026.
+\newblock URL \url{https://arxiv.org/abs/2609.35615}.
+
+\bibitem[Bian et~al.(2026)Bian, Yang, Wu, Wang, and Sang]{bian2026evodrl}
+Junyi Bian, Chenghao Yang, Haipang Wu, Qiang Wang, and Jitao Sang.
+\newblock {EvoDRL: Evolve, Distill, and Reinforce -- From Self-Evolving LLM
+  Portfolios to Compact Students under Sparse Feedback}.
+\newblock \emph{arXiv preprint arXiv:2612.24603}, 2026.
+\newblock URL \url{https://arxiv.org/abs/2612.24603}.
+
+\bibitem[Chalumeau et~al.(2023)Chalumeau, Lim, Boige, Allard, Grillotti,
+  Flageat, Macé, Flajolet, Pierrot, and Cully]{chalumeau2023qdax}
+Felix Chalumeau, Bryan Lim, Raphael Boige, Maxime Allard, Luca Grillotti, Manon
+  Flageat, Valentin Macé, Arthur Flajolet, Thomas Pierrot, and Antoine Cully.
+\newblock {QDax: A Library for Quality-Diversity and Population-based
+  Algorithms with Hardware Acceleration}.
+\newblock \emph{arXiv preprint arXiv:2308.03665}, 2023.
+\newblock URL \url{https://arxiv.org/abs/2308.03665}.
+
+\bibitem[Cheng et~al.(2026)Cheng, Ma, Wang, Yang, Su, Liu, Chen, Li, and
+  Li]{cheng2026adarep}
+Yutian Cheng, Xiaojian Ma, Xianhao Wang, Min Yang, Rongpeng Su, Hangxin Liu,
+  Xi~Chen, Shuai Li, and Qing Li.
+\newblock {AdaReP:Adaptive Re-Planning under Model Mismatch for Neural
+  World-Model Predictive Control}.
+\newblock \emph{arXiv preprint arXiv:2606.23079}, 2026.
+\newblock \doi{10.1007/978-3-032-38404-1_18}.
+\newblock URL \url{https://arxiv.org/abs/2606.23079}.
+
+\bibitem[Chua et~al.(2018)Chua, Calandra, McAllister, and Levine]{chua2018pets}
+Kurtland Chua, Roberto Calandra, Rowan McAllister, and Sergey Levine.
+\newblock {Deep Reinforcement Learning in a Handful of Trials using
+  Probabilistic Dynamics Models}.
+\newblock \emph{arXiv preprint arXiv:1805.12114}, 2018.
+\newblock URL \url{https://arxiv.org/abs/1805.12114}.
+
+\bibitem[Contreras et~al.(2024)Contreras, Shorinwa, and
+  Schwager]{contreras2024sodampc}
+Jose~Leopoldo Contreras, Ola Shorinwa, and Mac Schwager.
+\newblock {Safe, Out-of-Distribution-Adaptive MPC with Conformalized Neural
+  Network Ensembles}.
+\newblock \emph{arXiv preprint arXiv:2406.02436}, 2024.
+\newblock URL \url{https://arxiv.org/abs/2406.02436}.
+
+\bibitem[Cully et~al.(2015)Cully, Clune, Tarapore, and Mouret]{cully2015robots}
+Antoine Cully, Jeff Clune, Danesh Tarapore, and Jean-Baptiste Mouret.
+\newblock {Robots that can adapt like animals}.
+\newblock \emph{Nature}, 521\penalty0 (7553):\penalty0 503--507, 2015.
+\newblock \doi{10.1038/nature14422}.
+
+\bibitem[Faldor et~al.(2023{\natexlab{a}})Faldor, Chalumeau, Flageat, and
+  Cully]{faldor2023dcg}
+Maxence Faldor, Félix Chalumeau, Manon Flageat, and Antoine Cully.
+\newblock {MAP-Elites with Descriptor-Conditioned Gradients and Archive
+  Distillation into a Single Policy}.
+\newblock \emph{arXiv preprint arXiv:2303.03832}, 2023{\natexlab{a}}.
+\newblock URL \url{https://arxiv.org/abs/2303.03832}.
+
+\bibitem[Faldor et~al.(2023{\natexlab{b}})Faldor, Chalumeau, Flageat, and
+  Cully]{faldor2024dcrl}
+Maxence Faldor, Félix Chalumeau, Manon Flageat, and Antoine Cully.
+\newblock {Synergizing Quality-Diversity with Descriptor-Conditioned
+  Reinforcement Learning}.
+\newblock \emph{arXiv preprint arXiv:2401.08632}, 2023{\natexlab{b}}.
+\newblock URL \url{https://arxiv.org/abs/2401.08632}.
+
+\bibitem[Fontaine and Nikolaidis(2022)]{fontaine2022cmamae}
+Matthew~C. Fontaine and Stefanos Nikolaidis.
+\newblock {Covariance Matrix Adaptation MAP-Annealing}.
+\newblock \emph{arXiv preprint arXiv:2205.10752}, 2022.
+\newblock URL \url{https://arxiv.org/abs/2205.10752}.
+
+\bibitem[Grillotti et~al.(2024)Grillotti, Faldor, León, and
+  Cully]{grillotti2024qdac}
+Luca Grillotti, Maxence Faldor, Borja~G. León, and Antoine Cully.
+\newblock {Quality-Diversity Actor-Critic: Learning High-Performing and Diverse
+  Behaviors via Value and Successor Features Critics}.
+\newblock \emph{arXiv preprint arXiv:2403.09930}, 2024.
+\newblock URL \url{https://arxiv.org/abs/2403.09930}.
+
+\bibitem[Hansen et~al.(2023)Hansen, Su, and Wang]{hansen2023tdmpc2}
+Nicklas Hansen, Hao Su, and Xiaolong Wang.
+\newblock {TD-MPC2: Scalable, Robust World Models for Continuous Control}.
+\newblock \emph{arXiv preprint arXiv:2310.16828}, 2023.
+\newblock URL \url{https://arxiv.org/abs/2310.16828}.
+
+\bibitem[Hansen(2016)]{hansen2016cmaes}
+Nikolaus Hansen.
+\newblock {The CMA Evolution Strategy: A Tutorial}.
+\newblock \emph{arXiv preprint arXiv:1604.00772}, 2016.
+\newblock URL \url{https://arxiv.org/abs/1604.00772}.
+
+\bibitem[Hu and Xu(2026)]{hu2026vpflow}
+Yunzhe Hu and Dong Xu.
+\newblock {VPFlow: Value-Predictive Planning with Imperfect World Models for
+  Offline Goal Reaching}.
+\newblock \emph{arXiv preprint arXiv:2610.27280}, 2026.
+\newblock URL \url{https://arxiv.org/abs/2610.27280}.
+
+\bibitem[Kent et~al.(2023)Kent, Gaier, Mouret, and Branke]{kent2023bopelites}
+Paul Kent, Adam Gaier, Jean-Baptiste Mouret, and Juergen Branke.
+\newblock {BOP-Elites, a Bayesian Optimisation Approach to Quality Diversity
+  Search with Black-Box descriptor functions}.
+\newblock \emph{arXiv preprint arXiv:2307.09326}, 2023.
+\newblock URL \url{https://arxiv.org/abs/2307.09326}.
+
+\bibitem[Kidambi et~al.(2020)Kidambi, Rajeswaran, Netrapalli, and
+  Joachims]{kidambi2020morel}
+Rahul Kidambi, Aravind Rajeswaran, Praneeth Netrapalli, and Thorsten Joachims.
+\newblock {MOReL : Model-Based Offline Reinforcement Learning}.
+\newblock \emph{arXiv preprint arXiv:2005.05951}, 2020.
+\newblock URL \url{https://arxiv.org/abs/2005.05951}.
+
+\bibitem[Li et~al.(2026)Li, Han, Su, Wu, Huang, You, Wang, and Xu]{li2026wams}
+Wenhao Li, Yu~Han, Xiu Su, Dehao Wu, Keke Huang, Shan You, Fei Wang, and Chang
+  Xu.
+\newblock {Calibrating World Action Models: From Adaptive System 2 Takeover to
+  Self-Evolution}.
+\newblock \emph{arXiv preprint arXiv:2611.30188}, 2026.
+\newblock URL \url{https://arxiv.org/abs/2611.30188}.
+
+\bibitem[Lim et~al.(2021)Lim, Grillotti, Bernasconi, and Cully]{lim2021daqd}
+Bryan Lim, Luca Grillotti, Lorenzo Bernasconi, and Antoine Cully.
+\newblock {Dynamics-Aware Quality-Diversity for Efficient Learning of Skill
+  Repertoires}.
+\newblock \emph{arXiv preprint arXiv:2109.08522}, 2021.
+\newblock \doi{10.1109/ICRA46639.2022.9811559}.
+\newblock URL \url{https://arxiv.org/abs/2109.08522}.
+
+\bibitem[Lim et~al.(2022)Lim, Reichenbach, and Cully]{lim2022rfqd}
+Bryan Lim, Alexander Reichenbach, and Antoine Cully.
+\newblock {Learning to Walk Autonomously via Reset-Free Quality-Diversity}.
+\newblock \emph{arXiv preprint arXiv:2204.03655}, 2022.
+\newblock \doi{10.1145/3512290.3528715}.
+\newblock URL \url{https://arxiv.org/abs/2204.03655}.
+
+\bibitem[Mohammed et~al.(2026)Mohammed, Bilal, Kazangirler, Olabissi, Zinatou,
+  and Mohammed]{mohammed2026cascades}
+Abdulazeez Mohammed, Narin Bilal, Buse~Yaren Kazangirler, Alimata Olabissi,
+  Dini Zinatou, and Ammar Mohammed.
+\newblock {Confidence-Routed Cascades From Encoders to Large Language Models
+  for Fast Detection of Unsafe and Jailbreak Prompts}.
+\newblock \emph{arXiv preprint arXiv:2612.24715}, 2026.
+\newblock URL \url{https://arxiv.org/abs/2612.24715}.
+
+\bibitem[Mouret and Clune(2015)]{mouret2015mapelites}
+Jean-Baptiste Mouret and Jeff Clune.
+\newblock {Illuminating search spaces by mapping elites}.
+\newblock \emph{arXiv preprint arXiv:1504.04909}, 2015.
+\newblock URL \url{https://arxiv.org/abs/1504.04909}.
+
+\bibitem[Nath et~al.(2026)Nath, Srinivasan, Yin, Jiang, Fang, and
+  Chou]{nath2026pixels}
+Devesh Nath, Anutam Srinivasan, Haoran Yin, Ruitong Jiang, Jeffrey Fang, and
+  Glen Chou.
+\newblock {Pixels to Proofs: Probabilistically-Safe Latent World Model Control
+  via Parallel Conformal Robust MPC}.
+\newblock \emph{arXiv preprint arXiv:2606.15594}, 2026.
+\newblock URL \url{https://arxiv.org/abs/2606.15594}.
+
+\bibitem[Romano et~al.(2019)Romano, Patterson, and Candès]{romano2019cqr}
+Yaniv Romano, Evan Patterson, and Emmanuel~J. Candès.
+\newblock {Conformalized Quantile Regression}.
+\newblock \emph{arXiv preprint arXiv:1905.03222}, 2019.
+\newblock URL \url{https://arxiv.org/abs/1905.03222}.
+
+\bibitem[Singh(2026)]{singh2026rightranking}
+Joyjeet Singh.
+\newblock {Right Ranking, Wrong Scale: Reproducing the Robotic World Model's
+  Dynamics Model and Testing the Uncertainty of Its Follow-up}.
+\newblock \emph{arXiv preprint arXiv:2611.02699}, 2026.
+\newblock URL \url{https://arxiv.org/abs/2611.02699}.
+
+\bibitem[Srinivasan et~al.(2026)Srinivasan, Leeman, and
+  Chou]{srinivasan2026sls}
+Anutam Srinivasan, Antoine Leeman, and Glen Chou.
+\newblock {Safety Beyond the Training Data: Robust Out-of-Distribution MPC via
+  Conformalized System Level Synthesis}.
+\newblock \emph{arXiv preprint arXiv:2602.12047}, 2026.
+\newblock URL \url{https://arxiv.org/abs/2602.12047}.
+
+\bibitem[Tjanaka et~al.(2023)Tjanaka, Fontaine, Lee, Zhang, Balam, Dennler,
+  Garlanka, Klapsis, and Nikolaidis]{tjanaka2023pyribs}
+Bryon Tjanaka, Matthew~C. Fontaine, David~H. Lee, Yulun Zhang, Nivedit~Reddy
+  Balam, Nathaniel Dennler, Sujay~S. Garlanka, Nikitas~Dimitri Klapsis, and
+  Stefanos Nikolaidis.
+\newblock {pyribs: A Bare-Bones Python Library for Quality Diversity
+  Optimization}.
+\newblock \emph{arXiv preprint arXiv:2303.00191}, 2023.
+\newblock URL \url{https://arxiv.org/abs/2303.00191}.
+
+\bibitem[Todorov et~al.(2012)Todorov, Erez, and Tassa]{todorov2012mujoco}
+Emanuel Todorov, Tom Erez, and Yuval Tassa.
+\newblock {MuJoCo: A physics engine for model-based control}.
+\newblock In \emph{Proceedings of the 2012 IEEE/RSJ International Conference on
+  Intelligent Robots and Systems (IROS)}, pages 5026--5033, 2012.
+\newblock \doi{10.1109/IROS.2012.6386109}.
+
+\bibitem[Vovk(2013)]{vovk2013conditional}
+Vladimir Vovk.
+\newblock {Conditional validity of inductive conformal predictors}.
+\newblock \emph{Machine Learning}, 92\penalty0 (2--3):\penalty0 349--376, 2013.
+\newblock \doi{10.1007/s10994-013-5355-6}.
+
+\bibitem[Vovk et~al.(2005)Vovk, Gammerman, and Shafer]{vovk2005alrw}
+Vladimir Vovk, Alexander Gammerman, and Glenn Shafer.
+\newblock \emph{{Algorithmic Learning in a Random World}}.
+\newblock Springer, New York, 2005.
+\newblock \doi{10.1007/b106715}.
+
+\bibitem[Williams et~al.(2017)Williams, Drews, Goldfain, Rehg, and
+  Theodorou]{williams2017mppi}
+Grady Williams, Paul Drews, Brian Goldfain, James~M. Rehg, and Evangelos~A.
+  Theodorou.
+\newblock {Information Theoretic Model Predictive Control: Theory and
+  Applications to Autonomous Driving}.
+\newblock \emph{arXiv preprint arXiv:1707.02342}, 2017.
+\newblock URL \url{https://arxiv.org/abs/1707.02342}.
+
+\bibitem[Wu(2026)]{wu2026conformaleda}
+Jeffery Wu.
+\newblock {ConformalEDA: Coverage-Guaranteed ML Predictors and Risk-Controlled
+  Decisions in the Physical Design Flow}.
+\newblock \emph{arXiv preprint arXiv:2612.23665}, 2026.
+\newblock URL \url{https://arxiv.org/abs/2612.23665}.
+
+\bibitem[Younis et~al.(2026)Younis, Perez-Vicente, Balis, Davey, Dudley, and
+  Terry]{younis2026minari}
+Omar~G. Younis, Rodrigo Perez-Vicente, John~U. Balis, Alex Davey, Will Dudley,
+  and Jordan~K. Terry.
+\newblock {Minari: Infrastructure for Collaborative Reinforcement Learning
+  Datasets}.
+\newblock \emph{arXiv preprint arXiv:2611.18644}, 2026.
+\newblock URL \url{https://arxiv.org/abs/2611.18644}.
+
+\bibitem[Yu et~al.(2020)Yu, Thomas, Yu, Ermon, Zou, Levine, Finn, and
+  Ma]{yu2020mopo}
+Tianhe Yu, Garrett Thomas, Lantao Yu, Stefano Ermon, James Zou, Sergey Levine,
+  Chelsea Finn, and Tengyu Ma.
+\newblock {MOPO: Model-based Offline Policy Optimization}.
+\newblock \emph{arXiv preprint arXiv:2005.13239}, 2020.
+\newblock URL \url{https://arxiv.org/abs/2005.13239}.
+
+\end{thebibliography}

@@ -8,7 +8,8 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
+from typing import Any
 
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
@@ -31,10 +32,63 @@ class MondrianTable:
     value_ref_scale: float = 1.0
     state_delta_ref_scale: float = 1.0
     dyn_rmse_threshold: float | None = None
+    cal_scores: tuple[FloatArray, ...] | None = None
+    cal_dyn_errs: FloatArray | None = None
+    cal_dyn_errs_by_stratum: tuple[FloatArray, ...] | None = None
+    dyn_rmse_thresholds_by_stratum: FloatArray | None = None
+    step_dyn_rmse_threshold: float | None = None
+    cal_dyn_median: float | None = None
+    stratum_dyn_medians: dict[int, float] | None = None
+    stratum_dyn_q80s: dict[int, float] | None = None
 
     def stratum_index(self, pred_returns: FloatArray) -> NDArray[np.intp]:
         # side="left" keeps values equal to each upper bin edge inside the same stratum as fit_horizon.
         return np.searchsorted(self.bin_edges, pred_returns, side="left")
+
+    def _stratum_for_scalar(self, pred_return: float) -> int:
+        return int(np.searchsorted(self.bin_edges, float(pred_return), side="left"))
+
+    def dyn_errs_for_pred(self, pred_return: float) -> FloatArray | None:
+        if self.cal_dyn_errs is None:
+            return None
+        if self.cal_dyn_errs_by_stratum is not None:
+            stratum = self._stratum_for_scalar(pred_return)
+            if 0 <= stratum < len(self.cal_dyn_errs_by_stratum) and self.cal_dyn_errs_by_stratum[stratum].size > 0:
+                return self.cal_dyn_errs_by_stratum[stratum]
+        return self.cal_dyn_errs
+
+    def dyn_median_for_pred(self, pred_return: float) -> float | None:
+        if self.cal_dyn_errs is None:
+            return None
+        if self.stratum_dyn_medians is not None:
+            stratum = self._stratum_for_scalar(pred_return)
+            if stratum in self.stratum_dyn_medians:
+                return float(self.stratum_dyn_medians[stratum])
+        if self.cal_dyn_median is not None:
+            return float(self.cal_dyn_median)
+        errs = self.dyn_errs_for_pred(pred_return)
+        if errs is None or errs.size == 0:
+            return None
+        return float(np.median(errs))
+
+    def dyn_q80_for_pred(self, pred_return: float) -> float | None:
+        if self.cal_dyn_errs is None:
+            return None
+        if self.stratum_dyn_q80s is not None:
+            stratum = self._stratum_for_scalar(pred_return)
+            if stratum in self.stratum_dyn_q80s:
+                return float(self.stratum_dyn_q80s[stratum])
+        errs = self.dyn_errs_for_pred(pred_return)
+        if errs is None or errs.size == 0:
+            return None
+        return float(np.quantile(errs, 0.80))
+
+    def dyn_rmse_threshold_for_pred(self, pred_return: float) -> float | None:
+        if self.dyn_rmse_thresholds_by_stratum is not None:
+            stratum = self._stratum_for_scalar(pred_return)
+            if 0 <= stratum < self.dyn_rmse_thresholds_by_stratum.size:
+                return float(self.dyn_rmse_thresholds_by_stratum[stratum])
+        return self.dyn_rmse_threshold
 
     def scale(self, pred_returns: ArrayLike, raw_spreads: ArrayLike) -> FloatArray:
         preds = _as_1d_float(pred_returns, "pred_returns")
@@ -43,6 +97,150 @@ class MondrianTable:
         strata = self.stratum_index(preds)
         clamped = np.maximum(spreads, self.spread_floor)
         return self.scales[strata] * clamped
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize table to pure JSON-safe Python primitives (no torch/pickle dependency)."""
+        return {
+            "horizon": int(self.horizon),
+            "alpha": _encode_float(self.alpha),
+            "num_strata": int(self.num_strata),
+            "bin_edges": _encode_float_array(self.bin_edges),
+            "scales": _encode_float_array(self.scales),
+            "stratum_counts": [int(c) for c in self.stratum_counts],
+            "spread_floor": _encode_float(self.spread_floor),
+            "u_max": _encode_float(self.u_max),
+            "value_ref_scale": _encode_float(self.value_ref_scale),
+            "state_delta_ref_scale": _encode_float(self.state_delta_ref_scale),
+            "dyn_rmse_threshold": None if self.dyn_rmse_threshold is None else _encode_float(self.dyn_rmse_threshold),
+            "cal_scores": None if self.cal_scores is None else [_encode_float_array(arr) for arr in self.cal_scores],
+            "cal_dyn_errs": None if self.cal_dyn_errs is None else _encode_float_array(self.cal_dyn_errs),
+            "cal_dyn_errs_by_stratum": (
+                None
+                if self.cal_dyn_errs_by_stratum is None
+                else [_encode_float_array(arr) for arr in self.cal_dyn_errs_by_stratum]
+            ),
+            "dyn_rmse_thresholds_by_stratum": (
+                None
+                if self.dyn_rmse_thresholds_by_stratum is None
+                else _encode_float_array(self.dyn_rmse_thresholds_by_stratum)
+            ),
+            "step_dyn_rmse_threshold": (
+                None if self.step_dyn_rmse_threshold is None else _encode_float(self.step_dyn_rmse_threshold)
+            ),
+            "cal_dyn_median": None if self.cal_dyn_median is None else _encode_float(self.cal_dyn_median),
+            "stratum_dyn_medians": (
+                None
+                if self.stratum_dyn_medians is None
+                else {str(int(k)): _encode_float(v) for k, v in self.stratum_dyn_medians.items()}
+            ),
+            "stratum_dyn_q80s": (
+                None
+                if self.stratum_dyn_q80s is None
+                else {str(int(k)): _encode_float(v) for k, v in self.stratum_dyn_q80s.items()}
+            ),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> MondrianTable:
+        """Reconstruct a MondrianTable from ``to_dict()`` with read-only NumPy arrays preserved."""
+        cal_scores_raw = data.get("cal_scores")
+        cal_scores = (
+            None if cal_scores_raw is None else tuple(_decode_float_array(arr) for arr in cal_scores_raw)
+        )
+        cal_dyn_errs_raw = data.get("cal_dyn_errs")
+        cal_dyn_errs = None if cal_dyn_errs_raw is None else _decode_float_array(cal_dyn_errs_raw)
+        cal_dyn_by_s_raw = data.get("cal_dyn_errs_by_stratum")
+        cal_dyn_by_s = (
+            None if cal_dyn_by_s_raw is None else tuple(_decode_float_array(arr) for arr in cal_dyn_by_s_raw)
+        )
+        dyn_thr_by_s_raw = data.get("dyn_rmse_thresholds_by_stratum")
+        dyn_thr_by_s = None if dyn_thr_by_s_raw is None else _decode_float_array(dyn_thr_by_s_raw)
+
+        cal_dyn_median_raw = data.get("cal_dyn_median")
+        if cal_dyn_median_raw is not None:
+            cal_dyn_median: float | None = _decode_float(cal_dyn_median_raw)
+        elif cal_dyn_errs is not None and cal_dyn_errs.size > 0:
+            cal_dyn_median = float(np.median(cal_dyn_errs))
+        else:
+            cal_dyn_median = None
+
+        stratum_meds_raw = data.get("stratum_dyn_medians")
+        if stratum_meds_raw is not None:
+            stratum_dyn_medians: dict[int, float] | None = {
+                int(k): _decode_float(v) for k, v in stratum_meds_raw.items()
+            }
+        elif cal_dyn_by_s is not None:
+            stratum_dyn_medians = {
+                g_idx: float(np.median(dg)) for g_idx, dg in enumerate(cal_dyn_by_s) if dg.size > 0
+            }
+        else:
+            stratum_dyn_medians = None
+
+        stratum_q80s_raw = data.get("stratum_dyn_q80s")
+        if stratum_q80s_raw is not None:
+            stratum_dyn_q80s: dict[int, float] | None = {
+                int(k): _decode_float(v) for k, v in stratum_q80s_raw.items()
+            }
+        elif cal_dyn_by_s is not None:
+            stratum_dyn_q80s = {
+                g_idx: float(np.quantile(dg, 0.80)) for g_idx, dg in enumerate(cal_dyn_by_s) if dg.size > 0
+            }
+        else:
+            stratum_dyn_q80s = None
+
+        return cls(
+            horizon=int(data["horizon"]),
+            alpha=_decode_float(data["alpha"]),
+            num_strata=int(data["num_strata"]),
+            bin_edges=_decode_float_array(data["bin_edges"]),
+            scales=_decode_float_array(data["scales"]),
+            stratum_counts=tuple(int(c) for c in data["stratum_counts"]),
+            spread_floor=_decode_float(data["spread_floor"]),
+            u_max=_decode_float(data["u_max"]),
+            value_ref_scale=_decode_float(data.get("value_ref_scale", 1.0)),
+            state_delta_ref_scale=_decode_float(data.get("state_delta_ref_scale", 1.0)),
+            dyn_rmse_threshold=(
+                None if data.get("dyn_rmse_threshold") is None else _decode_float(data["dyn_rmse_threshold"])
+            ),
+            cal_scores=cal_scores,
+            cal_dyn_errs=cal_dyn_errs,
+            cal_dyn_errs_by_stratum=cal_dyn_by_s,
+            dyn_rmse_thresholds_by_stratum=dyn_thr_by_s,
+            step_dyn_rmse_threshold=(
+                None
+                if data.get("step_dyn_rmse_threshold") is None
+                else _decode_float(data["step_dyn_rmse_threshold"])
+            ),
+            cal_dyn_median=cal_dyn_median,
+            stratum_dyn_medians=stratum_dyn_medians,
+            stratum_dyn_q80s=stratum_dyn_q80s,
+        )
+
+
+def _encode_float(value: float) -> float | str:
+    val = float(value)
+    if math.isnan(val):
+        raise ValueError("Cannot serialize NaN in MondrianTable.")
+    if math.isinf(val):
+        return "inf" if val > 0.0 else "-inf"
+    return val
+
+
+def _decode_float(value: Any) -> float:
+    val = float(value)
+    if math.isnan(val):
+        raise ValueError("Cannot deserialize NaN in MondrianTable.")
+    return val
+
+
+def _encode_float_array(arr: FloatArray) -> list[float | str]:
+    return [_encode_float(float(x)) for x in np.asarray(arr, dtype=np.float64).reshape(-1)]
+
+
+def _decode_float_array(values: Any) -> FloatArray:
+    arr = np.array([_decode_float(x) for x in values], dtype=np.float64)
+    arr.setflags(write=False)
+    return arr
 
 
 def _as_1d_float(values: ArrayLike, name: str) -> FloatArray:
@@ -121,6 +319,8 @@ class MondrianEnsembleCalibrator:
         state_delta_ref_scale: float = 1.0,
         use_pac: bool | None = None,
         dyn_rmse_threshold: float | None = None,
+        cal_dyn_errs: ArrayLike | None = None,
+        step_dyn_rmse_threshold: float | None = None,
     ) -> MondrianTable:
         """Fit one Mondrian scale table using one independent slice per calibration episode."""
         if horizon < 1:
@@ -140,6 +340,22 @@ class MondrianEnsembleCalibrator:
                 raise ValueError(
                     f"dyn_rmse_threshold must be None or finite and positive; got {dyn_rmse_threshold}."
                 )
+        step_dyn_thresh: float | None = None
+        if step_dyn_rmse_threshold is not None:
+            step_dyn_thresh = float(step_dyn_rmse_threshold)
+            if not math.isfinite(step_dyn_thresh) or step_dyn_thresh <= 0.0:
+                raise ValueError(
+                    f"step_dyn_rmse_threshold must be None or finite and positive; got {step_dyn_rmse_threshold}."
+                )
+        raw_dyn_arr: FloatArray | None = None
+        sorted_dyn_errs: FloatArray | None = None
+        if cal_dyn_errs is not None:
+            dyn_arr = _as_1d_float(cal_dyn_errs, "cal_dyn_errs")
+            if np.any(dyn_arr < 0.0):
+                raise ValueError("cal_dyn_errs must be non-negative.")
+            raw_dyn_arr = dyn_arr
+            sorted_dyn_errs = np.sort(dyn_arr)
+            sorted_dyn_errs.setflags(write=False)
         apply_pac = (self.config.pac_delta is not None) and (True if use_pac is None else bool(use_pac))
         preds = _as_1d_float(pred_returns, "pred_returns")
         targets = _as_1d_float(target_returns, "target_returns")
@@ -174,6 +390,37 @@ class MondrianEnsembleCalibrator:
         bin_edges.setflags(write=False)
         scales.setflags(write=False)
         counts = tuple(int(g.size) for g in groups)
+        cal_scores_list: list[FloatArray] = []
+        for g in groups:
+            sorted_g = np.sort(residuals[g]).astype(np.float64, copy=False)
+            sorted_g.setflags(write=False)
+            cal_scores_list.append(sorted_g)
+        cal_scores = tuple(cal_scores_list)
+
+        cal_dyn_errs_by_stratum: tuple[FloatArray, ...] | None = None
+        dyn_rmse_thresholds_by_stratum: FloatArray | None = None
+        cal_dyn_median: float | None = (
+            float(np.median(sorted_dyn_errs)) if sorted_dyn_errs is not None and sorted_dyn_errs.size > 0 else None
+        )
+        stratum_dyn_medians: dict[int, float] | None = None
+        stratum_dyn_q80s: dict[int, float] | None = None
+        if raw_dyn_arr is not None and raw_dyn_arr.size == preds.size:
+            dyn_g_list: list[FloatArray] = []
+            dyn_thr_list: list[float] = []
+            stratum_dyn_medians = {}
+            stratum_dyn_q80s = {}
+            for g_idx, g in enumerate(groups):
+                sorted_dg = np.sort(raw_dyn_arr[g]).astype(np.float64, copy=False)
+                sorted_dg.setflags(write=False)
+                dyn_g_list.append(sorted_dg)
+                dyn_thr_list.append(max(float(np.quantile(sorted_dg, 0.95)) * 1.75, 1e-6))
+                if sorted_dg.size > 0:
+                    stratum_dyn_medians[g_idx] = float(np.median(sorted_dg))
+                    stratum_dyn_q80s[g_idx] = float(np.quantile(sorted_dg, 0.80))
+            cal_dyn_errs_by_stratum = tuple(dyn_g_list)
+            if dyn_thresh is not None:
+                dyn_rmse_thresholds_by_stratum = np.array(dyn_thr_list, dtype=np.float64)
+                dyn_rmse_thresholds_by_stratum.setflags(write=False)
 
         # Evaluate calibrated spread on calibration slices to lock the 95th-percentile u_max filter.
         cal_spreads = np.empty_like(spreads)
@@ -194,9 +441,62 @@ class MondrianEnsembleCalibrator:
             value_ref_scale=max(val_ref, 1e-8),
             state_delta_ref_scale=max(dyn_ref, 1e-8),
             dyn_rmse_threshold=dyn_thresh,
+            cal_scores=cal_scores,
+            cal_dyn_errs=sorted_dyn_errs,
+            cal_dyn_errs_by_stratum=cal_dyn_errs_by_stratum,
+            dyn_rmse_thresholds_by_stratum=dyn_rmse_thresholds_by_stratum,
+            step_dyn_rmse_threshold=step_dyn_thresh,
+            cal_dyn_median=cal_dyn_median,
+            stratum_dyn_medians=stratum_dyn_medians,
+            stratum_dyn_q80s=stratum_dyn_q80s,
         )
         self._tables[horizon] = table
         return table
+
+    def conformal_p_value(
+        self,
+        horizon: int,
+        pred_return: float,
+        td_residual: float,
+        raw_spread: float,
+        dyn_rmse: float | None = None,
+    ) -> float | None:
+        """Compute Bonferroni-valid conformal p-value from split-cal scores and/or dynamics errors."""
+        table = self.get_table(horizon)
+        pred_f = float(pred_return)
+        td_f = float(td_residual)
+        spread_f = float(raw_spread)
+        if not (math.isfinite(pred_f) and math.isfinite(td_f) and math.isfinite(spread_f)):
+            raise ValueError("pred_return, td_residual, and raw_spread must be finite.")
+        if td_f < 0.0 or spread_f < 0.0:
+            raise ValueError("td_residual and raw_spread must be non-negative.")
+
+        p_td: float | None = None
+        if table.cal_scores is not None:
+            stratum = table._stratum_for_scalar(pred_f)
+            ref_scores = table.cal_scores[stratum]
+            m_g = ref_scores.size
+            if m_g > 0:
+                score = td_f / max(spread_f, table.spread_floor)
+                idx = int(np.searchsorted(ref_scores, score, side="left"))
+                p_td = float((1 + (m_g - idx)) / (m_g + 1))
+
+        p_dyn: float | None = None
+        ref_dyn_errs = table.dyn_errs_for_pred(pred_f)
+        if dyn_rmse is not None and ref_dyn_errs is not None:
+            dyn_f = float(dyn_rmse)
+            if not math.isfinite(dyn_f) or dyn_f < 0.0:
+                raise ValueError(f"dyn_rmse must be finite and non-negative; got {dyn_rmse}.")
+            m_dyn = ref_dyn_errs.size
+            if m_dyn > 0:
+                idx = int(np.searchsorted(ref_dyn_errs, dyn_f, side="left"))
+                p_dyn = float((1 + (m_dyn - idx)) / (m_dyn + 1))
+
+        if p_td is None and p_dyn is None:
+            return None
+        if p_td is not None and p_dyn is not None:
+            return float(min(1.0, 2.0 * min(p_td, p_dyn)))
+        return p_td if p_td is not None else p_dyn
 
     def combine_spreads(
         self,
@@ -209,8 +509,8 @@ class MondrianEnsembleCalibrator:
         val = _as_1d_float(value_spreads, "value_spreads")
         if source == "value":
             return val
-        if source not in {"state_delta", "max"}:
-            raise ValueError("source must be 'value', 'state_delta', or 'max'.")
+        if source not in {"state_delta", "max", "rms"}:
+            raise ValueError("source must be 'value', 'state_delta', 'max', or 'rms'.")
         if state_delta_spreads is None:
             raise ValueError(
                 f"state_delta_spreads is required when source={source!r}; got None."
@@ -220,6 +520,8 @@ class MondrianEnsembleCalibrator:
         if source == "state_delta":
             return dyn
         table = self.get_table(horizon)
+        if source == "rms":
+            return np.hypot(val / table.value_ref_scale, dyn / table.state_delta_ref_scale)
         return np.maximum(val / table.value_ref_scale, dyn / table.state_delta_ref_scale)
 
     def fit(
@@ -260,3 +562,27 @@ class MondrianEnsembleCalibrator:
             for g in range(table.num_strata)
             if np.any(strata == g)
         }
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize calibrator config and all fitted horizon tables to pure JSON-safe primitives."""
+        return {
+            "config": asdict(self.config),
+            "tables": {str(h): table.to_dict() for h, table in sorted(self._tables.items())},
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> MondrianEnsembleCalibrator:
+        """Reconstruct a MondrianEnsembleCalibrator from ``to_dict()`` with zero torch dependency."""
+        cfg_data = data.get("config", {})
+        if not isinstance(cfg_data, Mapping):
+            raise ValueError("calibrator 'config' must be a mapping.")
+        cal = cls(ConformalConfig(**dict(cfg_data)))
+        tables_raw = data.get("tables", {})
+        if not isinstance(tables_raw, Mapping):
+            raise ValueError("calibrator 'tables' must be a mapping.")
+        for h_key, t_data in tables_raw.items():
+            if not isinstance(t_data, Mapping):
+                raise ValueError(f"table entry for horizon {h_key!r} must be a mapping.")
+            table = MondrianTable.from_dict(t_data)
+            cal._tables[int(h_key)] = table
+        return cal

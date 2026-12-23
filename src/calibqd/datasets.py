@@ -6,16 +6,26 @@ remains independent of ``minari`` and ``mujoco``.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
+import os
+import tempfile
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
+from pathlib import Path
 from typing import Any
 
 import numpy as np
 import torch
 from numpy.typing import ArrayLike, NDArray
 from torch import Tensor
+
+try:
+    from scipy.signal import lfilter as _scipy_lfilter
+except ImportError:  # pragma: no cover - optional fast path
+    _scipy_lfilter = None
 
 Float32Array = NDArray[np.float32]
 BoolArray = NDArray[np.bool_]
@@ -25,6 +35,31 @@ AuxFn = Callable[[Float32Array], Float32Array]
 _DICT_OBS_KEY_ORDER: tuple[str, ...] = ("observation", "achieved_goal", "desired_goal")
 _SUPPORTED_TASKS: tuple[str, ...] = ("walker2d", "hopper", "halfcheetah", "pen")
 _DEPRECATED_ENV_ID_MAP: dict[str, str] = {"AdroitHandPen-v1": "AdroitHandPen-v2"}
+_DISK_CACHE_SCHEMA_VERSION: int = 1
+_EPISODE_MEM_CACHE: dict[
+    tuple[tuple[str, ...], str, float, int | None, int],
+    tuple[tuple[Episode, ...], str, dict[str, Any]],
+] = {}
+
+
+def clear_episode_cache() -> None:
+    """Clear the process-local read-only Minari episode cache."""
+    _EPISODE_MEM_CACHE.clear()
+
+
+def _freeze_episode(ep: Episode) -> Episode:
+    for arr in (
+        ep.states,
+        ep.actions,
+        ep.rewards,
+        ep.next_states,
+        ep.dones,
+        ep.mc_returns,
+        ep.descriptor,
+        ep.aux_targets,
+    ):
+        arr.setflags(write=False)
+    return ep
 
 
 @dataclass(frozen=True)
@@ -93,12 +128,28 @@ def compute_mc_returns(
     if not np.all(np.isfinite(rew)):
         raise ValueError("rewards must contain only finite values.")
 
-    out = np.empty(rew.shape[0], dtype=np.float64)
     if truncated and gamma < 1.0:
         tail_mean = float(np.mean(rew[-min(10, rew.size) :]))
         running = tail_mean / max(1.0 - gamma, 1e-6)
     else:
         running = 0.0
+    if _scipy_lfilter is not None:
+        rev = rew[::-1]
+        if running != 0.0:
+            filtered, _ = _scipy_lfilter(
+                np.array([1.0], dtype=np.float64),
+                np.array([1.0, -float(gamma)], dtype=np.float64),
+                rev,
+                zi=np.array([float(gamma) * running], dtype=np.float64),
+            )
+        else:
+            filtered = _scipy_lfilter(
+                np.array([1.0], dtype=np.float64),
+                np.array([1.0, -float(gamma)], dtype=np.float64),
+                rev,
+            )
+        return np.asarray(filtered[::-1], dtype=np.float32)
+    out = np.empty(rew.shape[0], dtype=np.float64)
     for idx in range(rew.shape[0] - 1, -1, -1):
         running = float(rew[idx]) + gamma * running
         out[idx] = running
@@ -290,6 +341,166 @@ def _resolve_minari_env_spec(dataset: Any, dataset_id: str) -> tuple[str, dict[s
     return env_id, env_kwargs
 
 
+def _collect_minari_source_fingerprint(datasets: Sequence[Any]) -> list[list[Any]]:
+    """Record (resolved_path, size, mtime_ns) of source Minari storage files for cache validation."""
+    entries: list[list[Any]] = []
+    for ds in datasets:
+        storage = getattr(ds, "storage", None)
+        data_path = getattr(storage, "data_path", None)
+        if data_path is None:
+            continue
+        p = Path(data_path)
+        if p.is_file():
+            st = p.stat()
+            entries.append([str(p.resolve()), int(st.st_size), int(st.st_mtime_ns)])
+        elif p.is_dir():
+            for child in sorted(p.rglob("*")):
+                if child.is_file():
+                    st = child.stat()
+                    entries.append([str(child.resolve()), int(st.st_size), int(st.st_mtime_ns)])
+    return entries
+
+
+def _disk_cache_key(
+    dataset_ids: Sequence[str],
+    task: str,
+    gamma: float,
+    max_episodes: int | None,
+    min_episode_length: int,
+    source_files: list[list[Any]],
+) -> str:
+    payload = {
+        "schema": _DISK_CACHE_SCHEMA_VERSION,
+        "dataset_ids": list(dataset_ids),
+        "task": task.strip().lower(),
+        "gamma": float(gamma),
+        "max_episodes": max_episodes,
+        "min_episode_length": int(min_episode_length),
+        "source_files": source_files,
+    }
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _load_episodes_from_disk_cache(
+    cache_dir: Path,
+    cache_key: str,
+) -> tuple[list[Episode], str, dict[str, Any]] | None:
+    meta_path = cache_dir / f"{cache_key}.meta.json"
+    npz_path = cache_dir / f"{cache_key}.npz"
+    if not (meta_path.is_file() and npz_path.is_file()):
+        return None
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        if (
+            not isinstance(meta, Mapping)
+            or meta.get("schema") != _DISK_CACHE_SCHEMA_VERSION
+            or meta.get("cache_key") != cache_key
+        ):
+            return None
+        episode_ids = meta["episode_ids"]
+        env_id = str(meta["env_id"])
+        env_kwargs = dict(meta.get("env_kwargs", {}))
+        with np.load(npz_path, allow_pickle=False) as data:
+            states_all = np.asarray(data["states"], dtype=np.float32)
+            actions_all = np.asarray(data["actions"], dtype=np.float32)
+            rewards_all = np.asarray(data["rewards"], dtype=np.float32)
+            next_states_all = np.asarray(data["next_states"], dtype=np.float32)
+            dones_all = np.asarray(data["dones"], dtype=np.bool_)
+            mc_all = np.asarray(data["mc_returns"], dtype=np.float32)
+            aux_all = np.asarray(data["aux_targets"], dtype=np.float32)
+            descs_all = np.asarray(data["descriptors"], dtype=np.float32)
+            offsets = np.asarray(data["offsets"], dtype=np.int64)
+        for arr in (
+            states_all,
+            actions_all,
+            rewards_all,
+            next_states_all,
+            dones_all,
+            mc_all,
+            aux_all,
+            descs_all,
+        ):
+            arr.setflags(write=False)
+        if offsets.shape[0] != len(episode_ids) + 1:
+            return None
+        episodes = [
+            Episode(
+                states=states_all[int(offsets[i]) : int(offsets[i + 1])],
+                actions=actions_all[int(offsets[i]) : int(offsets[i + 1])],
+                rewards=rewards_all[int(offsets[i]) : int(offsets[i + 1])],
+                next_states=next_states_all[int(offsets[i]) : int(offsets[i + 1])],
+                dones=dones_all[int(offsets[i]) : int(offsets[i + 1])],
+                mc_returns=mc_all[int(offsets[i]) : int(offsets[i + 1])],
+                descriptor=descs_all[i],
+                aux_targets=aux_all[int(offsets[i]) : int(offsets[i + 1])],
+                episode_id=str(episode_ids[i]),
+            )
+            for i in range(len(episode_ids))
+        ]
+        return episodes, env_id, env_kwargs
+    except (OSError, KeyError, ValueError, json.JSONDecodeError):
+        return None
+
+
+def _save_episodes_to_disk_cache(
+    cache_dir: Path,
+    cache_key: str,
+    episodes: Sequence[Episode],
+    env_id: str,
+    env_kwargs: Mapping[str, Any],
+) -> None:
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    meta_path = cache_dir / f"{cache_key}.meta.json"
+    npz_path = cache_dir / f"{cache_key}.npz"
+    offsets = np.zeros(len(episodes) + 1, dtype=np.int64)
+    for idx, ep in enumerate(episodes):
+        offsets[idx + 1] = offsets[idx] + len(ep)
+
+    tmp_npz: Path | None = None
+    tmp_meta: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=cache_dir, prefix=f".{cache_key}.", suffix=".npz.tmp", delete=False) as fh:
+            tmp_npz = Path(fh.name)
+            np.savez(
+                fh,
+                states=np.concatenate([ep.states for ep in episodes], axis=0),
+                actions=np.concatenate([ep.actions for ep in episodes], axis=0),
+                rewards=np.concatenate([ep.rewards for ep in episodes], axis=0),
+                next_states=np.concatenate([ep.next_states for ep in episodes], axis=0),
+                dones=np.concatenate([ep.dones for ep in episodes], axis=0),
+                mc_returns=np.concatenate([ep.mc_returns for ep in episodes], axis=0),
+                aux_targets=np.concatenate([ep.aux_targets for ep in episodes], axis=0),
+                descriptors=np.stack([ep.descriptor for ep in episodes], axis=0),
+                offsets=offsets,
+            )
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_npz, npz_path)
+        tmp_npz = None
+
+        meta_payload = {
+            "schema": _DISK_CACHE_SCHEMA_VERSION,
+            "cache_key": cache_key,
+            "env_id": env_id,
+            "env_kwargs": dict(env_kwargs),
+            "episode_ids": [ep.episode_id for ep in episodes],
+        }
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=cache_dir, prefix=f".{cache_key}.", suffix=".json.tmp", delete=False
+        ) as mfh:
+            tmp_meta = Path(mfh.name)
+            json.dump(meta_payload, mfh, allow_nan=False)
+            mfh.flush()
+            os.fsync(mfh.fileno())
+        os.replace(tmp_meta, meta_path)
+        tmp_meta = None
+    except OSError:
+        for stale in (tmp_npz, tmp_meta):
+            if stale is not None and stale.exists():
+                stale.unlink(missing_ok=True)
+
+
 def load_minari_episodes(
     dataset_ids: Sequence[str],
     task: str,
@@ -297,6 +508,9 @@ def load_minari_episodes(
     max_episodes: int | None = None,
     download: bool = True,
     min_episode_length: int = 1,
+    *,
+    use_cache: bool = True,
+    cache_dir: str | Path | None = None,
 ) -> tuple[list[Episode], str, dict[str, Any]]:
     """Load and combine one or more Minari datasets into typed ``Episode`` objects."""
     if not dataset_ids:
@@ -306,20 +520,43 @@ def load_minari_episodes(
     if min_episode_length < 1:
         raise ValueError(f"min_episode_length must be >= 1; got {min_episode_length}.")
 
+    task_key = task.strip().lower()
+    mem_key = (tuple(dataset_ids), task_key, float(gamma), max_episodes, int(min_episode_length))
+    if use_cache and mem_key in _EPISODE_MEM_CACHE:
+        cached_eps, cached_env_id, cached_env_kwargs = _EPISODE_MEM_CACHE[mem_key]
+        return list(cached_eps), cached_env_id, dict(cached_env_kwargs)
+
     import minari  # Lazy import keeps core calibqd independent of minari/mujoco.
 
     descriptor_fn, aux_fn = get_task_hooks(task)
+    resolved_cache_dir: Path | None = None
+    if use_cache:
+        raw_cache_dir = cache_dir if cache_dir is not None else os.environ.get("CALIBQD_DATASET_CACHE_DIR")
+        if raw_cache_dir:
+            resolved_cache_dir = Path(raw_cache_dir)
+
+    loaded_datasets = [minari.load_dataset(ds_id, download=download) for ds_id in dataset_ids]
+    disk_key: str | None = None
+    if resolved_cache_dir is not None:
+        source_fp = _collect_minari_source_fingerprint(loaded_datasets)
+        if source_fp:
+            disk_key = _disk_cache_key(dataset_ids, task_key, gamma, max_episodes, min_episode_length, source_fp)
+            disk_hit = _load_episodes_from_disk_cache(resolved_cache_dir, disk_key)
+            if disk_hit is not None:
+                hit_eps, hit_env_id, hit_env_kwargs = disk_hit
+                _EPISODE_MEM_CACHE[mem_key] = (tuple(hit_eps), hit_env_id, dict(hit_env_kwargs))
+                return hit_eps, hit_env_id, hit_env_kwargs
+
     episodes: list[Episode] = []
     env_id: str | None = None
     env_kwargs: dict[str, Any] = {}
     expected_dims: tuple[int, int] | None = None
     remaining = max_episodes
 
-    for ds_idx, dataset_id in enumerate(dataset_ids):
+    for ds_idx, (dataset_id, dataset) in enumerate(zip(dataset_ids, loaded_datasets, strict=True)):
         if remaining is not None and remaining <= 0:
             break
 
-        dataset = minari.load_dataset(dataset_id, download=download)
         ds_env_id, ds_env_kwargs = _resolve_minari_env_spec(dataset, dataset_id)
         if env_id is None:
             env_id = ds_env_id
@@ -388,16 +625,18 @@ def load_minari_episodes(
             aux_targets = np.asarray(aux_fn(next_states), dtype=np.float32)
 
             episodes.append(
-                Episode(
-                    states=states,
-                    actions=actions,
-                    rewards=rewards,
-                    next_states=next_states,
-                    dones=dones,
-                    mc_returns=mc_returns,
-                    descriptor=descriptor,
-                    aux_targets=aux_targets,
-                    episode_id=f"{dataset_id}::ep_{raw_ep.id}",
+                _freeze_episode(
+                    Episode(
+                        states=states,
+                        actions=actions,
+                        rewards=rewards,
+                        next_states=next_states,
+                        dones=dones,
+                        mc_returns=mc_returns,
+                        descriptor=descriptor,
+                        aux_targets=aux_targets,
+                        episode_id=f"{dataset_id}::ep_{raw_ep.id}",
+                    )
                 )
             )
             loaded_here += 1
@@ -409,6 +648,10 @@ def load_minari_episodes(
         raise ValueError(
             f"No valid episodes (len >= {min_episode_length}) loaded from datasets: {list(dataset_ids)}."
         )
+    if use_cache:
+        _EPISODE_MEM_CACHE[mem_key] = (tuple(episodes), env_id, dict(env_kwargs))
+        if resolved_cache_dir is not None and disk_key is not None:
+            _save_episodes_to_disk_cache(resolved_cache_dir, disk_key, episodes, env_id, env_kwargs)
     return episodes, env_id, env_kwargs
 
 
@@ -484,6 +727,28 @@ def _collate_slices(
     }
 
 
+def filter_top_return_episodes(
+    episodes: Sequence[Episode],
+    top_quantile: float = 0.30,
+    min_episodes: int = 20,
+) -> list[Episode]:
+    """Select the highest-return episodes strictly from the caller-provided sequence."""
+    if not episodes:
+        raise ValueError("episodes must be non-empty.")
+    if not math.isfinite(top_quantile) or not (0.0 < top_quantile <= 1.0):
+        raise ValueError(f"top_quantile must lie in (0, 1]; got {top_quantile}.")
+    if min_episodes < 1:
+        raise ValueError(f"min_episodes must be >= 1; got {min_episodes}.")
+    if len(episodes) <= min_episodes or top_quantile >= 1.0:
+        return list(episodes)
+
+    returns = [float(np.sum(ep.rewards)) for ep in episodes]
+    keep_count = min(len(episodes), max(min_episodes, math.ceil(len(episodes) * top_quantile)))
+    ranked = sorted(range(len(episodes)), key=lambda i: returns[i], reverse=True)
+    keep_indices = set(ranked[:keep_count])
+    return [ep for idx, ep in enumerate(episodes) if idx in keep_indices]
+
+
 def sample_uniform_states(
     episodes: Sequence[Episode],
     max_states: int,
@@ -532,6 +797,35 @@ def sample_initial_states(
     n_pick = min(count, len(episodes))
     idx = rng.choice(len(episodes), size=n_pick, replace=False)
     return np.stack([episodes[int(i)].states[0] for i in idx], axis=0).astype(np.float32)
+
+
+def sample_mixed_states(
+    episodes: Sequence[Episode],
+    count: int,
+    horizon: int,
+    rng: np.random.Generator,
+    min_start_step: int = 20,
+) -> Float32Array:
+    """Sample mid-episode states t in [min(min_start_step, max(0, len(ep)-horizon)), len(ep)-horizon]."""
+    if not episodes:
+        raise ValueError("episodes must be non-empty.")
+    if count < 1:
+        raise ValueError(f"count must be >= 1; got {count}.")
+    if horizon < 1:
+        raise ValueError(f"horizon must be >= 1; got {horizon}.")
+    if min_start_step < 0:
+        raise ValueError(f"min_start_step must be >= 0; got {min_start_step}.")
+
+    replace = count > len(episodes)
+    ep_indices = rng.choice(len(episodes), size=count, replace=replace)
+    picked: list[Float32Array] = []
+    for ep_idx in ep_indices:
+        ep = episodes[int(ep_idx)]
+        max_start = max(0, len(ep) - horizon)
+        min_start = min(min_start_step, max_start)
+        t = min_start if max_start <= min_start else int(rng.integers(min_start, max_start + 1))
+        picked.append(ep.states[t])
+    return np.stack(picked, axis=0).astype(np.float32)
 
 
 def sample_calibration_slices(
@@ -586,55 +880,60 @@ class FastHorizonSampler:
         self._gen = torch.Generator(device=device)
         self._gen.manual_seed(seed)
 
-        states_parts: list[Float32Array] = []
-        actions_parts: list[Float32Array] = []
-        rewards_parts: list[Float32Array] = []
-        mc_parts: list[Float32Array] = []
-        aux_parts: list[Float32Array] = []
-        ep_descs: list[Float32Array] = []
-        valid_starts: list[np.ndarray] = []
-        valid_ep_ids: list[np.ndarray] = []
+        first = eligible[0]
+        state_dim = int(first.states.shape[1])
+        action_dim = int(first.actions.shape[1])
+        aux_dim = int(first.aux_targets.shape[1])
+        desc_dim = int(first.descriptor.shape[0])
+
+        total_rows = sum(len(ep) + 1 for ep in eligible)
+        total_starts = sum(len(ep) - horizon + 1 for ep in eligible)
+
+        states_buf = np.empty((total_rows, state_dim), dtype=np.float32)
+        actions_buf = np.zeros((total_rows, action_dim), dtype=np.float32)
+        rewards_buf = np.zeros(total_rows, dtype=np.float32)
+        mc_buf = np.empty(total_rows, dtype=np.float32)
+        aux_buf = np.zeros((total_rows, aux_dim), dtype=np.float32)
+        ep_descs_buf = np.empty((len(eligible), desc_dim), dtype=np.float32)
+        valid_starts_buf = np.empty(total_starts, dtype=np.int64)
+        valid_ep_ids_buf = np.empty(total_starts, dtype=np.int64)
 
         offset = 0
+        start_pos = 0
         for ep_idx, ep in enumerate(eligible):
             t_len = len(ep)
-            states_plus = np.concatenate([ep.states, ep.next_states[-1:]], axis=0)
+            end = offset + t_len
+            states_buf[offset:end] = ep.states
+            states_buf[end] = ep.next_states[-1]
+            actions_buf[offset:end] = ep.actions
+            rewards_buf[offset:end] = ep.rewards
+            mc_buf[offset:end] = ep.mc_returns
             tail_rem = float(ep.mc_returns[-1] - ep.rewards[-1])
-            tail_val = np.float32(tail_rem / gamma) if abs(tail_rem) > 1e-5 else np.float32(0.0)
-            mc_plus = np.append(ep.mc_returns, tail_val).astype(np.float32)
-
-            act_pad = np.vstack([ep.actions, np.zeros((1, ep.actions.shape[1]), dtype=np.float32)])
-            rew_pad = np.append(ep.rewards, np.float32(0.0)).astype(np.float32)
-            aux_pad = np.vstack([ep.aux_targets, np.zeros((1, ep.aux_targets.shape[1]), dtype=np.float32)])
-
-            states_parts.append(states_plus)
-            actions_parts.append(act_pad)
-            rewards_parts.append(rew_pad)
-            mc_parts.append(mc_plus)
-            aux_parts.append(aux_pad)
-            ep_descs.append(ep.descriptor)
+            mc_buf[end] = np.float32(tail_rem / gamma) if abs(tail_rem) > 1e-5 else np.float32(0.0)
+            aux_buf[offset:end] = ep.aux_targets
+            ep_descs_buf[ep_idx] = ep.descriptor
 
             n_starts = t_len - horizon + 1
-            valid_starts.append(np.arange(offset, offset + n_starts, dtype=np.int64))
-            valid_ep_ids.append(np.full(n_starts, ep_idx, dtype=np.int64))
+            valid_starts_buf[start_pos : start_pos + n_starts] = np.arange(offset, offset + n_starts, dtype=np.int64)
+            valid_ep_ids_buf[start_pos : start_pos + n_starts] = ep_idx
+            start_pos += n_starts
             offset += t_len + 1
 
-        self.states = torch.as_tensor(np.concatenate(states_parts, axis=0), dtype=torch.float32, device=device)
-        self.actions = torch.as_tensor(np.concatenate(actions_parts, axis=0), dtype=torch.float32, device=device)
-        self.rewards = torch.as_tensor(np.concatenate(rewards_parts, axis=0), dtype=torch.float32, device=device)
-        self.mc_returns = torch.as_tensor(np.concatenate(mc_parts, axis=0), dtype=torch.float32, device=device)
-        self.aux_targets = torch.as_tensor(np.concatenate(aux_parts, axis=0), dtype=torch.float32, device=device)
-        self.ep_descriptors = torch.as_tensor(np.stack(ep_descs, axis=0), dtype=torch.float32, device=device)
-        self.valid_starts = torch.as_tensor(np.concatenate(valid_starts, axis=0), dtype=torch.long, device=device)
-        self.valid_ep_ids = torch.as_tensor(np.concatenate(valid_ep_ids, axis=0), dtype=torch.long, device=device)
-        self._h_offsets = torch.arange(horizon, dtype=torch.long, device=device)
+        self.states = torch.as_tensor(states_buf, dtype=torch.float32, device=device)
+        self.actions = torch.as_tensor(actions_buf, dtype=torch.float32, device=device)
+        self.rewards = torch.as_tensor(rewards_buf, dtype=torch.float32, device=device)
+        self.mc_returns = torch.as_tensor(mc_buf, dtype=torch.float32, device=device)
+        self.aux_targets = torch.as_tensor(aux_buf, dtype=torch.float32, device=device)
+        self.ep_descriptors = torch.as_tensor(ep_descs_buf, dtype=torch.float32, device=device)
+        self.valid_starts = torch.as_tensor(valid_starts_buf, dtype=torch.long, device=device)
+        self.valid_ep_ids = torch.as_tensor(valid_ep_ids_buf, dtype=torch.long, device=device)
         self._hp1_offsets = torch.arange(horizon + 1, dtype=torch.long, device=device)
 
     def sample(self, batch_size: int) -> dict[str, Tensor]:
         pick = torch.randint(0, self.valid_starts.shape[0], (batch_size,), generator=self._gen, device=self.device)
         starts = self.valid_starts[pick]
-        idx_h = starts.unsqueeze(1) + self._h_offsets.unsqueeze(0)
         idx_hp1 = starts.unsqueeze(1) + self._hp1_offsets.unsqueeze(0)
+        idx_h = idx_hp1[:, :-1]
 
         states_win = self.states[idx_hp1]
         actions_win = self.actions[idx_h]

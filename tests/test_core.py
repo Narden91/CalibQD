@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import json
 import math
+from dataclasses import replace
 
 import numpy as np
 import pytest
 import torch
 
+import calibqd.baselines as baselines_mod
 from calibqd import (
     AgentConfig,
     AlwaysOnMPCBaseline,
@@ -20,7 +23,9 @@ from calibqd import (
     FastHorizonSampler,
     LatentActor,
     MondrianEnsembleCalibrator,
+    MondrianTable,
     MultiPolicyRouterBaseline,
+    PerturbedMuJoCoWrapper,
     PolicySpec,
     QDConfig,
     ResidualDynamicsAdapter,
@@ -43,10 +48,13 @@ from calibqd import (
     sample_uniform_state_actions,
     sample_uniform_states,
     score_lcb,
+    score_mppi_batch,
     select_ucb_index,
     single_policy_action,
     train_base_bc_policy,
 )
+from calibqd.datasets import filter_top_return_episodes, sample_mixed_states
+from calibqd.environments import get_task_perturbations
 
 
 @pytest.mark.parametrize(
@@ -912,3 +920,972 @@ def test_residual_adapter_diagonal_affine_and_fallback() -> None:
         probe_d + adapter_lin.predict_correction(probe_s, probe_a),
         atol=1e-6,
     )
+
+
+def test_always_on_mpc_warmstart_and_receding_horizon(monkeypatch: pytest.MonkeyPatch) -> None:
+    torch.manual_seed(91)
+    state_dim, action_dim, desc_dim, latent_dim = 4, 2, 2, 8
+    wm = ValueEnsemble(
+        state_dim=state_dim,
+        action_dim=action_dim,
+        desc_dim=desc_dim,
+        config=WorldModelConfig(
+            latent_dim=latent_dim,
+            hidden_dim=16,
+            ensemble_size=2,
+            horizon=4,
+            online_window=2,
+            use_state_delta_anchor=True,
+        ),
+    )
+    # Build deterministic reward landscape strictly increasing in (a0 - a1) via SiLU(u) - SiLU(-u) = u.
+    with torch.no_grad():
+        for mod in (wm.encoder, wm.dynamics_heads, wm.reward_heads, wm.aux_heads, wm.value_heads):
+            for p in mod.parameters():
+                p.zero_()
+        assert wm.state_delta_anchor is not None
+        for p in wm.state_delta_anchor.parameters():
+            p.zero_()
+        for mlp in (wm.dynamics_heads, wm.reward_heads, wm.aux_heads, wm.value_heads):
+            for ln in mlp.norms:
+                ln.weight.fill_(1.0)
+        wm.encoder[-1].bias[0] = 2.0
+        for head in (wm.reward_heads,):
+            head.linears[0].weight[:, 0, 0] = 1.0
+            head.linears[0].weight[:, 0, 1] = -1.0
+            head.linears[0].weight[:, latent_dim, 2] = 0.5
+            head.linears[0].weight[:, latent_dim, 3] = -0.5
+            head.linears[0].weight[:, latent_dim + 1, 2] = -0.5
+            head.linears[0].weight[:, latent_dim + 1, 3] = 0.5
+            for idx in range(4):
+                head.linears[1].weight[:, idx, idx] = 1.0
+            head.out_layer.weight[:, 2, 0] = 1.0
+            head.out_layer.weight[:, 3, 0] = -1.0
+
+    raw_bc = BaseBCPolicy(latent_dim=latent_dim, action_dim=action_dim, hidden_dim=16, state_dim=state_dim)
+    with torch.no_grad():
+        for p in raw_bc.parameters():
+            p.zero_()
+        assert raw_bc.state_net is not None
+        raw_bc.net[-1].bias.copy_(torch.tensor([-2.0, 2.0]))
+        raw_bc.state_net[-1].bias.copy_(torch.tensor([1.2, -1.2]))
+    assert raw_bc.uses_raw_state
+
+    cfg = AgentConfig(
+        online_window=2,
+        mppi_horizon=4,
+        mppi_samples=16,
+        mppi_iterations=1,
+        mppi_temperature=0.05,
+    )
+    recorded_calls: list[tuple[int, int, torch.Tensor | None, float | None, float | None]] = []
+    orig_plan_fn = baselines_mod.run_mppi_plan_with_mean
+
+    def _spy_plan_with_mean(**kwargs):
+        plan_cfg = kwargs["config"]
+        init_mean = kwargs.get("init_mean")
+        recorded_calls.append(
+            (
+                plan_cfg.mppi_samples,
+                plan_cfg.mppi_iterations,
+                None if init_mean is None else init_mean.detach().clone(),
+                kwargs.get("action_prior_weight"),
+                kwargs.get("noise_sigma"),
+            )
+        )
+        return orig_plan_fn(**kwargs)
+
+    monkeypatch.setattr(baselines_mod, "run_mppi_plan_with_mean", _spy_plan_with_mean)
+
+    desc = torch.tensor([0.5, 0.5], dtype=torch.float32)
+    warm_mpc = AlwaysOnMPCBaseline(
+        wm,
+        desc,
+        config=cfg,
+        beta_uncertainty=0.0,
+        adapt_residual=False,
+        base_policy=raw_bc,
+        warmstart_from_base=True,
+        receding_horizon=True,
+        mppi_samples=None,
+        mppi_iterations=None,
+    )
+    cold_mpc = AlwaysOnMPCBaseline(
+        wm,
+        desc,
+        config=cfg,
+        beta_uncertainty=0.0,
+        adapt_residual=False,
+        base_policy=raw_bc,
+        warmstart_from_base=False,
+        receding_horizon=False,
+        mppi_samples=None,
+        mppi_iterations=None,
+    )
+
+    s0 = torch.zeros(state_dim)
+    target = torch.tanh(torch.tensor([1.2, -1.2]))
+
+    torch.manual_seed(123)
+    warm_act1, _ = warm_mpc.act(s0)
+    warm_plan1 = warm_mpc._prev_mean.clone() if warm_mpc._prev_mean is not None else None
+    assert warm_plan1 is not None and warm_plan1.shape == (cfg.mppi_horizon, action_dim)
+
+    torch.manual_seed(123)
+    cold_act1, _ = cold_mpc.act(s0)
+    cold_plan1 = cold_mpc._prev_mean.clone() if cold_mpc._prev_mean is not None else None
+    assert cold_plan1 is not None
+
+    assert recorded_calls[0][0] == cfg.mppi_samples and recorded_calls[0][1] == cfg.mppi_iterations
+    assert recorded_calls[0][2] is not None
+    assert torch.allclose(recorded_calls[0][2][0], target, atol=1e-5)
+    assert recorded_calls[1][2] is None
+
+    warm_err = float(torch.linalg.norm(warm_act1 - target).item())
+    cold_err = float(torch.linalg.norm(cold_act1 - target).item())
+    assert warm_err < cold_err
+
+    scores = score_mppi_batch(
+        wm,
+        s0,
+        torch.stack([warm_plan1, cold_plan1], dim=0),
+        desc.unsqueeze(0).expand(2, -1),
+        cfg,
+        beta_uncertainty=0.0,
+    )
+    assert float(scores[0].item()) > float(scores[1].item())
+
+    # Step 2 uses fresh a_bc_rollout[0] at t=0 and blends a_bc_rollout[1:] with _prev_mean[2:] via mppi_receding_blend.
+    torch.manual_seed(456)
+    warm_mpc.act(s0)
+    step2_init_mean = recorded_calls[2][2]
+    assert step2_init_mean is not None
+    a_bc_rollout = warm_mpc._rollout_base_policy(s0, cfg.mppi_horizon, s0.device, s0.dtype)
+    assert a_bc_rollout is not None
+    blend = cfg.mppi_receding_blend
+    expected_shifted_prev = torch.cat([warm_plan1[2:], a_bc_rollout[-1:]], dim=0)
+    expected_tail = (1.0 - blend) * a_bc_rollout[1:] + blend * expected_shifted_prev
+    assert torch.allclose(step2_init_mean[0], a_bc_rollout[0], atol=1e-6)
+    assert torch.allclose(step2_init_mean[1:], expected_tail, atol=1e-6)
+    assert warm_mpc._prev_mean is not None and not torch.allclose(warm_mpc._prev_mean, warm_plan1, atol=1e-6)
+    warm_mpc.reset_episode()
+    assert warm_mpc._prev_mean is None
+
+    # When base_policy=None and receding_horizon=True, step 2 shifts prev_mean[1:] into init_mean[:-1].
+    no_base_mpc = AlwaysOnMPCBaseline(
+        wm, desc, config=cfg, beta_uncertainty=0.0, base_policy=None, receding_horizon=True
+    )
+    torch.manual_seed(77)
+    no_base_mpc.act(s0)
+    assert no_base_mpc._prev_mean is not None
+    no_base_plan1 = no_base_mpc._prev_mean.clone()
+    torch.manual_seed(78)
+    no_base_mpc.act(s0)
+    no_base_step2_init = recorded_calls[-1][2]
+    assert no_base_step2_init is not None
+    assert torch.allclose(no_base_step2_init[:-1], no_base_plan1[1:], atol=1e-6)
+    assert torch.allclose(no_base_step2_init[-1], torch.zeros(action_dim), atol=1e-6)
+
+    # Explicit overrides & prior/noise validation take precedence over AgentConfig when set.
+    for bad_mpc_kw in (
+        {"mppi_noise_sigma": 0.0},
+        {"mppi_action_prior_weight": -0.1},
+        {"receding_blend": 1.2},
+    ):
+        with pytest.raises(ValueError):
+            AlwaysOnMPCBaseline(wm, desc, config=cfg, **bad_mpc_kw)  # type: ignore[arg-type]
+
+    override_mpc = AlwaysOnMPCBaseline(
+        wm,
+        desc,
+        config=cfg,
+        beta_uncertainty=0.0,
+        base_policy=raw_bc,
+        mppi_samples=6,
+        mppi_iterations=2,
+        mppi_noise_sigma=0.15,
+        mppi_action_prior_weight=0.5,
+        receding_blend=0.4,
+    )
+    override_mpc.act(s0)
+    assert recorded_calls[-1][0] == 6
+    assert recorded_calls[-1][1] == 2
+    assert recorded_calls[-1][3] == pytest.approx(0.5)
+    assert recorded_calls[-1][4] == pytest.approx(0.15)
+    prior_seq = torch.zeros((1, cfg.mppi_horizon, action_dim))
+    off_seq = torch.ones((1, cfg.mppi_horizon, action_dim))
+    s_on = score_mppi_batch(
+        wm, s0, prior_seq, desc.unsqueeze(0), cfg, beta_uncertainty=0.0,
+        action_prior=prior_seq.squeeze(0), action_prior_weight=1.0,
+    )
+    s_off = score_mppi_batch(
+        wm, s0, off_seq, desc.unsqueeze(0), cfg, beta_uncertainty=0.0,
+        action_prior=prior_seq.squeeze(0), action_prior_weight=1.0,
+    )
+    # Verify action_prior_weight penalizes deviations from action_prior without shifting exact matches.
+    s_off_no_prior = score_mppi_batch(
+        wm, s0, off_seq, desc.unsqueeze(0), cfg, beta_uncertainty=0.0,
+        action_prior=prior_seq.squeeze(0), action_prior_weight=0.0,
+    )
+    assert float(s_off.item()) < float(s_off_no_prior.item())
+    assert float(s_on.item()) == pytest.approx(float(
+        score_mppi_batch(
+            wm, s0, prior_seq, desc.unsqueeze(0), cfg, beta_uncertainty=0.0,
+            action_prior=prior_seq.squeeze(0), action_prior_weight=0.0,
+        ).item()
+    ))
+
+    # Verify AlwaysOnMPCBaseline(adapt_residual=True) relaxes effective_pw under high normalized_drift,
+    # and score_mppi_batch applies mppi_reward_adapt + mppi_value_discount_under_shift when adapted=True.
+    cfg_adapt = replace(cfg, residual_min_steps=4, residual_buffer_size=16)
+    adapt_mpc = AlwaysOnMPCBaseline(
+        wm,
+        desc,
+        config=cfg_adapt,
+        beta_uncertainty=0.0,
+        adapt_residual=True,
+        base_policy=raw_bc,
+        mppi_action_prior_weight=0.8,
+    )
+    assert adapt_mpc.residual_adapter is not None
+    ns_drift = torch.tensor([3.0, 0.0, 0.0, 0.0])  # norm_drift = sqrt(mean([9, 0, 0, 0])) = 1.5
+    for _ in range(4):
+        adapt_mpc.observe_transition(s0, torch.zeros(action_dim), 2.0, ns_drift)
+    adapt_mpc.act(s0)
+    expected_pw = 0.8 / (1.0 + 4.0 * ((1.5 - 0.5) ** 2))
+    assert recorded_calls[-1][3] == pytest.approx(expected_pw, rel=1e-5)
+
+    with torch.no_grad():
+        wm.value_heads.out_layer.bias.fill_(10.0)
+    adapter = adapt_mpc.residual_adapter
+    assert adapter.fit()
+    cfg_rew_only = replace(cfg_adapt, mppi_reward_adapt=True, mppi_value_discount_under_shift=1.0)
+    cfg_disc_only = replace(cfg_adapt, mppi_reward_adapt=False, mppi_value_discount_under_shift=0.5)
+    base_score_rew = float(
+        score_mppi_batch(wm, s0, prior_seq, desc.unsqueeze(0), cfg_rew_only, residual_adapter=adapter, adapted=False, beta_uncertainty=0.0).item()
+    )
+    adapt_score_rew = float(
+        score_mppi_batch(wm, s0, prior_seq, desc.unsqueeze(0), cfg_rew_only, residual_adapter=adapter, adapted=True, beta_uncertainty=0.0).item()
+    )
+    assert adapt_score_rew > base_score_rew
+
+    base_score_disc = float(
+        score_mppi_batch(wm, s0, prior_seq, desc.unsqueeze(0), cfg_disc_only, residual_adapter=adapter, adapted=False, beta_uncertainty=0.0).item()
+    )
+    adapt_score_disc = float(
+        score_mppi_batch(wm, s0, prior_seq, desc.unsqueeze(0), cfg_disc_only, residual_adapter=adapter, adapted=True, beta_uncertainty=0.0).item()
+    )
+    expected_discount_drop = (1.0 - 0.5) * (cfg_disc_only.gamma ** cfg_disc_only.mppi_horizon) * 10.0
+    assert base_score_disc - adapt_score_disc == pytest.approx(expected_discount_drop, abs=1e-4)
+
+
+@pytest.mark.parametrize(
+    "bad_kwargs",
+    [
+        {"actuator_gain": -0.1},
+        {"actuator_gain": float("nan")},
+        {"actuator_gain": float("inf")},
+        {"actuator_gain": True},
+        {"actuator_gain": ()},
+        {"actuator_gain": (1.0, -0.1)},
+        {"actuator_gain": (1.0, True)},
+        {"actuator_gain": (1.0, float("nan"))},
+        {"actuator_gain": np.ones((2, 2))},
+        {"fault_onset_step": -1},
+        {"fault_onset_step": True},
+        {"fault_onset_step": 1.5},
+    ],
+)
+def test_vector_actuator_faults_validation(bad_kwargs: dict[str, object]) -> None:
+    with pytest.raises(ValueError):
+        DynamicsPerturbation("invalid", **bad_kwargs)  # type: ignore[arg-type]
+
+
+def test_vector_actuator_faults_and_onset_wrapper() -> None:
+    # Valid scalar 0.0 and vector sequence normalization.
+    p_scalar = DynamicsPerturbation("locked_all", actuator_gain=0.0)
+    assert p_scalar.actuator_gain == 0.0
+    p_vec = DynamicsPerturbation("vec", actuator_gain=np.array([1.0, 0.0, 0.2]), fault_onset_step=2)
+    assert p_vec.actuator_gain == (1.0, 0.0, 0.2)
+
+    for task in ("walker2d", "hopper", "halfcheetah", "pen"):
+        std = get_task_perturbations(task, "standard")
+        faults = get_task_perturbations(task, "faults")
+        all_p = get_task_perturbations(task, "all")
+        assert all_p == std + faults
+        assert len(faults) >= 2
+    assert any(p.fault_onset_step == 40 < 100 for p in get_task_perturbations("pen", "faults"))
+    with pytest.raises(ValueError, match="Unsupported task"):
+        get_task_perturbations("ant", "all")
+    with pytest.raises(ValueError, match="Unsupported perturbation suite"):
+        get_task_perturbations("walker2d", "unknown")
+
+    class _DummyBox:
+        def __init__(self, dim: int) -> None:
+            self.shape = (dim,)
+            self.low = np.full(dim, -1.0, dtype=np.float32)
+            self.high = np.full(dim, 1.0, dtype=np.float32)
+            self.dtype = np.float32
+
+    class _DummyModel:
+        def __init__(self) -> None:
+            self.body_mass = np.array([1.0, 2.0, 3.0], dtype=np.float64)
+            self.body_inertia = np.array([[1.0, 1.0, 1.0], [2.0, 2.0, 2.0]], dtype=np.float64)
+            self.geom_friction = np.array([[0.8, 0.1, 0.01], [1.2, 0.2, 0.02]], dtype=np.float64)
+
+    class _DummyEnv:
+        def __init__(self, act_dim: int = 3) -> None:
+            self.action_space = _DummyBox(act_dim)
+            self.observation_space = _DummyBox(4)
+            self.model = _DummyModel()
+            self.data = None  # Keeps test independent of mujoco import.
+            self.recorded_actions: list[np.ndarray] = []
+            self.closed = False
+
+        @property
+        def unwrapped(self) -> _DummyEnv:
+            return self
+
+        def reset(self, *, seed: int | None = None, options=None):
+            return np.zeros(4, dtype=np.float32), {}
+
+        def step(self, action):
+            self.recorded_actions.append(np.array(action, copy=True))
+            return np.zeros(4, dtype=np.float32), 0.0, False, False, {}
+
+        def close(self) -> None:
+            self.closed = True
+
+    env = _DummyEnv(act_dim=3)
+    orig_mass = env.model.body_mass.copy()
+    orig_inertia = env.model.body_inertia.copy()
+    orig_friction = env.model.geom_friction.copy()
+
+    # Mismatched vector length is rejected eagerly in __init__ even when fault_onset_step > 0.
+    with pytest.raises(ValueError, match="does not match"):
+        PerturbedMuJoCoWrapper(
+            env, DynamicsPerturbation("bad_len", actuator_gain=(0.2, 1.0), fault_onset_step=5)
+        )
+
+    pert = DynamicsPerturbation(
+        "onset_vec", mass_scale=2.0, friction_scale=0.5, actuator_gain=(0.2, 0.0, 1.0), fault_onset_step=2
+    )
+    wrapper = PerturbedMuJoCoWrapper(env, pert)
+    assert np.allclose(env.model.body_mass, orig_mass)
+    assert np.allclose(env.model.geom_friction, orig_friction)
+
+    raw_action = np.array([2.0, 0.5, -0.5], dtype=np.float32)
+    # Steps 0 and 1: pre-onset, nominal physics and clipped unscaled action.
+    for _ in range(2):
+        wrapper.step(raw_action)
+        assert np.allclose(env.model.body_mass, orig_mass)
+        assert np.allclose(env.model.body_inertia, orig_inertia)
+        assert np.allclose(env.model.geom_friction, orig_friction)
+        assert np.allclose(env.recorded_actions[-1], [1.0, 0.5, -0.5])
+
+    # Steps 2..4: post-onset, idempotent 2x mass / 0.5x friction and clipped-then-scaled action.
+    for _ in range(3):
+        wrapper.step(raw_action)
+        assert np.allclose(env.model.body_mass, orig_mass * 2.0)
+        assert np.allclose(env.model.body_inertia, orig_inertia * 2.0)
+        assert np.allclose(env.model.geom_friction, orig_friction * 0.5)
+        assert np.allclose(env.recorded_actions[-1], [0.2, 0.0, -0.5])
+
+    # reset() restores nominal physics and resets onset step counter.
+    wrapper.reset(seed=0)
+    assert np.allclose(env.model.body_mass, orig_mass)
+    assert np.allclose(env.model.body_inertia, orig_inertia)
+    assert np.allclose(env.model.geom_friction, orig_friction)
+    wrapper.step(raw_action)
+    assert np.allclose(env.recorded_actions[-1], [1.0, 0.5, -0.5])
+
+    # Advance past onset again, then close() restores nominal physics.
+    wrapper.step(raw_action)
+    wrapper.step(raw_action)
+    assert np.allclose(env.model.body_mass, orig_mass * 2.0)
+    wrapper.close()
+    assert env.closed
+    assert np.allclose(env.model.body_mass, orig_mass)
+    assert np.allclose(env.model.body_inertia, orig_inertia)
+    assert np.allclose(env.model.geom_friction, orig_friction)
+
+
+def test_phase1_raw_bc_conformal_cusum_flush_and_rollback() -> None:
+    torch.manual_seed(61)
+    state_dim, action_dim, desc_dim, latent_dim = 4, 2, 2, 8
+
+    # 1. filter_top_return_episodes, sample_mixed_states, and raw-state BaseBCPolicy.
+    episodes: list[Episode] = []
+    for idx in range(8):
+        states = np.zeros((25, state_dim), dtype=np.float32)
+        states[:, 0] = np.arange(25, dtype=np.float32)
+        actions = np.zeros((25, action_dim), dtype=np.float32)
+        rewards = np.full(25, float(idx), dtype=np.float32)
+        episodes.append(
+            Episode(
+                states=states,
+                actions=actions,
+                rewards=rewards,
+                next_states=states.copy(),
+                dones=np.array([False] * 24 + [True], dtype=bool),
+                mc_returns=compute_mc_returns(rewards, gamma=0.99),
+                descriptor=np.array([0.5, 0.5], dtype=np.float32),
+                aux_targets=np.zeros((25, 2), dtype=np.float32),
+                episode_id=f"ep_{idx}",
+            )
+        )
+    top_eps = filter_top_return_episodes(episodes, top_quantile=0.25, min_episodes=2)
+    assert [ep.episode_id for ep in top_eps] == ["ep_6", "ep_7"]
+
+    mixed = sample_mixed_states(episodes, count=12, horizon=5, rng=np.random.default_rng(3), min_start_step=10)
+    assert mixed.shape == (12, state_dim)
+    assert np.all((mixed[:, 0] >= 10.0) & (mixed[:, 0] <= 20.0))
+
+    raw_bc = BaseBCPolicy(latent_dim=latent_dim, action_dim=action_dim, hidden_dim=16, state_dim=state_dim)
+    assert raw_bc.uses_raw_state
+    with torch.no_grad():
+        for p in raw_bc.parameters():
+            p.zero_()
+        assert raw_bc.state_net is not None
+        raw_bc.net[-1].bias.copy_(torch.tensor([-0.5, 0.5]))
+        raw_bc.state_net[-1].bias.copy_(torch.tensor([0.7, -0.7]))
+    z_probe = torch.zeros((2, latent_dim))
+    s_probe = torch.zeros((2, state_dim))
+    assert torch.allclose(raw_bc(z_probe, state=s_probe), torch.tanh(torch.tensor([[0.7, -0.7]]).expand(2, 2)))
+    assert torch.allclose(raw_bc(z_probe, state=None), torch.tanh(torch.tensor([[-0.5, 0.5]]).expand(2, 2)))
+
+    # 2. conformal_p_value: uncalibrated None, single score, and Bonferroni min(1, 2 * min(p_td, p_dyn)).
+    cal_p = MondrianEnsembleCalibrator(
+        ConformalConfig(alpha=0.10, num_strata=1, fallback_strata=1, min_stratum_episodes=4, pac_delta=None)
+    )
+    preds_p = np.arange(10, dtype=np.float64)
+    spreads_p = np.ones(10, dtype=np.float64)
+    targets_p = preds_p + np.arange(1, 11, dtype=np.float64)
+    dyn_errs_p = np.linspace(0.05, 0.50, 10)
+    cal_p.fit_horizon(2, preds_p, targets_p, spreads_p, cal_dyn_errs=dyn_errs_p)
+    p_td_only = cal_p.conformal_p_value(2, pred_return=0.0, td_residual=9.5, raw_spread=1.0, dyn_rmse=None)
+    assert p_td_only == pytest.approx((1 + (10 - 9)) / 11)
+    p_bonf = cal_p.conformal_p_value(2, pred_return=0.0, td_residual=9.5, raw_spread=1.0, dyn_rmse=0.49)
+    p_dyn_expected = (1 + (10 - 9)) / 11
+    assert p_bonf == pytest.approx(min(1.0, 2.0 * min(p_td_only, p_dyn_expected)))
+    p_bonf_cap = cal_p.conformal_p_value(2, pred_return=0.0, td_residual=0.5, raw_spread=1.0, dyn_rmse=0.01)
+    assert p_bonf_cap == pytest.approx(1.0)
+    cal_p._tables[99] = replace(cal_p.get_table(2), cal_scores=None, cal_dyn_errs=None)
+    assert cal_p.conformal_p_value(99, pred_return=0.0, td_residual=0.5, raw_spread=1.0) is None
+
+    # 3. Negative-drift conformal CUSUM + flush_stale_nominal + delta_std-normalized fit + rollback_clean_windows.
+    wm = ValueEnsemble(
+        state_dim=state_dim,
+        action_dim=action_dim,
+        desc_dim=desc_dim,
+        config=WorldModelConfig(
+            latent_dim=latent_dim,
+            hidden_dim=16,
+            ensemble_size=2,
+            horizon=3,
+            online_window=2,
+            use_state_delta_anchor=True,
+        ),
+    )
+    with torch.no_grad():
+        for mod in (wm.encoder, wm.dynamics_heads, wm.reward_heads, wm.aux_heads, wm.value_heads):
+            for p in mod.parameters():
+                p.zero_()
+        assert wm.state_delta_anchor is not None
+        for p in wm.state_delta_anchor.parameters():
+            p.zero_()
+        wm.state_delta_anchor.delta_std.copy_(torch.tensor([1.0, 2.0, 0.5, 4.0]))
+
+    cal = MondrianEnsembleCalibrator(
+        ConformalConfig(alpha=0.05, num_strata=1, fallback_strata=1, min_stratum_episodes=40, pac_delta=None)
+    )
+    cal.fit_horizon(
+        2,
+        pred_returns=np.zeros(40, dtype=np.float64),
+        target_returns=np.arange(1, 41, dtype=np.float64) * 0.1,
+        raw_spreads=np.ones(40, dtype=np.float64),
+        cal_dyn_errs=np.full(40, 0.5, dtype=np.float64),
+    )
+    # Threshold is 3.9; persistent residual 3.85 < 3.9 never triggers single_violation, only CUSUM.
+    agent = DualProcessAgent(
+        actor=LatentActor(latent_dim=latent_dim, desc_dim=desc_dim, action_dim=action_dim, hidden_dim=16, base_policy=raw_bc),
+        world_model=wm,
+        calibrator=cal,
+        archive_descriptors=torch.tensor([[0.0, 0.0], [1.0, 1.0]], dtype=torch.float32),
+        config=AgentConfig(
+            online_window=2,
+            confirm_windows=2,
+            rollback_clean_windows=2,
+            conformal_cusum_kappa=0.30,
+            conformal_cusum_drift=0.05,
+            conformal_cusum_threshold=1.20,
+            mppi_horizon=2,
+            mppi_samples=4,
+            mppi_iterations=1,
+        ),
+        uncertainty_source="value",
+        nominal_niche=0,
+        use_base_on_nominal=True,
+    )
+    agent.reset_episode()
+    s0 = torch.zeros(state_dim)
+    a0 = torch.zeros(action_dim)
+    ns_fault = torch.tensor([2.0, 0.0, 0.0, 0.0])  # norm_r = sqrt(mean([2/1, 0, 0, 0]^2)) = 1.0 > dyn_med=0.5
+
+    # Launch transient (_step <= 2*w = 4): even with norm_r=1.0, p_dyn is suppressed so CUSUM stays 0.0.
+    for _ in range(2):
+        _, info_launch = agent.act(s0)
+        assert info_launch.mode == "system1"
+        agent.observe_transition(s0, a0, 0.0, ns_fault)
+    _, info_suppressed = agent.act(s0)  # _step=3 <= 4
+    assert info_suppressed.mode == "system1"
+    assert agent._step == 3 and agent._cusum_score == 0.0
+    agent.observe_transition(s0, a0, 0.0, s0)
+
+    # Clean nominal window completes launch phase (_step=5 > 4) while keeping CUSUM at 0.0.
+    _, info_step4 = agent.act(s0)
+    assert info_step4.mode == "system1"
+    agent.observe_transition(s0, a0, 0.0, s0)
+    _, info_clean = agent.act(s0)  # _step=5 > 4
+    assert info_clean.mode == "system1"
+    assert agent._cusum_score == 0.0
+
+    # Post-transient (_step > 2*w) mild-shift windows (td_residual=3.85 <= 3.9, norm_r=1.0) trigger CUSUM + flush_stale_nominal.
+    agent.observe_transition(s0, a0, 3.85, ns_fault)
+    _, info_step6 = agent.act(s0)
+    assert info_step6.mode == "system1"
+    agent.observe_transition(s0, a0, 0.0, ns_fault)
+    _, info_mid = agent.act(s0)  # _step=7 > 4
+    assert info_mid.mode == "system1"
+    assert 0.0 < agent._cusum_score < 1.20
+
+    agent.observe_transition(s0, a0, 3.85, ns_fault)
+    _, info_step8 = agent.act(s0)
+    assert info_step8.mode == "system1"
+    agent.observe_transition(s0, a0, 0.0, ns_fault)
+    assert len(agent.residual_adapter) == 8
+    _, info_cusum_sw = agent.act(s0)  # _step=9 > 4
+    assert info_cusum_sw.mode == "niche_switch"
+    assert info_cusum_sw.active_niche == 1
+    assert info_cusum_sw.td_residual is not None and info_cusum_sw.threshold is not None
+    assert info_cusum_sw.td_residual <= info_cusum_sw.threshold
+    # flush_stale_nominal(0.5) drops the 2 stale nominal transitions (norm_r=0.0) and retains all 6 post-fault ones.
+    assert len(agent.residual_adapter) == 6
+    assert all(
+        torch.allclose(entry[2], ns_fault) for entry in agent.residual_adapter._buffer
+    )
+
+    # Verify ResidualDynamicsAdapter(..., delta_std=...) normalizes diagonal affine fit per channel.
+    adapter_norm = ResidualDynamicsAdapter(
+        state_dim=state_dim, action_dim=action_dim, buffer_size=16, min_steps=4,
+        ridge_lambda=1e-2, delta_std=torch.tensor([1.0, 10.0, 1.0, 1.0]),
+    )
+    adapter_unnorm = ResidualDynamicsAdapter(
+        state_dim=state_dim, action_dim=action_dim, buffer_size=16, min_steps=4,
+        ridge_lambda=1e-2, delta_std=None,
+    )
+    nom_samples = torch.linspace(-1.0, 1.0, 10).unsqueeze(-1).expand(10, state_dim)
+    res_samples = (0.3 - 1.0) * nom_samples
+    for idx in range(10):
+        adapter_norm.add(s0, a0, res_samples[idx], nom_delta=nom_samples[idx])
+        adapter_unnorm.add(s0, a0, res_samples[idx], nom_delta=nom_samples[idx])
+    assert adapter_norm.fit() and adapter_unnorm.fit()
+    assert adapter_norm._affine_gain is not None and adapter_unnorm._affine_gain is not None
+    assert torch.isclose(adapter_norm._affine_gain[0], adapter_unnorm._affine_gain[0], atol=1e-6)
+    assert float(adapter_norm._affine_gain[1].item()) > float(adapter_unnorm._affine_gain[1].item())
+
+    # Two consecutive clean windows on niche 1 trigger reversible rollback to nominal_niche=0.
+    agent.observe_transition(s0, a0, 0.0, s0)
+    _, info_s10 = agent.act(s0)
+    assert info_s10.mode == "system1" and info_s10.active_niche == 1
+    agent.observe_transition(s0, a0, 0.0, s0)
+    _, info_rb1 = agent.act(s0)
+    assert info_rb1.mode == "system1" and info_rb1.active_niche == 1
+
+    agent.observe_transition(s0, a0, 0.0, s0)
+    _, info_s12 = agent.act(s0)
+    assert info_s12.mode == "system1" and info_s12.active_niche == 1
+    agent.observe_transition(s0, a0, 0.0, s0)
+    _, info_rb2 = agent.act(s0)
+    assert info_rb2.mode == "niche_switch"
+    assert info_rb2.active_niche == 0
+    assert not agent._switched_from_nominal
+
+    # 4. s2_replan_stride = 2 & min_u_cal > tau_oos escalation warm-start from _active_niche.
+    with torch.no_grad():
+        for ln in wm.value_heads.norms:
+            ln.weight.fill_(1.0)
+        half = wm.config.hidden_dim // 2
+        wm.value_heads.linears[0].weight[:, -desc_dim:, :half] = 1.0
+        wm.value_heads.linears[0].weight[:, -desc_dim:, half:] = -1.0
+        wm.value_heads.linears[1].weight[:, :half, :half] = 1.0
+        wm.value_heads.linears[1].weight[:, :half, half:] = -1.0
+        wm.value_heads.out_layer.weight[0, :half, 0] = 50.0
+        wm.value_heads.out_layer.weight[1, :half, 0] = -50.0
+
+    s2_agent = DualProcessAgent(
+        actor=LatentActor(latent_dim=latent_dim, desc_dim=desc_dim, action_dim=action_dim, hidden_dim=16, base_policy=raw_bc),
+        world_model=wm,
+        calibrator=cal,
+        archive_descriptors=torch.tensor([[0.0, 0.0], [1.0, 1.0]], dtype=torch.float32),
+        config=AgentConfig(
+            online_window=2,
+            confirm_windows=1,
+            mppi_horizon=4,
+            mppi_samples=4,
+            mppi_iterations=1,
+            s2_replan_stride=2,
+            mppi_receding_blend=0.25,
+        ),
+        uncertainty_source="value",
+        nominal_niche=0,
+        use_base_on_nominal=True,
+    )
+    s2_agent.reset_episode()
+    for _ in range(2):
+        s2_agent.act(s0)
+        s2_agent.observe_transition(s0, a0, 100.0, s0)
+
+    # Step t: niche 1 is OOS (min_u_cal > tau_oos), so escalation warm-starts from _active_niche=0.
+    _, info_s2_t = s2_agent.act(s0)
+    assert info_s2_t.mode == "system2_ra_mppi"
+    assert info_s2_t.min_archive_uncertainty is not None
+    assert info_s2_t.min_archive_uncertainty > s2_agent.config.tau_oos_multiplier * cal.u_max(2)
+    assert s2_agent._last_s2_warm_niche == 0
+    assert s2_agent._prev_mppi_mean is not None and s2_agent._prev_mppi_mean.shape == (4, action_dim)
+    assert len(s2_agent._s2_queue) == 1
+    plan_t = s2_agent._prev_mppi_mean.clone()
+
+    # Step t+1 (queued S2 step): pops _s2_queue and advances _prev_mppi_mean to length 3.
+    s2_agent.observe_transition(s0, a0, 100.0, s0)
+    act_q, info_q = s2_agent.act(s0)
+    assert info_q.mode == "system2_ra_mppi"
+    assert torch.allclose(act_q, plan_t[1], atol=1e-6)
+    assert len(s2_agent._s2_queue) == 0
+    assert s2_agent._prev_mppi_mean is not None and s2_agent._prev_mppi_mean.shape == (3, action_dim)
+
+    # Step t+2: plan_mppi aligns cleanly with the length-3 _prev_mppi_mean and refills queue.
+    s2_agent.observe_transition(s0, a0, 100.0, s0)
+    act_replan, info_replan = s2_agent.act(s0)
+    assert info_replan.mode == "system2_ra_mppi"
+    assert torch.all(torch.isfinite(act_replan))
+    assert s2_agent._prev_mppi_mean is not None and s2_agent._prev_mppi_mean.shape == (4, action_dim)
+    assert len(s2_agent._s2_queue) == 1
+
+
+def test_rms_quadrature_stratified_dyn_and_decoupled_nominal_policy() -> None:
+    """Verify rms spread, per-stratum dynamics thresholds/p-values, decoupled nominal_policy, and AlwaysOnMPC fallback."""
+    cal = MondrianEnsembleCalibrator(
+        ConformalConfig(alpha=0.10, num_strata=2, fallback_strata=2, min_stratum_episodes=10, pac_delta=None)
+    )
+    preds = np.concatenate([np.zeros(20), np.full(20, 100.0)])
+    targets = preds + 1.0
+    spreads = np.ones(40)
+    # Stratum 0 has low nominal dyn_err (~0.1); Stratum 1 has higher nominal dyn_err (~0.8).
+    dyn_errs = np.concatenate([np.full(20, 0.1), np.full(20, 0.8)])
+    tbl = cal.fit_horizon(
+        5,
+        preds,
+        targets,
+        spreads,
+        value_ref_scale=2.0,
+        state_delta_ref_scale=0.5,
+        dyn_rmse_threshold=1.0,
+        cal_dyn_errs=dyn_errs,
+        step_dyn_rmse_threshold=1.5,
+    )
+    rms = cal.combine_spreads(5, np.array([2.0, 4.0]), np.array([0.5, 1.5]), "rms")
+    assert np.allclose(rms, np.hypot(np.array([1.0, 2.0]), np.array([1.0, 3.0])))
+    assert tbl.step_dyn_rmse_threshold == pytest.approx(1.5)
+    assert tbl.dyn_rmse_threshold_for_pred(0.0) == pytest.approx(0.1 * 1.75)
+    assert tbl.dyn_rmse_threshold_for_pred(100.0) == pytest.approx(0.8 * 1.75)
+    # dyn_rmse=0.5 is extreme in Stratum 0 (p_dyn = 1/21) yet completely normal in Stratum 1 (p_dyn = 1.0).
+    p_low = cal.conformal_p_value(5, pred_return=0.0, td_residual=0.0, raw_spread=1.0, dyn_rmse=0.5)
+    p_high = cal.conformal_p_value(5, pred_return=100.0, td_residual=0.0, raw_spread=1.0, dyn_rmse=0.5)
+    assert p_low is not None and p_high is not None
+    assert p_low == pytest.approx(min(1.0, 2.0 * (1.0 / 21.0)))
+    assert p_high == pytest.approx(1.0)
+
+    # Decoupled nominal_policy vs prior_policy on DualProcessAgent + AlwaysOnMPCBaseline config fallback.
+    state_dim, action_dim, desc_dim, latent_dim = 4, 2, 2, 4
+    wm = ValueEnsemble(
+        state_dim=state_dim,
+        action_dim=action_dim,
+        desc_dim=desc_dim,
+        config=WorldModelConfig(latent_dim=latent_dim, hidden_dim=16, ensemble_size=2, horizon=3, online_window=2),
+    )
+    nom_pol = BaseBCPolicy(latent_dim, action_dim, hidden_dim=8, action_scale=1.0, state_dim=state_dim)
+    prior_pol = BaseBCPolicy(latent_dim, action_dim, hidden_dim=8, action_scale=1.0)
+    with torch.no_grad():
+        for p in nom_pol.parameters():
+            p.zero_()
+        assert nom_pol.state_net is not None
+        nom_pol.state_net[-1].bias.fill_(0.8)  # tanh(0.8)
+        for p in prior_pol.parameters():
+            p.zero_()
+        prior_pol.net[-1].bias.fill_(-0.8)  # tanh(-0.8)
+    actor = LatentActor(latent_dim, desc_dim, action_dim, hidden_dim=8, base_policy=prior_pol, residual_scale=0.5)
+    with torch.no_grad():
+        for name, p in actor.named_parameters():
+            if not name.startswith("base_policy."):
+                p.zero_()
+
+    cal2 = MondrianEnsembleCalibrator(
+        ConformalConfig(alpha=0.10, num_strata=1, fallback_strata=1, min_stratum_episodes=4, pac_delta=None)
+    )
+    cal2.fit_horizon(2, np.zeros(10), np.ones(10), np.ones(10))
+    agent = DualProcessAgent(
+        actor=actor,
+        world_model=wm,
+        calibrator=cal2,
+        archive_descriptors=torch.tensor([[0.0, 0.0], [1.0, 1.0]], dtype=torch.float32),
+        config=AgentConfig(online_window=2, mppi_horizon=2, mppi_samples=4, mppi_iterations=1),
+        uncertainty_source="rms",
+        nominal_niche=0,
+        use_base_on_nominal=True,
+        nominal_policy=nom_pol,
+    )
+    s0 = torch.zeros(state_dim)
+    a_nom = agent._system1_action(s0, 0)
+    a_alt = agent._system1_action(s0, 1)
+    assert torch.allclose(a_nom, torch.full((action_dim,), math.tanh(0.8)), atol=1e-5)
+    assert torch.allclose(a_alt, torch.full((action_dim,), math.tanh(-0.8)), atol=1e-5)
+
+    # AlwaysOnMPCBaseline with mppi_action_prior_weight=None still applies drift-relaxation from config.
+    mpc = AlwaysOnMPCBaseline(
+        world_model=wm,
+        descriptor=torch.zeros(desc_dim),
+        config=AgentConfig(
+            online_window=2,
+            residual_min_steps=2,
+            mppi_horizon=2,
+            mppi_samples=4,
+            mppi_iterations=1,
+            mppi_action_prior_weight=20.0,
+        ),
+        adapt_residual=True,
+        base_policy=nom_pol,
+        warmstart_from_base=True,
+        mppi_action_prior_weight=None,
+    )
+    mpc.reset_episode()
+    for _ in range(3):
+        mpc.observe_transition(s0, torch.zeros(action_dim), 0.0, torch.full((state_dim,), 5.0))
+    act_mpc, info_mpc = mpc.act(s0)
+    assert torch.all(torch.isfinite(act_mpc))
+    assert info_mpc.residual_adapted is True
+
+
+def test_horizon_matched_value_spread_and_adapted_niche_scoring() -> None:
+    """Short horizons use state-anchored value spread, long horizons use latent spread, and adapted niches avoid stale V_nom."""
+    torch.manual_seed(19)
+    state_dim, action_dim, desc_dim = 4, 2, 2
+    wm_cfg = WorldModelConfig(
+        latent_dim=6, hidden_dim=16, ensemble_size=4, horizon=6, online_window=2, use_state_delta_anchor=True
+    )
+    wm = ValueEnsemble(state_dim, action_dim, desc_dim, aux_dim=2, config=wm_cfg)
+    wm.eval()
+
+    s0 = torch.randn(3, state_dim)
+    desc = torch.zeros(3, desc_dim)
+    act_short = torch.randn(3, wm_cfg.online_window, action_dim)
+    act_long = torch.randn(3, wm_cfg.horizon, action_dim)
+
+    st_short = wm.rollout_return_stats(s0, act_short, desc)
+    st_long = wm.rollout_return_stats(s0, act_long, desc)
+    latent_long_spread = st_long.head_returns.std(dim=0, unbiased=False)
+    assert torch.allclose(st_long.value_spread, latent_long_spread, atol=1e-5)
+    assert st_short.state_delta_spread is not None and st_long.state_delta_spread is not None
+
+    # Verify adapted _evaluate_niches uses horizon-normalized adapted rollout return rather than stale V_nom.
+    cal = MondrianEnsembleCalibrator(
+        ConformalConfig(alpha=0.10, num_strata=2, fallback_strata=2, min_stratum_episodes=2, pac_delta=None)
+    )
+    cal.fit_horizon(
+        2,
+        pred_returns=np.linspace(0.0, 10.0, 8),
+        target_returns=np.linspace(0.0, 10.0, 8) + 0.5,
+        raw_spreads=np.full(8, 0.5),
+        value_ref_scale=1.0,
+        state_delta_ref_scale=1.0,
+    )
+    actor = LatentActor(wm_cfg.latent_dim, desc_dim, action_dim, hidden_dim=16)
+    descs = torch.tensor([[0.0, 0.0], [1.0, 1.0]], dtype=torch.float32)
+    agent = DualProcessAgent(
+        actor=actor,
+        world_model=wm,
+        calibrator=cal,
+        archive_descriptors=descs,
+        config=AgentConfig(online_window=2, residual_min_steps=2, gamma=0.9),
+        uncertainty_source="rms",
+    )
+    agent.reset_episode()
+    for _ in range(3):
+        agent.observe_transition(s0[0], torch.zeros(action_dim), 1.0, s0[0] + 0.5)
+    q_before, _ = agent._evaluate_niches(s0[0])
+    # Perturb value heads hugely while keeping reward heads fixed: adapted niche q must remain invariant.
+    with torch.no_grad():
+        for p in wm.value_heads.parameters():
+            p.add_(100.0)
+    q_after, _ = agent._evaluate_niches(s0[0])
+    assert np.allclose(q_before, q_after, atol=1e-4)
+
+
+def test_conformal_serialization_and_cached_quantiles() -> None:
+    """MondrianEnsembleCalibrator round-trips strict JSON (incl. inf) and caches exact stratum quantiles."""
+    rng = np.random.default_rng(77)
+    preds = rng.normal(100.0, 20.0, 200)
+    targets = preds + rng.normal(0.0, 4.0, 200)
+    spreads = np.abs(rng.normal(2.0, 0.5, 200)) + 0.1
+    dyn_errs = np.abs(rng.normal(0.25, 0.06, 200)) + 0.01
+
+    cal = MondrianEnsembleCalibrator(
+        ConformalConfig(alpha=0.10, pac_delta=0.10, num_strata=4, fallback_strata=3, min_stratum_episodes=40)
+    )
+    tbl = cal.fit_horizon(
+        5,
+        preds,
+        targets,
+        spreads,
+        value_ref_scale=2.0,
+        state_delta_ref_scale=0.3,
+        use_pac=True,
+        dyn_rmse_threshold=0.5,
+        cal_dyn_errs=dyn_errs,
+        step_dyn_rmse_threshold=0.8,
+    )
+    assert tbl.cal_dyn_median is not None
+    assert np.isclose(tbl.cal_dyn_median, float(np.median(dyn_errs)))
+    for pred_val in (60.0, 95.0, 110.0, 145.0):
+        stratum_errs = tbl.dyn_errs_for_pred(pred_val)
+        assert stratum_errs is not None
+        assert np.isclose(tbl.dyn_median_for_pred(pred_val), float(np.median(stratum_errs)))
+        assert np.isclose(tbl.dyn_q80_for_pred(pred_val), float(np.quantile(stratum_errs, 0.80)))
+
+    # Fallback computation when a MondrianTable is constructed manually without precomputed fields.
+    manual_tbl = MondrianTable(
+        horizon=5,
+        alpha=0.10,
+        num_strata=1,
+        bin_edges=np.array([], dtype=np.float64),
+        scales=np.array([1.5], dtype=np.float64),
+        stratum_counts=(200,),
+        spread_floor=0.1,
+        u_max=10.0,
+        cal_dyn_errs=np.sort(dyn_errs),
+    )
+    assert np.isclose(manual_tbl.dyn_median_for_pred(100.0), float(np.median(dyn_errs)))
+    assert np.isclose(manual_tbl.dyn_q80_for_pred(100.0), float(np.quantile(dyn_errs, 0.80)))
+
+    # Strict JSON round-trip (allow_nan=False) for both finite and infinite conformal scales/u_max.
+    cal_inf = MondrianEnsembleCalibrator(
+        ConformalConfig(alpha=1e-6, pac_delta=None, num_strata=1, fallback_strata=1, min_stratum_episodes=2)
+    )
+    tbl_inf = cal_inf.fit_horizon(25, preds[:5], targets[:5], spreads[:5])
+    assert math.isinf(tbl_inf.scales[0]) and math.isinf(tbl_inf.u_max)
+
+    for original in (cal, cal_inf):
+        raw_json = json.dumps(original.to_dict(), allow_nan=False)
+        restored = MondrianEnsembleCalibrator.from_dict(json.loads(raw_json))
+        assert restored.config == original.config
+        assert restored.horizons == original.horizons
+        for h in original.horizons:
+            ta, tb = original.get_table(h), restored.get_table(h)
+            assert np.array_equal(ta.bin_edges, tb.bin_edges) and not tb.bin_edges.flags.writeable
+            assert np.array_equal(ta.scales, tb.scales) and not tb.scales.flags.writeable
+            assert ta.u_max == tb.u_max
+            assert ta.cal_dyn_median == tb.cal_dyn_median
+            assert ta.stratum_dyn_medians == tb.stratum_dyn_medians
+            assert ta.stratum_dyn_q80s == tb.stratum_dyn_q80s
+            if ta.cal_scores is not None:
+                assert tb.cal_scores is not None
+                for sa, sb in zip(ta.cal_scores, tb.cal_scores, strict=True):
+                    assert np.array_equal(sa, sb) and not sb.flags.writeable
+
+
+def test_residual_adapter_ring_buffer_dirty_and_lazy_reward(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify ring-buffer wrap-around, _dirty short-circuit, drift cache, flush, lazy rewards, and linear ridge fallback."""
+    torch.manual_seed(31)
+    wm = ValueEnsemble(
+        4, 2, 2, aux_dim=2, config=WorldModelConfig(latent_dim=6, hidden_dim=16, ensemble_size=2, horizon=4, online_window=2)
+    )
+    wm.eval()
+    delta_std = torch.ones(4, dtype=torch.float32)
+
+    # 1. Chronological wrap-around beyond buffer_size + _dirty short-circuit + cached normalized_drift + lazy raw_reward parity.
+    lazy_adapter = ResidualDynamicsAdapter(4, 2, buffer_size=4, min_steps=3, ridge_lambda=5.0, delta_std=delta_std)
+    eager_adapter = ResidualDynamicsAdapter(4, 2, buffer_size=4, min_steps=3, ridge_lambda=5.0, delta_std=delta_std)
+
+    resolve_calls = 0
+    orig_resolve = lazy_adapter._resolve_pending_rewards
+
+    def _spy_resolve(active_slots: list[int]) -> None:
+        nonlocal resolve_calls
+        resolve_calls += 1
+        orig_resolve(active_slots)
+
+    monkeypatch.setattr(lazy_adapter, "_resolve_pending_rewards", _spy_resolve)
+
+    states = [torch.full((4,), float(i)) for i in range(6)]
+    actions = [torch.full((2,), 0.1 * i) for i in range(6)]
+    nom_deltas = [torch.full((4,), 0.5 + 0.1 * i) for i in range(6)]
+    # First 2 entries (dropped on wrap-around) and entry 2 are small; entries 3..5 are shifted.
+    res_deltas = [torch.full((4,), 0.05 if i < 3 else 0.6 + 0.1 * i) for i in range(6)]
+
+    for i in range(6):
+        raw_r = 1.5 + 0.25 * i
+        with torch.no_grad():
+            z_k = wm.encode_k(states[i].unsqueeze(0), detach=True)
+            a_k = actions[i].unsqueeze(0).unsqueeze(0).expand(wm.config.ensemble_size, -1, -1)
+            nom_r = float(wm.predict_rewards_k(z_k, a_k).mean().item())
+        lazy_adapter.add(states[i], actions[i], res_deltas[i], nom_delta=nom_deltas[i], raw_reward=raw_r, world_model=wm)
+        eager_adapter.add(states[i], actions[i], res_deltas[i], nom_delta=nom_deltas[i], reward_residual=raw_r - nom_r)
+
+    assert len(lazy_adapter) == 4
+    assert resolve_calls == 0  # Lazy rewards must NOT be evaluated before fit().
+    assert [float(s[0].item()) for s, _, _ in lazy_adapter._buffer] == [2.0, 3.0, 4.0, 5.0]
+
+    assert lazy_adapter.fit() and eager_adapter.fit()
+    assert resolve_calls == 1
+    assert np.isclose(lazy_adapter.predict_reward_offset(), eager_adapter.predict_reward_offset(), atol=1e-5)
+    assert lazy_adapter._affine_gain is not None and eager_adapter._affine_gain is not None
+    assert torch.allclose(lazy_adapter._affine_gain, eager_adapter._affine_gain, atol=1e-6)
+
+    # _dirty short-circuit: second fit() must be a no-op.
+    assert not lazy_adapter._dirty
+    assert lazy_adapter.fit()
+    assert resolve_calls == 1
+
+    # Cached normalized_drift matches recomputation and invalidates on new add().
+    drift_1 = lazy_adapter.normalized_drift()
+    assert lazy_adapter._cached_norm_drift_key is not None
+    assert np.isclose(drift_1, lazy_adapter.normalized_drift(), atol=0.0)
+    lazy_adapter.add(states[5] + 1.0, actions[5], torch.full((4,), 3.0), nom_delta=nom_deltas[5], raw_reward=2.0, world_model=wm)
+    assert lazy_adapter._cached_norm_drift_key is None
+    assert lazy_adapter.normalized_drift() > drift_1
+
+    # 2. Vectorized flush_stale_nominal drops low-residual entries while keeping high-residual entries in chronological order.
+    flusher = ResidualDynamicsAdapter(4, 2, buffer_size=6, min_steps=2, ridge_lambda=5.0, delta_std=delta_std)
+    for idx, mag in enumerate((0.05, 1.2, 0.02, 1.5, 0.01)):
+        flusher.add(
+            torch.full((4,), float(idx)),
+            torch.zeros(2),
+            torch.full((4,), mag),
+            nom_delta=torch.ones(4),
+            reward_residual=0.0,
+        )
+    dropped = flusher.flush_stale_nominal(dyn_norm_threshold=0.5, min_keep=1)
+    assert dropped == 2  # Drops idx 0 (0.05) and idx 2 (0.02); retains idx 1 (1.2), idx 3 (1.5), and tail idx 4 (min_keep=1).
+    assert [float(s[0].item()) for s, _, _ in flusher._buffer] == [1.0, 3.0, 4.0]
+
+    # 3. Legacy linear ridge fallback (nom_delta=None) uses _weights and leaves _affine_gain as None.
+    ridge = ResidualDynamicsAdapter(4, 2, buffer_size=8, min_steps=3, ridge_lambda=1.0)
+    for i in range(4):
+        ridge.add(torch.randn(4), torch.randn(2), torch.randn(4), nom_delta=None)
+    assert ridge.fit()
+    assert ridge._weights is not None and ridge._affine_gain is None
+    pred_res = ridge.predict_correction(torch.zeros(4), torch.zeros(2))
+    assert pred_res.shape == (4,) and torch.all(torch.isfinite(pred_res))
+
+
+

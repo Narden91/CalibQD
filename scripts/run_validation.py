@@ -16,6 +16,7 @@ import torch
 
 from calibqd import (
     CalibQDConfig,
+    DirectTakeoverBaseline,
     DualProcessAgent,
     DynamicsPerturbation,
     Episode,
@@ -27,6 +28,7 @@ from calibqd import (
     UnadaptedOOSMPPIBaseline,
     ValueEnsemble,
     compute_bc_descriptor,
+    compute_bootstrapped_td_targets,
     distill_archive,
     evaluate_agent_in_env,
     evaluate_policies_imagined_return,
@@ -49,6 +51,7 @@ from calibqd import (
     train_base_bc_policy,
     train_world_model,
 )
+from calibqd.datasets import filter_top_return_episodes
 
 
 def _collect_env_probe_slices(
@@ -285,6 +288,7 @@ def _train_and_calibrate(
         seed=cfg.seed,
         device=device,
     )
+    del train_sampler, val_sampler
     save_checkpoint(world_model, output_dir / f"{task}_world_model.pt")
     print(
         f"[{task}] World model trained in {time.perf_counter() - t_start:.1f}s "
@@ -303,10 +307,17 @@ def _train_and_calibrate(
         descriptor_fn=descriptor_fn,
         gamma=gamma,
     )
+    val_td_w = compute_bootstrapped_td_targets(world_model, val_slices_w, gamma)
     val_rho_by_source: dict[str, float] = {}
     for src, cal in calibrators.items():
         val_eval = evaluate_uncertainty_ranking(
-            world_model, cal, horizon=w, slices=val_slices_w, gamma=gamma, uncertainty_source=src
+            world_model,
+            cal,
+            horizon=w,
+            slices=val_slices_w,
+            gamma=gamma,
+            uncertainty_source=src,
+            precomputed_td=val_td_w,
         )
         rho_val = val_eval["spearman_rho"][src]
         val_rho_by_source[src] = float(rho_val) if rho_val is not None else -1.0
@@ -371,14 +382,28 @@ def _evaluate_calibration_and_probes(
     )
     combined_probe = _concat_slices([test_slices_w, random_slices_w, shifted_mass_slices_w, shifted_act_slices_w])
 
+    test_td_w = compute_bootstrapped_td_targets(world_model, test_slices_w, gamma)
+    probe_td_w = compute_bootstrapped_td_targets(world_model, combined_probe, gamma)
     offline_test_eval: dict[str, Any] = {}
     combined_probe_rho: dict[str, float] = {}
     for src, cal in calibrators.items():
         offline_test_eval[src] = evaluate_uncertainty_ranking(
-            world_model, cal, horizon=w, slices=test_slices_w, gamma=gamma, uncertainty_source=src
+            world_model,
+            cal,
+            horizon=w,
+            slices=test_slices_w,
+            gamma=gamma,
+            uncertainty_source=src,
+            precomputed_td=test_td_w,
         )
         probe_eval = evaluate_uncertainty_ranking(
-            world_model, cal, horizon=w, slices=combined_probe, gamma=gamma, uncertainty_source=src
+            world_model,
+            cal,
+            horizon=w,
+            slices=combined_probe,
+            gamma=gamma,
+            uncertainty_source=src,
+            precomputed_td=probe_td_w,
         )
         rho_probe = probe_eval["spearman_rho"][src]
         combined_probe_rho[src] = float(rho_probe) if rho_probe is not None else 0.0
@@ -405,6 +430,7 @@ def _evaluate_archive_and_niches(
     eval_episodes: int,
     max_eval_steps: int,
     device: torch.device,
+    nominal_policy: Any | None = None,
 ) -> dict[str, Any]:
     """Run penalized vs unpenalized CMA-MAE, compute elite return gaps, and count shifted winners."""
     h, gamma = cfg.world_model.horizon, cfg.world_model.gamma
@@ -428,6 +454,8 @@ def _evaluate_archive_and_niches(
         threshold_min=None,
         require_state_anchor=world_model.state_delta_anchor is not None,
         base_policy=base_policy,
+        nominal_policy=nominal_policy,
+        mid_states=None,
     )
     qd_unpen, hist_unpen = evolve_repertoire(
         world_model=world_model,
@@ -443,6 +471,8 @@ def _evaluate_archive_and_niches(
         threshold_min=None,
         require_state_anchor=world_model.state_delta_anchor is not None,
         base_policy=base_policy,
+        nominal_policy=nominal_policy,
+        mid_states=None,
     )
 
     sol_pen, desc_pen, obj_pen = qd_pen.elites()
@@ -582,16 +612,34 @@ def run_task_validation(
     )
     selected_calibrator = calibrators[selected_source]
 
+    bc_eps = filter_top_return_episodes(wm_train_eps, top_quantile=0.30)
     bc_s_np, bc_a_np = sample_uniform_state_actions(
-        wm_train_eps, max_samples=50_000, rng=np.random.default_rng(cfg.seed + 7)
+        bc_eps, max_samples=100_000, rng=np.random.default_rng(cfg.seed + 7)
     )
-    base_policy, bc_hist = train_base_bc_policy(
+    nominal_policy, bc_hist = train_base_bc_policy(
         world_model=world_model,
         states=torch.as_tensor(bc_s_np, dtype=torch.float32, device=device),
         actions=torch.as_tensor(bc_a_np, dtype=torch.float32, device=device),
-        epochs=20,
+        hidden_dim=256,
+        action_scale=1.0,
+        epochs=30,
         batch_size=512,
         seed=cfg.seed,
+        use_raw_state=True,
+    )
+    prior_s_np, prior_a_np = sample_uniform_state_actions(
+        wm_train_eps, max_samples=50_000, rng=np.random.default_rng(cfg.seed + 17)
+    )
+    prior_policy, _ = train_base_bc_policy(
+        world_model=world_model,
+        states=torch.as_tensor(prior_s_np, dtype=torch.float32, device=device),
+        actions=torch.as_tensor(prior_a_np, dtype=torch.float32, device=device),
+        hidden_dim=128,
+        action_scale=1.0,
+        epochs=20,
+        batch_size=512,
+        seed=cfg.seed + 1,
+        use_raw_state=False,
     )
     policy_spec = PolicySpec(
         latent_dim=cfg.world_model.latent_dim,
@@ -601,7 +649,7 @@ def run_task_validation(
         residual_scale=0.5,
     )
     zero_param = np.zeros(policy_spec.param_dim, dtype=np.float32)
-    bc_agent = SingleElitePolicyAgent(world_model, zero_param, policy_spec, niche_index=0, base_policy=base_policy)
+    bc_agent = SingleElitePolicyAgent(world_model, zero_param, policy_spec, niche_index=0, base_policy=nominal_policy)
     print(f"[{task}] Offline BC base policy trained (val_mse={bc_hist['val_mse'][-1]:.4f})", flush=True)
 
     offline_test_eval, combined_probe_rho = _evaluate_calibration_and_probes(
@@ -613,7 +661,8 @@ def run_task_validation(
 
     qd_res = _evaluate_archive_and_niches(
         task, env_id, env_kwargs, world_model, selected_calibrator, selected_source, wm_train_eps,
-        policy_spec, base_policy, tensor_desc_fn, cfg, thresholds, top_elites_eval, eval_episodes, max_eval_steps, device,
+        policy_spec, prior_policy, tensor_desc_fn, cfg, thresholds, top_elites_eval, eval_episodes, max_eval_steps, device,
+        nominal_policy=nominal_policy,
     )
     sol_pen, desc_pen = qd_res["sol_pen"], qd_res["desc_pen"]
 
@@ -622,7 +671,7 @@ def run_task_validation(
         desc_dim=world_model.desc_dim,
         action_dim=world_model.action_dim,
         hidden_dim=cfg.world_model.hidden_dim,
-        base_policy=base_policy,
+        base_policy=prior_policy,
         residual_scale=policy_spec.residual_scale,
     ).to(device)
     distill_states = torch.as_tensor(
@@ -631,8 +680,6 @@ def run_task_validation(
         device=device,
     )
     raw_c_bc = qd_res.get("hist_pen", {}).get("bc_descriptor")
-    if raw_c_bc is None:
-        raw_c_bc = qd_res.get("bc_descriptor")
     if raw_c_bc is None:
         bc_start_states = torch.as_tensor(
             sample_initial_states(wm_train_eps, count=4, rng=np.random.default_rng(cfg.seed + 8)),
@@ -647,7 +694,7 @@ def run_task_validation(
             descriptor_fn=tensor_desc_fn,
             horizon=h,
             uncertainty_source=selected_source,
-            base_policy=base_policy,
+            base_policy=nominal_policy,
         )
     c_bc_t = torch.as_tensor(raw_c_bc, dtype=torch.float32, device=device).reshape(-1)
 
@@ -662,7 +709,7 @@ def run_task_validation(
             policy_spec=policy_spec,
             train_cfg=cfg.train,
             seed=cfg.seed,
-            base_policy=base_policy,
+            base_policy=prior_policy,
         )
         descs_t = torch.as_tensor(desc_pen, dtype=torch.float32, device=device)
         archive_descs_t = torch.cat([c_bc_t.unsqueeze(0), descs_t], dim=0)
@@ -692,6 +739,7 @@ def run_task_validation(
         selected_source,
         nominal_niche=0,
         use_base_on_nominal=True,
+        nominal_policy=nominal_policy,
     )
     unadapted_agent = UnadaptedOOSMPPIBaseline(
         actor,
@@ -702,6 +750,7 @@ def run_task_validation(
         selected_source,
         nominal_niche=0,
         use_base_on_nominal=True,
+        nominal_policy=nominal_policy,
     )
     ra_summary = evaluate_agent_in_env(
         env_id, ra_agent, severe_pert, ra_mppi_episodes, max_eval_steps, cfg.seed + 400, device,
@@ -722,6 +771,7 @@ def run_task_validation(
         selected_source,
         nominal_niche=0,
         use_base_on_nominal=True,
+        nominal_policy=nominal_policy,
     )
     full_nom_summary = evaluate_agent_in_env(
         env_id, full_agent, nominal_pert, eval_episodes, max_eval_steps, cfg.seed + 500, device,
@@ -729,6 +779,21 @@ def run_task_validation(
     )
     full_shift_summary = evaluate_agent_in_env(
         env_id, full_agent, shift_pert, eval_episodes, max_eval_steps, cfg.seed + 500, device,
+        gamma=gamma, env_kwargs=env_kwargs,
+    )
+    direct_agent = DirectTakeoverBaseline(
+        actor,
+        world_model,
+        selected_calibrator,
+        archive_descs_t,
+        cfg.agent,
+        selected_source,
+        nominal_niche=0,
+        use_base_on_nominal=True,
+        nominal_policy=nominal_policy,
+    )
+    direct_shift_summary = evaluate_agent_in_env(
+        env_id, direct_agent, shift_pert, eval_episodes, max_eval_steps, cfg.seed + 500, device,
         gamma=gamma, env_kwargs=env_kwargs,
     )
 
@@ -781,6 +846,7 @@ def run_task_validation(
         "ra_mppi_relative_gain": float(ra_gain),
         "full_calibqd_nominal": full_nom_summary.to_dict(),
         "full_calibqd_shifted": full_shift_summary.to_dict(),
+        "direct_takeover_shifted": direct_shift_summary.to_dict(),
         "checks": checks,
         "verdict": "GO" if all(checks.values()) else "NO_GO",
         "qd_history_tail": {

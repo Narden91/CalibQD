@@ -1,0 +1,67 @@
+\begin{figure}[t]
+\centering
+\begin{subfigure}[t]{0.48\textwidth}
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+    ybar,
+    bar width=9pt,
+    width=\linewidth,
+    height=5.2cm,
+    ymin=0, ymax=112,
+    ylabel={Held-out coverage (\%)},
+    xlabel={Return stratum $g$},
+    xtick={1,2,3,4},
+    xticklabels={$g{=}1$, $g{=}2$, $g{=}3$, $g{=}4$},
+    ymajorgrids=true,
+    grid style={dashed, gray!35},
+    legend style={at={(0.5,1.03)}, anchor=south, legend columns=2, column sep=6pt, draw=none, font=\scriptsize},
+    tick label style={font=\scriptsize},
+    label style={font=\footnotesize},
+    enlarge x limits=0.22,
+]
+\addplot[fill=oiGrey!65, draw=black!70] table[x=stratum, y=raw_cov] {figures/plot_stratum_cov.dat};
+\addplot[fill=oiBlue!80, draw=black!80] table[x=stratum, y=mondrian_cov] {figures/plot_stratum_cov.dat};
+\draw[oiVerm, dashed, thick] (axis cs:0.35,90) -- (axis cs:4.65,90);
+\node[font=\scriptsize, text=oiVerm, anchor=south west, inner sep=1pt] at (axis cs:0.38, 91.5) {$90\%$};
+\legend{Raw $1\sigma$, Mondrian PAC}
+\end{axis}
+\end{tikzpicture}
+\caption{Per-stratum coverage.}
+\label{fig:calibration-cov}
+\end{subfigure}
+\hfill
+\begin{subfigure}[t]{0.48\textwidth}
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+    ybar,
+    bar width=6.5pt,
+    width=\linewidth,
+    height=5.2cm,
+    ymin=0.20, ymax=0.86,
+    ylabel={Spearman rank correlation $\rho$},
+    xlabel={Uncertainty signal},
+    xtick={1,2,3,4},
+    xticklabels={Value, State-$\Delta$, Max, \textbf{RMS}},
+    ymajorgrids=true,
+    grid style={dashed, gray!35},
+    legend style={at={(0.5,1.03)}, anchor=south, legend columns=3, column sep=5pt, draw=none, font=\scriptsize},
+    tick label style={font=\scriptsize},
+    label style={font=\footnotesize},
+    enlarge x limits=0.18,
+]
+\addplot[fill=oiSky!75, draw=black!75] table[x=idx, y=val_rho] {figures/plot_rho.dat};
+\addplot[fill=oiTeal!75, draw=black!75] table[x=idx, y=test_rho] {figures/plot_rho.dat};
+\addplot[fill=oiOrange!85, draw=black!80] table[x=idx, y=probe_rho] {figures/plot_rho.dat};
+\draw[oiVerm, dashed, thick] (axis cs:0.4,0.72) -- (axis cs:4.6,0.72);
+\node[font=\scriptsize, text=oiVerm, anchor=south west, inner sep=1pt] at (axis cs:0.50, 0.735) {$\rho{=}0.72$};
+\legend{Val, Test, Probe}
+\end{axis}
+\end{tikzpicture}
+\caption{Error-ranking correlation.}
+\label{fig:calibration-rho}
+\end{subfigure}
+\caption{Short-horizon ($w{=}5$) uncertainty calibration and ranking on \texttt{Walker2d-v5} ($n{=}151$ test episodes). \textbf{(a)}~PAC Mondrian calibration lifts coverage from $51.7\%$ raw $1\sigma$ to $97.1\%$--$100.0\%$ across all four return strata. \textbf{(b)}~RMS quadrature ranks rollout error highest on validation, test, and combined probes ($0.7338$).}
+\label{fig:calibration}
+\end{figure}

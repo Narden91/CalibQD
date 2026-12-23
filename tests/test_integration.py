@@ -550,3 +550,359 @@ def test_benchmark_resume_checkpoints(tmp_path: Path, monkeypatch: pytest.Monkey
     calls.clear()
     assert run_bench.main(changed_args) == 0
     assert calls == [0]
+
+
+def test_benchmark_perturbation_suite_and_resume_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    run_bench = _load_script_module("calibqd_test_run_bench_suite", "scripts/run_benchmark.py")
+    from calibqd.environments import get_task_perturbations
+
+    cfg_path = tmp_path / "cfg.json"
+    CalibQDConfig().to_json(cfg_path)
+    out_dir = tmp_path / "out"
+
+    def _dummy_summary(pert_name: str, seed: int) -> dict[str, Any]:
+        return {
+            "perturbation": pert_name,
+            "mean_return": 10.0 + seed,
+            "mean_discounted_return": 8.0 + seed,
+            "mean_step_ms": 1.0,
+            "s2_rate": 0.1,
+            "niche_switch_rate": 0.05,
+            "adapted_rate": 0.02,
+        }
+
+    # 1. Mock WITHOUT perturbation_suite parameter must stay compatible with --perturbation-suite standard.
+    std_calls: list[int] = []
+
+    def _legacy_fake_seed(task, dataset_ids, cfg, splits_cfg, seed, eval_episodes, max_eval_steps, uncertainty_source, max_episodes=None):
+        std_calls.append(seed)
+        return {
+            "seed": seed,
+            "task": task,
+            "env_id": "Walker2d-v5",
+            "env_kwargs": {},
+            "methods": {
+                "calibqd": {"nominal": _dummy_summary("nominal", seed)},
+                "bc_base": {"nominal": _dummy_summary("nominal", seed)},
+            },
+        }
+
+    monkeypatch.setattr(run_bench, "run_single_seed", _legacy_fake_seed)
+    std_args = [
+        "--config", str(cfg_path),
+        "--task", "walker2d",
+        "--seeds", "0",
+        "--perturbation-suite", "standard",
+        "--eval-episodes", "1",
+        "--max-eval-steps", "5",
+        "--resume",
+        "--output-dir", str(out_dir),
+    ]
+    assert run_bench.main(std_args) == 0
+    assert std_calls == [0]
+
+    # 2. Switching to --perturbation-suite faults invalidates the stale standard seed_0.json and forwards suite.
+    suite_calls: list[tuple[int, str]] = []
+
+    def _suite_fake_seed(
+        task, dataset_ids, cfg, splits_cfg, seed, eval_episodes, max_eval_steps, uncertainty_source,
+        max_episodes=None, perturbation_suite="standard",
+    ):
+        suite_calls.append((seed, perturbation_suite))
+        p_names = [p.name for p in get_task_perturbations(task, perturbation_suite)]
+        return {
+            "seed": seed,
+            "task": task,
+            "env_id": "Walker2d-v5",
+            "env_kwargs": {},
+            "perturbation_suite": perturbation_suite,
+            "methods": {
+                "calibqd": {name: _dummy_summary(name, seed) for name in p_names},
+                "bc_base": {name: _dummy_summary(name, seed) for name in p_names},
+            },
+        }
+
+    monkeypatch.setattr(run_bench, "run_single_seed", _suite_fake_seed)
+    fault_args = [
+        "--config", str(cfg_path),
+        "--task", "walker2d",
+        "--seeds", "0",
+        "--perturbation-suite", "faults",
+        "--eval-episodes", "1",
+        "--max-eval-steps", "5",
+        "--resume",
+        "--output-dir", str(out_dir),
+    ]
+    assert run_bench.main(fault_args) == 0
+    assert suite_calls == [(0, "faults")]
+
+    eff_meta = json.loads((out_dir / "walker2d" / "effective_config.json").read_text(encoding="utf-8"))
+    seed0_meta = json.loads((out_dir / "walker2d" / "seed_0.json").read_text(encoding="utf-8"))
+    results_meta = json.loads((out_dir / "walker2d" / "results.json").read_text(encoding="utf-8"))
+    assert eff_meta["perturbation_suite"] == "faults"
+    assert seed0_meta["perturbation_suite"] == "faults"
+    assert results_meta["perturbation_suite"] == "faults"
+
+    # Exact rerun with faults hits cache; switching to all invalidates cache and forwards "all".
+    suite_calls.clear()
+    assert run_bench.main(fault_args) == 0
+    assert suite_calls == []
+
+    all_args = [
+        "--config", str(cfg_path),
+        "--task", "walker2d",
+        "--seeds", "0",
+        "--perturbation-suite", "all",
+        "--eval-episodes", "1",
+        "--max-eval-steps", "5",
+        "--resume",
+        "--output-dir", str(out_dir),
+    ]
+    assert run_bench.main(all_args) == 0
+    assert suite_calls == [(0, "all")]
+
+    # 3. Verify run_single_seed evaluates the requested faults suite without heavy MuJoCo rollouts.
+    monkeypatch.undo()
+    eps = _make_dummy_episodes(18, length=10, state_dim=17, action_dim=6)
+    small_cfg = CalibQDConfig(
+        world_model=WorldModelConfig(latent_dim=8, hidden_dim=16, ensemble_size=2, horizon=3, online_window=2),
+        conformal=ConformalConfig(alpha=0.10, num_strata=1, fallback_strata=1, min_stratum_episodes=2, pac_delta=None),
+        agent=AgentConfig(online_window=2, mppi_horizon=2, mppi_samples=4, mppi_iterations=1),
+        train=TrainConfig(
+            epochs=1, steps_per_epoch=1, val_batches=1, batch_size=4,
+            distill_epochs=1, distill_steps_per_epoch=1, distill_batch_size=4, device="cpu",
+        ),
+        qd=QDConfig(grid_dims=(4, 4), batch_size=4, num_emitters=1, iterations=1),
+    )
+    monkeypatch.setattr(run_bench, "load_minari_episodes", lambda **kw: (eps, "Walker2d-v5", {}))
+
+    from calibqd.environments import RolloutSummary
+
+    monkeypatch.setattr(
+        run_bench,
+        "evaluate_agent_in_env",
+        lambda env_id, agent, pert, num_episodes, max_steps, seed, device, gamma=0.99, env_kwargs=None: RolloutSummary(
+            perturbation=pert.name,
+            episode_returns=(1.0,),
+            mean_return=1.0,
+            std_return=0.0,
+            mean_step_ms=0.5,
+            mode_counts={"system1": 1},
+            s2_rate=0.0,
+            niche_switch_rate=0.0,
+            discounted_returns=(1.0,),
+            mean_discounted_return=1.0,
+            adapted_rate=0.0,
+        ),
+    )
+    res = run_bench.run_single_seed(
+        "walker2d", ["dummy"], small_cfg, {"train_frac": 0.67, "cal_frac": 0.17},
+        seed=0, eval_episodes=1, max_eval_steps=5, uncertainty_source="max", perturbation_suite="faults",
+    )
+    assert res["perturbation_suite"] == "faults"
+    expected_faults = {p.name for p in get_task_perturbations("walker2d", "faults")}
+    assert set(res["methods"]["calibqd"]) == expected_faults
+
+
+def test_mid_episode_mass_fault_preserves_mujoco_qpos() -> None:
+    """Mid-episode mass scaling must sync MuJoCo constants without teleporting live data.qpos to qpos0."""
+    from calibqd.environments import DynamicsPerturbation, make_perturbed_env
+
+    pert = DynamicsPerturbation("sudden_mass_2.0x_t10", mass_scale=2.0, fault_onset_step=10)
+    env = make_perturbed_env("Walker2d-v5", pert)
+    try:
+        env.reset(seed=0)
+        unwrapped = env.env.unwrapped
+        orig_mass = np.array(unwrapped.model.body_mass, copy=True)
+        qpos0 = np.array(unwrapped.model.qpos0, copy=True)
+        action = np.full(env.action_space.shape, 0.3, dtype=np.float32)
+        for _ in range(10):
+            env.step(action)
+        qpos_before = np.array(unwrapped.data.qpos, copy=True)
+        assert np.max(np.abs(qpos_before - qpos0)) > 0.01
+        assert np.allclose(unwrapped.model.body_mass, orig_mass)
+        # Step 10 (0-indexed) triggers mass_scale=2.0 mid-episode; qpos must remain continuous, not reset to qpos0.
+        env.step(action)
+        qpos_after = np.array(unwrapped.data.qpos, copy=True)
+        assert np.allclose(unwrapped.model.body_mass, orig_mass * 2.0)
+        assert np.max(np.abs(qpos_after - qpos_before)) < 0.5
+    finally:
+        env.close()
+
+
+def test_stage_checkpoints_roundtrip_invalidation_and_cuda_graph_parity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify 5-stage checkpoint caching/invalidation, compute_mc_returns parity, and bit-exact CUDA Graph parity."""
+    import calibqd.agent as agent_mod
+    import calibqd.qd as qd_mod
+    from calibqd.agent import ResidualDynamicsAdapter, score_mppi_batch
+    from calibqd.environments import RolloutSummary
+    from calibqd.world_model import load_checkpoint
+
+    # 1. Exact compute_mc_returns parity (scipy lfilter vs pure-Python recurrence) on truncated=False and True.
+    rng = np.random.default_rng(1234)
+    rews = rng.normal(1.0, 2.0, 200).astype(np.float32)
+    for trunc in (False, True):
+        rew64 = rews.astype(np.float64)
+        running = (float(np.mean(rew64[-10:])) / 0.01) if trunc else 0.0
+        ref = np.empty_like(rew64)
+        for idx in range(rew64.shape[0] - 1, -1, -1):
+            running = float(rew64[idx]) + 0.99 * running
+            ref[idx] = running
+        got = compute_mc_returns(rews, gamma=0.99, truncated=trunc)
+        assert np.allclose(got, ref.astype(np.float32), atol=1e-5, rtol=0.0)
+
+    # 2. All 5 DAG stage checkpoints in run_benchmark: cold save -> warm bit-exact load -> downstream invalidation.
+    run_bench = _load_script_module("calibqd_test_run_bench_stage_ckpts", "scripts/run_benchmark.py")
+    eps = _make_dummy_episodes(18, length=10, state_dim=17, action_dim=6)
+    small_cfg = CalibQDConfig(
+        world_model=WorldModelConfig(latent_dim=8, hidden_dim=16, ensemble_size=2, horizon=3, online_window=2),
+        conformal=ConformalConfig(alpha=0.10, num_strata=1, fallback_strata=1, min_stratum_episodes=2, pac_delta=None),
+        agent=AgentConfig(online_window=2, mppi_horizon=2, mppi_samples=4, mppi_iterations=1),
+        train=TrainConfig(
+            epochs=1, steps_per_epoch=1, val_batches=1, batch_size=4,
+            distill_epochs=1, distill_steps_per_epoch=1, distill_batch_size=4, device="cpu",
+        ),
+        qd=QDConfig(grid_dims=(4, 4), batch_size=4, num_emitters=1, iterations=1, beta_val=0.5),
+    )
+    ckpt_dir = tmp_path / "checkpoints" / "seed_0"
+    mirror_wm = tmp_path / "seed_0_world_model.pt"
+
+    counters = {"wm": 0, "cal": 0, "bc": 0, "qd": 0, "dist": 0}
+    for key, attr in (
+        ("wm", "train_world_model"),
+        ("cal", "fit_calibrators"),
+        ("bc", "train_base_bc_policy"),
+        ("qd", "evolve_repertoire"),
+        ("dist", "distill_archive"),
+    ):
+        orig_fn = getattr(run_bench, attr)
+
+        def _make_wrapper(name: str, fn):
+            def _wrapped(*args, **kwargs):
+                counters[name] += 1
+                return fn(*args, **kwargs)
+            return _wrapped
+
+        monkeypatch.setattr(run_bench, attr, _make_wrapper(key, orig_fn))
+
+    monkeypatch.setattr(run_bench, "load_minari_episodes", lambda **kw: (eps, "Walker2d-v5", {}))
+    monkeypatch.setattr(run_bench, "STANDARD_PERTURBATIONS", (DynamicsPerturbation("nominal"),))
+
+    def _deterministic_eval(env_id, agent, pert, num_episodes, max_steps, seed, device, gamma=0.99, env_kwargs=None):
+        torch.manual_seed(seed)
+        agent.reset_episode()
+        act, _ = agent.act(torch.zeros(17, dtype=torch.float32, device=device))
+        val = float(act.detach().cpu().sum().item())
+        return RolloutSummary(pert.name, (val,), val, 0.0, 0.5, {"system1": 1}, 0.0, 0.0, (val,), val, 0.0)
+
+    monkeypatch.setattr(run_bench, "evaluate_agent_in_env", _deterministic_eval)
+
+    res_cold = run_bench.run_single_seed(
+        "walker2d", ["dummy"], small_cfg, {"train_frac": 0.67, "cal_frac": 0.17},
+        seed=0, eval_episodes=1, max_eval_steps=5, uncertainty_source="rms",
+        checkpoint_dir=ckpt_dir, world_model_mirror_path=mirror_wm,
+    )
+    assert counters["wm"] == 1 and counters["cal"] == 1 and counters["bc"] == 2 and counters["qd"] == 1
+    for fname in ("world_model.pt", "calibrators.json", "priors.pt", "archive.npz", "archive_meta.json", "actor.pt"):
+        assert (ckpt_dir / fname).is_file(), f"Missing stage artifact {fname}"
+    assert mirror_wm.is_file()
+    # Flat mirror must stay directly readable by legacy load_checkpoint().
+    wm_mirror = load_checkpoint(mirror_wm, torch.device("cpu"))
+    assert wm_mirror.state_dim == 17 and wm_mirror.action_dim == 6
+    cal_payload = json.loads((ckpt_dir / "calibrators.json").read_text(encoding="utf-8"))
+    assert set(cal_payload["calibrators"]) == {"value", "state_delta", "max", "rms"}
+
+    # Warm hit: zero training/calibration/BC/QD/distill calls and bit-identical controller actions.
+    counters.update(wm=0, cal=0, bc=0, qd=0, dist=0)
+    res_warm = run_bench.run_single_seed(
+        "walker2d", ["dummy"], small_cfg, {"train_frac": 0.67, "cal_frac": 0.17},
+        seed=0, eval_episodes=1, max_eval_steps=5, uncertainty_source="rms",
+        checkpoint_dir=ckpt_dir, world_model_mirror_path=mirror_wm,
+    )
+    assert counters == {"wm": 0, "cal": 0, "bc": 0, "qd": 0, "dist": 0}
+    assert res_cold["methods"] == res_warm["methods"]
+
+    # Changing qd.beta_val invalidates Stages 4 & 5 while reusing Stages 2, 3a, and 3b.
+    counters.update(wm=0, cal=0, bc=0, qd=0, dist=0)
+    cfg_beta = replace(small_cfg, qd=replace(small_cfg.qd, beta_val=2.5))
+    run_bench.run_single_seed(
+        "walker2d", ["dummy"], cfg_beta, {"train_frac": 0.67, "cal_frac": 0.17},
+        seed=0, eval_episodes=1, max_eval_steps=5, uncertainty_source="rms",
+        checkpoint_dir=ckpt_dir, world_model_mirror_path=mirror_wm,
+    )
+    assert counters["wm"] == 0 and counters["cal"] == 0 and counters["bc"] == 0 and counters["qd"] == 1
+
+    # 3. Bit-exact (0.0) CUDA Graph vs eager parity on score_mppi_batch and _rollout_candidates_in_world_model.
+    if torch.cuda.is_available():
+        cuda = torch.device("cuda")
+        torch.manual_seed(55)
+        wm_c = ValueEnsemble(
+            8, 3, 2, aux_dim=2, config=WorldModelConfig(latent_dim=16, hidden_dim=32, ensemble_size=4, horizon=5, online_window=2)
+        ).to(cuda)
+        wm_c.eval()
+        s_c = torch.randn(8, device=cuda)
+        acts_c = torch.randn(16, 2, 3, device=cuda).clamp(-1.0, 1.0)
+        desc_c = torch.rand(16, 2, device=cuda)
+        prior_c = torch.zeros(2, 3, device=cuda)
+        ag_cfg = AgentConfig(online_window=2, mppi_horizon=2, mppi_samples=16, mppi_iterations=2)
+        adapter_c = ResidualDynamicsAdapter(8, 3, buffer_size=16, min_steps=3, ridge_lambda=10.0, delta_std=wm_c.state_delta_anchor.delta_std)
+        for _ in range(5):
+            adapter_c.add(torch.randn(8, device=cuda), torch.randn(3, device=cuda), torch.randn(8, device=cuda) * 0.1, nom_delta=torch.randn(8, device=cuda) * 0.1, reward_residual=0.05)
+        adapter_c.fit()
+
+        with torch.no_grad():
+            g_unadp = score_mppi_batch(wm_c, s_c, acts_c, desc_c, ag_cfg, adapted=False, action_prior=prior_c, action_prior_weight=10.0)
+            g_adp = score_mppi_batch(wm_c, s_c, acts_c, desc_c, ag_cfg, residual_adapter=adapter_c, adapted=True, action_prior=prior_c, action_prior_weight=10.0)
+            with monkeypatch.context() as mp:
+                mp.setattr(agent_mod, "_can_use_cuda_graph", lambda *a, **kw: False)
+                e_unadp = score_mppi_batch(wm_c, s_c, acts_c, desc_c, ag_cfg, adapted=False, action_prior=prior_c, action_prior_weight=10.0)
+                e_adp = score_mppi_batch(wm_c, s_c, acts_c, desc_c, ag_cfg, residual_adapter=adapter_c, adapted=True, action_prior=prior_c, action_prior_weight=10.0)
+        assert float((g_unadp - e_unadp).abs().max().item()) == 0.0
+        assert float((g_adp - e_adp).abs().max().item()) == 0.0
+
+        # QD rollout CUDAGraph (capture + replay) vs eager parity.
+        spec_c = PolicySpec(latent_dim=16, hidden_dim=8, action_dim=3, residual_scale=0.5)
+        base_c = BaseBCPolicy(16, 3, hidden_dim=32).to(cuda).eval()
+        start_c = torch.randn(4, 8, device=cuda)
+        sols_c = np.random.default_rng(55).normal(0.0, 0.25, size=(12, spec_c.param_dim))
+        tdesc_c = get_tensor_descriptor_fn("walker2d")
+        cal_c = MondrianEnsembleCalibrator(ConformalConfig(alpha=0.10, num_strata=1, fallback_strata=1, min_stratum_episodes=2, pac_delta=None))
+        cal_c.fit_horizon(5, np.linspace(0.0, 10.0, 12), np.linspace(0.0, 10.0, 12) + 0.5, np.full(12, 0.5))
+        with torch.no_grad():
+            z_start_c = wm_c.encode(start_c, detach=True)
+        runner = qd_mod._RolloutGraphRunner(
+            world_model=wm_c,
+            combined_s=start_c,
+            z_start=z_start_c,
+            split_b=None,
+            policy_spec=spec_c,
+            horizon=5,
+            descriptor_fn=tdesc_c,
+            discount=0.99,
+            track_delta_spread=True,
+            base_policy=base_c,
+            bp_dev=start_c.device,
+            bp_dt=torch.float32,
+            uses_raw_state=False,
+        )
+        # Call 1 captures graph; Call 2 exercises CUDAGraph replay.
+        _ = qd_mod.evaluate_candidates_in_world_model(
+            wm_c, cal_c, sols_c, start_c, spec_c, 5, tdesc_c,
+            uncertainty_source="rms", gamma=0.99, require_state_anchor=True, base_policy=base_c, _graph_runner=runner,
+        )
+        assert not runner._disabled and runner._graph is not None
+        g_out = qd_mod.evaluate_candidates_in_world_model(
+            wm_c, cal_c, sols_c, start_c, spec_c, 5, tdesc_c,
+            uncertainty_source="rms", gamma=0.99, require_state_anchor=True, base_policy=base_c, _graph_runner=runner,
+        )
+        e_out = qd_mod.evaluate_candidates_in_world_model(
+            wm_c, cal_c, sols_c, start_c, spec_c, 5, tdesc_c,
+            uncertainty_source="rms", gamma=0.99, require_state_anchor=True, base_policy=base_c, _graph_runner=None,
+        )
+        for arr_g, arr_e in zip(g_out, e_out, strict=True):
+            assert np.all(np.isfinite(arr_g))
+            assert float(np.max(np.abs(arr_g - arr_e))) == 0.0
+
+

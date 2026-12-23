@@ -1,0 +1,101 @@
+{
+  "seed": 42,
+  "datasets": {
+    "walker2d": [
+      "mujoco/walker2d/simple-v0",
+      "mujoco/walker2d/medium-v0",
+      "mujoco/walker2d/expert-v0"
+    ]
+  },
+  "splits": {
+    "train_frac": 0.80,
+    "cal_frac": 0.15,
+    "test_frac": 0.05
+  },
+  "world_model": {
+    "latent_dim": 64,
+    "hidden_dim": 256,
+    "ensemble_size": 8,
+    "horizon": 25,
+    "online_window": 5,
+    "gamma": 0.99,
+    "aux_loss_weight": 0.2,
+    "consistency_loss_weight": 0.1,
+    "use_state_delta_anchor": true
+  },
+  "conformal": {
+    "alpha": 0.10,
+    "num_strata": 4,
+    "fallback_strata": 3,
+    "min_stratum_episodes": 40,
+    "floor_quantile": 0.05,
+    "u_max_quantile": 0.95
+  },
+  "qd": {
+    "grid_dims": [10, 10],
+    "desc_ranges": [[0.0, 1.0], [0.0, 1.0]],
+    "beta_val": 2.0,
+    "beta_desc": 0.5,
+    "learning_rate": 0.05,
+    "sigma0": 0.35,
+    "residual_scale": 0.5,
+    "batch_size": 32,
+    "num_emitters": 4,
+    "iterations": 200
+  },
+  "agent": {
+    "gamma": 0.99,
+    "online_window": 5,
+    "ucb_beta_val": 1.5,
+    "ucb_kappa": 0.5,
+    "ucb_discount": 0.95,
+    "tau_oos_multiplier": 1.5,
+    "residual_buffer_size": 48,
+    "residual_min_steps": 5,
+    "ridge_lambda": 10.0,
+    "mppi_horizon": 5,
+    "mppi_samples": 64,
+    "mppi_iterations": 2,
+    "mppi_temperature": 0.5,
+    "mppi_noise_sigma": 0.15,
+    "mppi_action_prior_weight": 15.0,
+    "mppi_receding_blend": 0.25,
+    "mppi_beta_uncertainty": 1.0,
+    "confirm_windows": 2,
+    "switch_margin": 0.0,
+    "rollback_clean_windows": 3,
+    "cusum_dyn_rmse_gate_ratio": 0.75,
+    "conformal_cusum_kappa": 0.30,
+    "conformal_cusum_drift": 0.10,
+    "conformal_cusum_threshold": 2.8,
+    "conformal_cusum_max": 10.0,
+    "mppi_reward_adapt": true,
+    "mppi_value_discount_under_shift": 0.5,
+    "s2_replan_stride": 2
+  },
+  "train": {
+    "batch_size": 128,
+    "epochs": 30,
+    "steps_per_epoch": 150,
+    "lr": 0.0005,
+    "weight_decay": 0.0001,
+    "grad_clip": 10.0,
+    "val_batches": 16,
+    "patience": 8,
+    "distill_epochs": 40,
+    "distill_steps_per_epoch": 150,
+    "distill_batch_size": 512,
+    "distill_lr": 0.001,
+    "device": "auto"
+  },
+  "validation_thresholds": {
+    "min_stratum_coverage": 0.89,
+    "min_spearman_rho": 0.72,
+    "min_archive_fill": 0.25,
+    "min_elite_gap_reduction": 0.35,
+    "min_shifted_winning_niches": 3,
+    "min_niche_return_gain": 0.15,
+    "min_ra_mppi_gain": 0.15,
+    "max_ra_mppi_ms": 25.0
+  }
+}

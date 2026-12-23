@@ -76,6 +76,7 @@ class QDConfig:
     batch_size: int = 32
     num_emitters: int = 4
     iterations: int = 150
+    residual_scale: float = 0.5
 
     def __post_init__(self) -> None:
         if not self.grid_dims or len(self.grid_dims) != len(self.desc_ranges):
@@ -96,8 +97,10 @@ class QDConfig:
             or self.learning_rate <= 0.0
             or not math.isfinite(self.sigma0)
             or self.sigma0 <= 0.0
+            or not math.isfinite(self.residual_scale)
+            or self.residual_scale <= 0.0
         ):
-            raise ValueError("learning_rate and sigma0 must be finite and positive.")
+            raise ValueError("learning_rate, sigma0, and residual_scale must be finite and positive.")
         if self.batch_size < 1 or self.num_emitters < 1 or self.iterations < 1:
             raise ValueError("batch_size, num_emitters, and iterations must be >= 1.")
 
@@ -121,6 +124,19 @@ class AgentConfig:
     allow_niche_switch: bool = True
     use_residual_adapter: bool = True
     confirm_windows: int = 2
+    switch_margin: float = 0.0
+    rollback_clean_windows: int = 3
+    conformal_cusum_kappa: float = 0.30
+    conformal_cusum_drift: float = 0.10
+    conformal_cusum_threshold: float = 2.5
+    conformal_cusum_max: float = 10.0
+    mppi_reward_adapt: bool = True
+    mppi_value_discount_under_shift: float = 0.5
+    mppi_noise_sigma: float = 0.35
+    mppi_action_prior_weight: float = 0.0
+    mppi_receding_blend: float = 0.25
+    cusum_dyn_rmse_gate_ratio: float = 1.0
+    s2_replan_stride: int = 1
 
     def __post_init__(self) -> None:
         if not 0.0 < self.gamma <= 1.0:
@@ -153,6 +169,32 @@ class AgentConfig:
             raise ValueError("mppi_beta_uncertainty must be finite and non-negative.")
         if self.confirm_windows < 1:
             raise ValueError("confirm_windows must be >= 1.")
+        if not math.isfinite(self.switch_margin) or self.switch_margin < 0.0:
+            raise ValueError("switch_margin must be finite and non-negative.")
+        if isinstance(self.rollback_clean_windows, bool) or self.rollback_clean_windows < 1:
+            raise ValueError("rollback_clean_windows must be an integer >= 1.")
+        if not math.isfinite(self.conformal_cusum_kappa) or not (0.0 < self.conformal_cusum_kappa < 1.0):
+            raise ValueError("conformal_cusum_kappa must lie in (0, 1).")
+        if not math.isfinite(self.conformal_cusum_drift) or self.conformal_cusum_drift < 0.0:
+            raise ValueError("conformal_cusum_drift must be finite and non-negative.")
+        if not math.isfinite(self.conformal_cusum_threshold) or self.conformal_cusum_threshold < 0.0:
+            raise ValueError("conformal_cusum_threshold must be finite and non-negative.")
+        if not math.isfinite(self.conformal_cusum_max) or self.conformal_cusum_max <= 0.0:
+            raise ValueError("conformal_cusum_max must be finite and positive.")
+        if not math.isfinite(self.mppi_value_discount_under_shift) or not (
+            0.0 < self.mppi_value_discount_under_shift <= 1.0
+        ):
+            raise ValueError("mppi_value_discount_under_shift must lie in (0, 1].")
+        if not math.isfinite(self.mppi_noise_sigma) or self.mppi_noise_sigma <= 0.0:
+            raise ValueError("mppi_noise_sigma must be finite and positive.")
+        if not math.isfinite(self.mppi_action_prior_weight) or self.mppi_action_prior_weight < 0.0:
+            raise ValueError("mppi_action_prior_weight must be finite and non-negative.")
+        if not math.isfinite(self.mppi_receding_blend) or not (0.0 <= self.mppi_receding_blend <= 1.0):
+            raise ValueError("mppi_receding_blend must lie in [0, 1].")
+        if not math.isfinite(self.cusum_dyn_rmse_gate_ratio) or self.cusum_dyn_rmse_gate_ratio < 0.0:
+            raise ValueError("cusum_dyn_rmse_gate_ratio must be finite and non-negative.")
+        if isinstance(self.s2_replan_stride, bool) or self.s2_replan_stride < 1:
+            raise ValueError("s2_replan_stride must be an integer >= 1.")
 
 
 @dataclass(frozen=True)

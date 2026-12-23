@@ -1,0 +1,5 @@
+idx signal val_rho test_rho probe_rho
+1 Value 0.4517 0.4048 0.6886
+2 StateDelta 0.2827 0.3677 0.7003
+3 Max 0.4389 0.4106 0.7109
+4 RMS 0.4601 0.4252 0.7338

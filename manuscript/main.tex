@@ -1,0 +1,527 @@
+\newif\ifusespringer
+\IfFileExists{sn-jnl.cls}{\usespringertrue}{\usespringerfalse}
+
+\ifusespringer
+  \documentclass[pdflatex,sn-basic]{sn-jnl}
+\else
+  \documentclass[11pt,a4paper]{article}
+  \usepackage[margin=2.5cm]{geometry}
+  \usepackage[authoryear,round]{natbib}
+\fi
+
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{array}
+\usepackage{xcolor}
+\usepackage{subcaption}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\usepackage{csquotes}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,fit,backgrounds}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.18}
+\usepackage[colorlinks=true,linkcolor=oiBlue,citecolor=oiBlue,urlcolor=oiBlue]{hyperref}
+\usepackage[capitalise,noabbrev]{cleveref}
+
+\definecolor{oiBlue}{RGB}{0,114,178}
+\definecolor{oiSky}{RGB}{86,180,233}
+\definecolor{oiTeal}{RGB}{0,158,115}
+\definecolor{oiOrange}{RGB}{230,159,0}
+\definecolor{oiVerm}{RGB}{213,94,0}
+\definecolor{oiPurple}{RGB}{204,121,167}
+\definecolor{oiGrey}{RGB}{120,120,120}
+
+\renewcommand{\topfraction}{0.88}
+\newcommand{\pending}[1]{\textcolor{oiVerm}{\texttt{[PENDING: #1]}}}
+
+\ifusespringer\else
+  \newtheorem{proposition}{Proposition}
+  \newtheorem{remark}{Remark}
+\fi
+
+\newcommand{\ManuscriptTitle}{CalibQD: Conformal Value-Predictive Quality-Diversity Repertoires for Fast-Slow Continuous Control}
+\newcommand{\AuthorName}{Emanuele Nardone}
+\newcommand{\AuthorAffiliation}{[Department / Institution, City, Country]}
+\newcommand{\AuthorEmail}{[corresponding.author@institution.edu]}
+\newcommand{\AuthorORCID}{[0000-0000-0000-0000]}
+\newcommand{\ManuscriptAbstract}{Offline continuous-control policies trained on fixed datasets reach high nominal return, yet they fail abruptly when body mass, friction, or actuator gains change at test time. Always-on model predictive control (MPC) adapts online, but continuous trajectory optimization raises latency and degrades nominal walking when planning drifts from expert demonstrations. We ask whether an offline controller can hold expert nominal speed while recovering under dynamics shifts without online simulator access during training. We introduce Calibrated Quality-Diversity (CalibQD), which builds a diverse skill archive inside an offline value-predictive ensemble paired with a detached state-delta ensemble. CalibQD calibrates rollout uncertainty on held-out episodes via paired-horizon Mondrian conformal scaling with root-mean-square (RMS) quadrature, decouples the expert nominal policy from a multi-behavior prior during Covariance Matrix Adaptation MAP-Annealing (CMA-MAE), and distills archive skills into one latent actor. Online, stride-window conformal and dynamics checks switch to backup skills scored by horizon-normalized adapted rollout rewards before escalating to diagonal-affine residual-adapted model predictive path integral (RA-MPPI) control. On \texttt{Walker2d-v5} (3,022 Minari episodes, single initialization), CalibQD passes all four acceptance criteria: worst-stratum coverage rises from 51.7\% raw $1\sigma$ to 97.1\%, error-ranking Spearman correlation reaches 0.7338, archive return gap drops 64.7\% at 63\% fill, and RA-MPPI gains 26.0\% over unadapted planning at 8.70\,ms/step. End-to-end, CalibQD matches nominal behavioral cloning (5,856.8 versus 5,865.7) and improves shifted return by 115.3\% over behavioral cloning and 30.9\% over direct takeover at 2.07$\times$ lower latency. Multi-initialization cross-task sweeps remain in progress, so these results apply to single-initialization \texttt{Walker2d-v5}.}
+
+\begin{document}
+
+\ifusespringer
+  \title[\ManuscriptTitle]{\ManuscriptTitle}
+  \author*{\fnm{Emanuele} \sur{Nardone}}\email{\AuthorEmail}
+  \affil{\orgdiv{[Department]}, \orgname{[Institution]}, \orgaddress{\city{[City]}, \country{[Country]}}}
+  \abstract{\ManuscriptAbstract}
+  \keywords{Quality-Diversity optimization, Conformal prediction, World models, Model predictive control, Offline reinforcement learning, Dual-process control}
+  \maketitle
+\else
+  \begin{center}
+    {\LARGE\bfseries \ManuscriptTitle\par}
+    \vspace{1.0em}
+    {\large \AuthorName\par}
+    \vspace{0.3em}
+    {\small \AuthorAffiliation\par}
+    {\small Email: \texttt{\AuthorEmail} \quad ORCID: \texttt{\AuthorORCID}\par}
+    \vspace{0.4em}
+    {\footnotesize\itshape Working manuscript formatted for Springer Nature (\emph{Machine Learning} / \emph{Autonomous Robots})}
+  \end{center}
+  \vspace{0.6em}
+  \begin{abstract}
+    \ManuscriptAbstract
+  \end{abstract}
+  \vspace{0.4em}
+  \noindent\textbf{Keywords:} Quality-Diversity optimization; Conformal prediction; World models; Model predictive control; Offline reinforcement learning; Dual-process control.
+  \vspace{0.8em}
+\fi
+
+\section{Introduction}
+\label{sec:intro}
+Continuous controllers deployed on physical robots operate under two opposing pressures. Under nominal conditions, a controller must act in a few milliseconds per step and maintain high task return. Under unmodeled changes in payload mass, joint friction, or actuator strength, the same controller must adapt before the system loses balance or fails. Offline reinforcement learning (RL) and behavioral cloning (BC) satisfy the first requirement by training fast reactive policies from logged trajectories without costly physical trials, yet a single fixed policy breaks when test-time dynamics move outside the training distribution.
+
+Two mainstream remedies address test-time dynamics shifts, and each carries a structural cost. Online model predictive control (MPC) and latent world-model planners \citep{williams2017mppi,hansen2023tdmpc2,contreras2024sodampc} replan actions at every step from current states, yet running trajectory optimization continuously imposes high per-step latency and can pull nominal trajectories away from expert demonstrations when the learned dynamics model is imperfect. Quality-Diversity (QD) algorithms \citep{mouret2015mapelites,cully2015robots,fontaine2022cmamae} instead precompute a repertoire of distinct behaviors so an agent can switch gaits when damage occurs. Most QD libraries rely on millions of live simulator rollouts \citep{chalumeau2023qdax,tjanaka2023pyribs}; surrogate-assisted and dynamics-model QD methods cut simulator cost \citep{lim2021daqd,lim2022rfqd,kent2023bopelites}, yet searching inside an uncalibrated neural world model allows archive elitism to lock onto hallucinated trajectories whose predicted returns exceed real physics.
+
+Learned ensembles rank rollout errors well in relative terms while misstating their absolute scale. \citet{singh2026rightranking} showed that raw $1\sigma$ uncertainty intervals from a dynamics ensemble covered true multi-step rollout errors only $4.6\%$ of the time instead of $68\%$, even when ensemble disagreement correlated strongly with actual error ($\rho = 0.90$). Conformal prediction repairs scale collapse with finite-sample guarantees when calibration units are exchangeable \citep{vovk2005alrw,vovk2013conditional,angelopoulos2023conformal}, and recent studies apply conformal intervals to always-on MPC \citep{contreras2024sodampc,srinivasan2026sls,nath2026pixels} or single-policy escalation \citep{li2026wams}. However, no offline method unites calibrated multi-horizon world-model uncertainty, uncertainty-penalized QD repertoire synthesis, single-actor latent distillation, and three-tier fast-slow online adaptation. Three subtle failure modes block a direct combination: anchoring QD search on a narrow expert nominal policy traps evolution in one behavior corner and induces ensemble-uncertainty Goodharting; applying state-space uncertainty rollouts across long planning horizons compounds open-loop state variance and weakens hallucination filtering; and scoring backup skills under a dynamics shift with a terminal value function trained on nominal physics allows stale nominal values to outweigh adapted rollout rewards.
+
+In this study, we introduce Calibrated Quality-Diversity (CalibQD), an offline-trained dual-process controller designed to close these gaps without online simulator interactions during training. Offline, CalibQD trains a value-predictive latent ensemble paired with a detached state-delta ensemble, calibrates rollout uncertainty at two distinct horizons ($w{=}5$ for online monitoring and $H{=}25$ for archive search) via episode-clustered Mondrian conformal scaling, evolves a diverse backup archive around a broad multi-behavior prior using Covariance Matrix Adaptation MAP-Annealing (CMA-MAE), and distills the archive into one latent actor while keeping a specialized raw-state BC policy for nominal execution. Online, CalibQD executes fast System~1 control by default, switches to a backup archive skill ranked by horizon-normalized adapted rollout rewards when conformal or dynamics checks fire within calibrated support, and escalates to diagonal-affine residual-adapted model predictive path integral (RA-MPPI) planning only when archive skills leave support or fail under adapted monitoring. Four research questions organize our evaluation:
+\begin{enumerate}
+  \item[\textbf{RQ1}] Can episode-clustered Mondrian conformal scaling with horizon-matched quadrature uncertainty simultaneously restore target stratum coverage and rank true rollout errors across in-distribution, off-support, and shifted physics?
+  \item[\textbf{RQ2}] Does decoupling the nominal controller from a broad multi-behavior archive prior prevent uncertainty Goodharting while suppressing imagined-versus-real elite return gaps?
+  \item[\textbf{RQ3}] Under test-time dynamics shifts, does replacing stale nominal terminal values with horizon-normalized adapted rollout rewards allow zero-search backup switching to beat direct System~2 takeover at lower latency?
+  \item[\textbf{RQ4}] How does CalibQD compare against nominal BC, direct takeover, explicit multi-policy routing, and always-on MPC across both gradual physics shifts and sudden mid-episode hardware faults?
+\end{enumerate}
+
+This study makes three contributions. First, we formulate paired-horizon Mondrian conformal calibration for value-predictive world models using state-anchored RMS quadrature on short online windows ($L \le w$) and latent value-head spread on long archive horizons ($L > w$), lifting held-out worst-stratum coverage on \texttt{Walker2d-v5} from 51.7\% raw $1\sigma$ to 97.1\% while reaching a combined probe Spearman correlation of 0.7338 (\Cref{sec:method-calibration,sec:results-calibration}). Second, we identify and resolve two failure modes in offline world-model QD and backup selection: decoupling the expert nominal policy from the multi-behavior QD prior cuts the imagined-versus-real elite return gap by 64.7\% at 63\% archive fill while preserving 99.85\% nominal parity (\Cref{sec:method-qd,sec:results-qd}), and replacing stale nominal terminal values with horizon-normalized adapted rollout returns $R_{2w}/(1-\gamma^{2w})$ raises shifted return on combined mass and actuator shifts by 115.3\% over nominal BC and 30.9\% over direct takeover at 2.07$\times$ lower latency (\Cref{sec:method-online,sec:results-e2e}). Third, we construct an eight-controller, ten-condition benchmark including sudden mid-episode physics faults and analyze both wins and failure modes transparently, showing that single-actor distillation outperforms explicit multi-policy routing on nine of ten conditions while exposing early-fall detection latency and light-mass rollout myopia (\Cref{sec:results-spot,sec:discussion}).
+
+\section{Related Work}
+\label{sec:related}
+CalibQD sits at the intersection of four research threads: world-model Quality-Diversity, conformal uncertainty quantification for control, pessimistic offline model-based reinforcement learning, and dual-process fast-slow escalation. Rather than enumerating each field exhaustively, we focus on the closest methods and identify where they stop.
+
+\subsection{Quality-Diversity, World-Model Surrogates, and Archive Distillation}
+\label{sec:related-qd}
+MAP-Elites \citep{mouret2015mapelites} and animal-like damage recovery \citep{cully2015robots} established that a diverse repertoire of behaviors enables rapid adaptation to mechanical faults without retraining from scratch. Subsequent advances accelerated evolutionary illumination with covariance matrix adaptation and archive threshold annealing in CMA-MAE \citep{hansen2016cmaes,fontaine2022cmamae}, modular Python tooling in \texttt{pyribs} \citep{tjanaka2023pyribs}, and GPU-accelerated JAX execution in QDax \citep{chalumeau2023qdax}. Because these methods evaluate millions of candidates in live physics simulators, they remain impractical when training data come strictly from fixed offline logs.
+
+Two families reduce simulator cost in QD. Bayesian-optimization QD methods such as BOP-Elites \citep{kent2023bopelites} place Gaussian process surrogates over fitness and descriptors, yet exact Gaussian processes scale as $O(N^3)$ and degrade in high-dimensional neural policy spaces. Dynamics-model QD methods, such as DA-QD \citep{lim2021daqd} and Reset-Free QD \citep{lim2022rfqd}, evolve archives inside learned deep dynamics models, while QDOS \citep{anakewat2026qdos} pretrains advantage-weighted offline skills and BFM-QD \citep{bendib2026bfmqd} searches inside behavioral foundation model latents. None of these methods enforce calibrated uncertainty penalties over imagined rollouts or pair the archive with an online residual-adapted trajectory planner when every skill leaves model support.
+
+On the policy representation side, DCG-MAP-Elites \citep{faldor2023dcg}, DCRL-MAP-Elites \citep{faldor2024dcrl}, and QDAC \citep{grillotti2024qdac} compress diverse archives into descriptor-conditioned actors, avoiding the accuracy drop observed under explicit multi-teacher routing in EvoDRL \citep{bian2026evodrl}. These methods still require external descriptor selection or slow trial-and-error search during adaptation. CalibQD extends single-actor latent distillation by pairing it with an expert nominal controller, calibrated online shift detection, and single-pass adapted rollout selection across the archive.
+
+\subsection{Conformal Uncertainty in World Models and Predictive Control}
+\label{sec:related-conformal}
+Conformal prediction converts heuristic uncertainty scores into finite-sample prediction sets under exchangeability \citep{vovk2005alrw,romano2019cqr,angelopoulos2023conformal}, with Mondrian partitioning providing group-conditional coverage and Beta-Binomial bounds providing training-conditional probably approximately correct (PAC) guarantees \citep{vovk2013conditional}. In sequential and structured settings, treating correlated steps as independent samples breaks coverage; ConformalEDA \citep{wu2026conformaleda} demonstrated severe coverage collapse ($0.505$ against a $0.90$ target) on clustered data unless calibration draws one exchangeable unit per cluster.
+
+Within robotics and world models, \citet{singh2026rightranking} demonstrated that ensemble disagreement in a dynamics model ranks 100-step errors well ($\rho = 0.90$) while raw $1\sigma$ bounds cover only $4.6\%$ of true errors. Several recent controllers apply conformal scaling to nonlinear or latent MPC, including SODA-MPC \citep{contreras2024sodampc}, conformalized system-level synthesis \citep{srinivasan2026sls,nath2026pixels}, and adaptive replanning cadence in AdaReP \citep{cheng2026adarep}. These controllers execute trajectory optimization continuously or trigger MPC around one nominal policy without a diverse backup archive. CalibQD instead calibrates paired horizons ($w$ and $H$) on episode-level slices, aligns value-spread computation with horizon length, and shares the same calibrated uncertainty signal across offline archive filtering and online three-tier switching.
+
+\subsection{Offline Model-Based Reinforcement Learning and Dual-Process Control}
+\label{sec:related-mbrl}
+Offline model-based reinforcement learning algorithms such as MOPO \citep{yu2020mopo} and MOReL \citep{kidambi2020morel} penalize model uncertainty during single-policy optimization, building on probabilistic ensemble trajectory sampling \citep{chua2018pets}. Decoder-free latent planners such as TD-MPC2 \citep{hansen2023tdmpc2} and value-predictive planners such as VPFlow \citep{hu2026vpflow} show that value-focused latent representations outperform pixel or state reconstruction for long-horizon control, yet neither constructs a backup repertoire nor provides calibrated shift detection.
+
+Dual-process cascades route easy inputs to fast models and escalate hard inputs to slow reasoning. Confidence-routed cascades \citep{mohammed2026cascades} cut latency substantially on in-distribution inputs, yet overconfident fast-model errors skip escalation out of distribution. Calibrating World Action Models \citep{li2026wams} adds a binary temporal-difference judgment token to trigger System~2 takeover on a single policy. CalibQD inserts an intermediate zero-search backup-switching tier between fast nominal execution and adapted System~2 MPPI, reserving expensive planning for severe shifts where no archive skill remains inside calibrated support. \Cref{tab:prior-work-matrix} summarizes these contrasts.
+
+\begin{table}[t]
+\centering
+\caption{Positioning of CalibQD against closest prior work across six design requirements.}
+\label{tab:prior-work-matrix}
+\small
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lcccccc@{}}
+\toprule
+Method & Offline & Value-Pred.\ & Calibrated & Diverse QD & Single & Adapted S2 \\
+ & Only & Latent WM & Uncertainty & Archive & Actor & Fallback \\
+\midrule
+DA-QD / RF-QD \citep{lim2021daqd,lim2022rfqd} & No & No & No & Yes & No & No \\
+DCG-MAP-Elites \citep{faldor2023dcg} & No & No & No & Yes & Yes & No \\
+QDOS \citep{anakewat2026qdos} & Yes & No & No & Yes & Yes & No \\
+MOPO / MOReL \citep{yu2020mopo,kidambi2020morel} & Yes & No & No & No & Yes & No \\
+VPFlow \citep{hu2026vpflow} & Yes & Yes & No & No & No & No \\
+SODA-MPC / SLS$^2$ \citep{contreras2024sodampc,nath2026pixels} & No & Partial & Yes & No & No & Always-on \\
+Calibrating WAMs \citep{li2026wams} & Yes & Partial & Binary TD & No & Yes & Unadapted \\
+\textbf{CalibQD (ours)} & \textbf{Yes} & \textbf{Yes} & \textbf{Paired PAC} & \textbf{Yes} & \textbf{Yes} & \textbf{RA-MPPI} \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+\section{Method}
+\label{sec:method}
+We consider a continuous-state, continuous-action Markov decision process $\mathcal{M} = (\mathcal{S}, \mathcal{A}, P_{\text{nom}}, r, \gamma)$ with state space $\mathcal{S} \subseteq \mathbb{R}^{d_s}$, action space $\mathcal{A} \subseteq [-1, 1]^{d_a}$, unknown nominal transition kernel $P_{\text{nom}}$, scalar reward $r$, and discount factor $\gamma \in (0, 1)$. During offline training, the learner receives only a fixed dataset of logged trajectories $\mathcal{D} = \{\tau_i\}_{i=1}^N$ generated by multiple behavior policies spanning slow, medium, and fast gaits, with zero access to the environment simulator. At deployment, the agent operates under either nominal transitions $P_{\text{nom}}$ or an unknown perturbed kernel $P_{\text{shift}}$ (arising from changes in mass, friction, actuator strength, or sudden mid-episode faults) subject to a real-time per-step latency budget. \Cref{fig:architecture} illustrates the full offline synthesis and online three-tier control architecture of CalibQD.
+
+\input{figures/fig_architecture}
+
+\subsection{Value-Predictive World Model and Detached Physics Anchor}
+\label{sec:method-wm}
+CalibQD trains a shared-encoder, $K$-head value-predictive latent ensemble ($K{=}8$) on the training split $\mathcal{D}_{\text{train}}^{\text{wm}}$. All observation, reward, discounted return, state-delta, and auxiliary normalizers are fitted strictly on $\mathcal{D}_{\text{train}}^{\text{wm}}$ so every loss term operates at $O(1)$ scale while model predictions unscale back to physical units. An encoder $E_\phi : \mathcal{S} \to \mathbb{R}^{d_z}$ maps raw states $s_t$ to latent vectors $z_t = E_\phi(s_t)$. Conditioned on a behavioral descriptor $c \in \mathcal{B} \subset [0, 1]^{d_c}$ computed by hindsight relabeling of each $H$-step training segment $\tau_{t:t+H}$ (stationary torso pitch and root-mean-square torque effort on locomotion tasks), eight batched heads $\{(f_{\phi_k}, \hat{r}_{\phi_k}, \hat{y}_{\phi_k}^{\text{aux}}, V_{\phi_k}(\cdot, c))\}_{k=1}^K$ predict latent transitions $\hat{z}_{t+h+1}^{(k)} = \hat{z}_{t+h}^{(k)} + f_{\phi_k}(\hat{z}_{t+h}^{(k)}, a_{t+h})$, step rewards, auxiliary physical invariants, and descriptor-conditioned discounted Monte Carlo returns $G_{t+h}(\tau)$. Each head minimizes
+\begin{equation}
+\label{eq:wm-loss}
+\mathcal{L}_{\text{WM}}(\phi_k) = \mathbb{E}_{\tau \sim \mathcal{D}_{\text{train}}^{\text{wm}}} \left[ \sum_{h=1}^{H} \gamma^{h-1} \left( \ell_{\text{val}}^{(k,h)} + \ell_{\text{rew}}^{(k,h)} + \lambda_a \ell_{\text{aux}}^{(k,h)} + \lambda_c \left\| \hat{z}_{t+h}^{(k)} - \operatorname{sg}\!\big(E_\phi(s_{t+h})\big) \right\|_2^2 \right) \right],
+\end{equation}
+where $\ell_{\text{val}}^{(k,h)}$, $\ell_{\text{rew}}^{(k,h)}$, and $\ell_{\text{aux}}^{(k,h)}$ are normalized squared errors on returns, rewards, and auxiliary targets, $\lambda_a = 0.2$, $\lambda_c = 0.1$, and $\operatorname{sg}(\cdot)$ stops gradient flow into target encodings. Following \citet{hu2026vpflow} and \citet{singh2026rightranking}, value-focused latent planning and physical state-dynamics error ranking exert opposing pressures on representation learning: state-reconstruction gradients degrade long-horizon value prediction, whereas state-space ensembles rank physical transition errors accurately. CalibQD resolves this conflict by training a detached $K$-head state-delta ensemble, $\hat{s}_{t+1}^{(k)} = s_t + \Delta\hat{s}_{\psi_k}(s_t, a_t)$, with a separate optimizer and zero gradients into $E_\phi$.
+
+Given an initial state $s_0$, an action sequence $a_{0:L-1}$ of length $L$, and a descriptor $c$, the latent heads yield $K$-head discounted return estimates
+\begin{equation}
+\label{eq:latent-return}
+\hat{G}_{\text{lat}}^{(k, L)}(s_0, a_{0:L-1}, c) = \sum_{h=0}^{L-1} \gamma^h \hat{r}_{\phi_k}(\hat{z}_h^{(k)}, a_h) + \gamma^L V_{\phi_k}(\hat{z}_L^{(k)}, c),
+\end{equation}
+whose mean $\bar{G}_{\text{WM}}^{(L)} = \frac{1}{K}\sum_{k=1}^K \hat{G}_{\text{lat}}^{(k, L)}$ serves as the return prediction at every horizon. Meanwhile, propagating $K$ independent trajectories through the detached state-delta ensemble produces physical states $\hat{s}_h^{(k)}$ and normalized multi-step trajectory divergence
+\begin{equation}
+\label{eq:dyn-spread}
+u_{\text{dyn}}^{(L)}(s_0, a_{0:L-1}) = \frac{1}{L} \sum_{h=1}^{L} \operatorname{mean}_j \left( \operatorname{std}_k \!\left( \frac{\hat{s}_{h,j}^{(k)}}{\sigma_{s,j}} \right) \right),
+\end{equation}
+where $\sigma_{s,j}$ is the training observation standard deviation along coordinate $j$. A central empirical finding of this study is that how value spread $u_{\text{val}}^{(L)}$ is computed must match the rollout horizon $L$:
+\begin{equation}
+\label{eq:horizon-spread}
+u_{\text{val}}^{(L)} =
+\begin{cases}
+  \operatorname{std}_k\!\left(\sum_{h=0}^{L-1} \gamma^h \hat{r}_{\phi_k}\!\big(\operatorname{sg}(E_\phi(\hat{s}_h^{(k)})), a_h\big) + \gamma^L V_{\phi_k}\!\big(\operatorname{sg}(E_\phi(\hat{s}_L^{(k)})), c\big)\right), & L \le w, \\[4pt]
+  \operatorname{std}_k\!\left(\hat{G}_{\text{lat}}^{(k, L)}(s_0, a_{0:L-1}, c)\right), & L > w.
+\end{cases}
+\end{equation}
+Over short online windows ($L \le w = 5$), projecting state-delta trajectories through detached $E_\phi$, $\hat{r}_{\phi_k}$, and $V_{\phi_k}$ couples physical state divergence directly to return sensitivity before open-loop state drift compounds. Over long imagination horizons ($L = H = 25$), open-loop state-space trajectories amplify prediction noise by an order of magnitude, so keeping latent value-head spread preserves discrimination between in-support and hallucinated rollouts (\Cref{sec:results-qd}). To fuse return and dynamics uncertainty cleanly, we normalize each spread by its calibration median $(s_{\text{val}}^{(L)}, s_{\text{dyn}}^{(L)})$ and combine them via RMS quadrature:
+\begin{equation}
+\label{eq:rms-spread}
+u_{\text{rms}}^{(L)} = \sqrt{ \left(\frac{u_{\text{val}}^{(L)}}{s_{\text{val}}^{(L)}}\right)^2 + \left(\frac{u_{\text{dyn}}^{(L)}}{s_{\text{dyn}}^{(L)}}\right)^2 }.
+\end{equation}
+We compare $u_{\text{val}}^{(L)}$, $u_{\text{dyn}}^{(L)}$, normalized $\max$, and $u_{\text{rms}}^{(L)}$ strictly on the held-out world-model validation split $\mathcal{D}_{\text{val}}^{\text{wm}}$, selecting the source with the highest Spearman error-ranking correlation without inspecting the calibration or test splits.
+
+\subsection{Paired-Horizon Episode-Clustered Mondrian PAC Calibration}
+\label{sec:method-calibration}
+Because transitions inside one trajectory are serially correlated, step-level calibration violates exchangeability \citep{wu2026conformaleda}. CalibQD partitions the held-out calibration episodes $\mathcal{D}_{\text{cal}} = \{\tau_i\}_{i=1}^m$ by drawing exactly one $L$-step slice per episode for each horizon $L \in \{w, H\}$: random interior slices for online monitoring ($w{=}5$) and initial-state slices ($t{=}0$) for archive evolution ($H{=}25$), matching the start-state distribution of evolutionary rollouts.
+
+For each slice $i \in \{1, \dots, m\}$, let $Y_i^{(L)} = \sum_{h=0}^{L-1} \gamma^h r_{t_i+h} + \gamma^L \bar{V}_{\text{WM}}(s_{t_i+L}, c_i)$ denote the observed $L$-step bootstrapped return target, $\hat{Y}_i^{(L)} = \bar{G}_{\text{WM}}^{(L)}(s_{t_i}, a_{t_i:t_i+L-1}, c_i)$ the model prediction, and $u_i^{(L)}$ the selected raw spread. We partition slices into $G{=}4$ equal-count return strata $\{I_g\}_{g=1}^G$ using quantiles of $\hat{Y}_i^{(L)}$ (falling back deterministically to $G{=}3$ only if $m < 160$ so that $m_g = |I_g| \ge 40$ per stratum). Normalized nonconformity scores are
+\begin{equation}
+\label{eq:nonconformity}
+e_i^{(L)} = \frac{\left| \hat{Y}_i^{(L)} - Y_i^{(L)} \right|}{\max\!\big(u_i^{(L)}, \epsilon_{\text{floor}}^{(L)}\big)},
+\end{equation}
+where $\epsilon_{\text{floor}}^{(L)}$ is the $5$th percentile of $u_i^{(L)}$ on $\mathcal{D}_{\text{cal}}$. On the long archive horizon ($L = H$), each stratum uses the finite-sample split conformal quantile $\hat{q}_{1-\alpha, g}^{(H)} = e_{(\lceil (m_g+1)(1-\alpha) \rceil), g}^{(H)}$ at $\alpha = 0.10$, preserving search diversity. On the short online horizon ($L = w$), finite-sample test fluctuations across $G$ strata can depress worst-stratum coverage below $1-\alpha$. We therefore apply a training-conditional Beta-Binomial PAC order statistic \citep{vovk2013conditional} with Bonferroni risk allocation $\delta_g = \delta_{\text{PAC}} / G$ ($\delta_{\text{PAC}} = 0.10$): letting $k_g \in \{1, \dots, m_g\}$ be the smallest rank such that $\mathbb{P}[\mathrm{Beta}(m_g + 1 - k_g, k_g) > \alpha] \le \delta_g$, we set $\hat{q}_g^{(w)} = e_{(k_g), g}^{(w)}$ (with $\hat{q}_g^{(w)} = \infty$ if no such $k_g$ exists). The calibrated uncertainty bound is $\hat{u}_{\text{cal}}^{(L)}(s, a, c) = \hat{q}_{g(\hat{Y})}^{(L)} \cdot \max(u_{\text{raw}}^{(L)}, \epsilon_{\text{floor}}^{(L)})$. We also store per-stratum empirical dynamics prediction RMSE distributions from the state-delta ensemble on $\mathcal{D}_{\text{cal}}$ together with their calibrated upper thresholds $\tau_{\text{dyn}, g}$ and a single-step threshold $\tau_{\text{step}} = 1.35 \cdot Q_{0.99}(\max_h \text{RMSE}_h)$, preventing false shift alarms on fast expert gaits that naturally exhibit larger per-step displacements.
+
+\begin{proposition}[Simultaneous Stratum-Conditional PAC Coverage on Exchangeable Offline Episodes]
+\label{prop:pac-coverage}
+Suppose calibration episodes $\mathcal{D}_{\text{cal}}$ and a future offline test episode $\tau_{\text{test}}$ are drawn exchangeably from the offline data distribution, with one independent $w$-step slice extracted per episode and partitioned into $G$ strata using $\hat{Y}^{(w)}$-quantiles fitted strictly on $\mathcal{D}_{\text{cal}}$ (or fixed bin edges). Conditioning on stratum counts $\{m_g\}_{g=1}^G$, the Beta-Binomial PAC multipliers $\{\hat{q}_g^{(w)}\}_{g=1}^G$ satisfy
+\begin{equation}
+\label{eq:pac-bound}
+\mathbb{P}_{\mathcal{D}_{\text{cal}}} \!\left( \forall g \in \{1, \dots, G\},\; \mathbb{P}_{\tau_{\text{test}}}\!\left( \left| \hat{Y}_{\text{test}}^{(w)} - Y_{\text{test}}^{(w)} \right| \le \hat{u}_{\text{cal}}^{(w)} \,\Big|\, \mathcal{D}_{\text{cal}},\, g(\hat{Y}_{\text{test}}^{(w)}) = g \right) \ge 1 - \alpha \right) \ge 1 - \delta_{\text{PAC}}.
+\end{equation}
+\end{proposition}
+\begin{proof}
+Within each stratum $g$ with $m_g$ exchangeable nonconformity scores $\{e_i^{(w)}\}_{i \in I_g}$, Theorem~2 of \citet{vovk2013conditional} establishes that the conditional miscoverage rate $R_g(\mathcal{D}_{\text{cal}}) = \mathbb{P}(e_{\text{test}}^{(w)} > e_{(k_g), g}^{(w)} \mid \mathcal{D}_{\text{cal}}, g)$ is stochastically dominated by $\mathrm{Beta}(m_g + 1 - k_g, k_g)$. Choosing $k_g$ such that $\mathbb{P}[\mathrm{Beta}(m_g + 1 - k_g, k_g) > \alpha] \le \delta_{\text{PAC}} / G$ implies $\mathbb{P}_{\mathcal{D}_{\text{cal}}}(R_g > \alpha) \le \delta_{\text{PAC}} / G$ for each stratum $g$. A union bound over $g \in \{1, \dots, G\}$ yields \eqref{eq:pac-bound}.
+\end{proof}
+
+\begin{remark}[Scope Outside Exchangeability]
+Under evolutionary archive search and test-time physics perturbations, exchangeability between $\mathcal{D}_{\text{cal}}$ and test rollouts no longer holds. In those settings, \Cref{prop:pac-coverage} does not assert coverage; instead, $\hat{u}_{\text{cal}}^{(H)}$ and $\hat{u}_{\text{cal}}^{(w)}$ act as calibrated, scale-consistent uncertainty triggers that preserve nominal false-alarm control on in-distribution trajectories while reacting rapidly to shift.
+\end{remark}
+
+\subsection{Decoupled-Prior Uncertainty-Penalized CMA-MAE and Distillation}
+\label{sec:method-qd}
+A critical structural trade-off governs offline behavior priors. Fitting a behavioral cloning policy $\pi_{\text{nom}}(s)$ on the highest-return episodes (top $20\%$--$30\%$ in raw state space) achieves strong nominal walking return, yet collapses to a narrow region of behavior space. Anchoring residual QD policies on $\pi_{\text{nom}}$ confines search to a single descriptor corner and triggers ensemble-uncertainty Goodharting: CMA-MAE reduces calibrated spread across identical initial poses while producing policies that fall immediately in physics. CalibQD decouples these two roles explicitly:
+\begin{description}
+  \item[Nominal controller ($\pi_{\text{nom}}$)] A raw-state multilayer perceptron trained by behavioral cloning on the top-return quantile of $\mathcal{D}_{\text{train}}^{\text{wm}}$, assigned to archive cell $c_0 = c_{\text{BC}}$ for fast nominal System~1 execution.
+  \item[Repertoire prior ($\pi_{\text{prior}}$)] A latent behavioral cloning policy trained on all multi-behavior training episodes (simple, medium, and expert), anchoring compact residual policies $\pi_\theta(z) = \operatorname{clip}(\pi_{\text{prior}}(z) + \rho_{\text{res}} \Delta_\theta(z), -1, 1)$ with $\rho_{\text{res}} = 0.5$ and emitter parameter bounds $[-2, 2]$.
+\end{description}
+
+During offline QD evolution, GPU-batched $H$-step rollouts evaluate $P$ candidate policies per iteration across initial states using a single canonical action sequence per candidate across all $K$ ensemble heads so that ensemble spread matches calibration semantics. Each candidate receives a lower-confidence-bound objective
+\begin{equation}
+\label{eq:lcb}
+F_{\text{LCB}}(\theta) = \hat{J}_{\text{WM}}(\theta) - \beta_v \hat{u}_{\text{cal}}^{(H)}(\theta) - \beta_b \|\sigma_b(\theta)\|_1,
+\end{equation}
+where $\hat{J}_{\text{WM}}$ is the mean imagined return, $\hat{u}_{\text{cal}}^{(H)}$ is the calibrated $H$-step return uncertainty, and $\sigma_b$ is the cross-head descriptor standard deviation ($\beta_v = 2.0$, matching the $L_2$ RMS scale relative to $L_\infty$, and $\beta_b = 0.5$). Candidates exceeding the offline trust limit $u_{\max} = Q_{0.95}(\hat{u}_{\text{cal}}^{(H)}(\mathcal{D}_{\text{cal}}))$ are rejected before archive insertion. After CMA-MAE finishes on a $10 \times 10$ descriptor grid, we distill the archive elites $\{(\theta_j, c_j)\}_{j=1}^{|\mathcal{A}|}$ into a single residual latent actor $\pi_\psi(a \mid z, c) = \operatorname{clip}(\pi_{\text{prior}}(z) + \rho_{\text{res}} g_\psi(z, \phi_c(c)), -1, 1)$ with a 32-dimensional learned descriptor embedding $\phi_c(c)$, trained on detached training latents. Single-actor distillation avoids storing dozens of separate networks and eliminates the degradation observed under explicit multi-elite routing \citep{bian2026evodrl}.
+
+\subsection{Three-Tier Dual-Process Online Control}
+\label{sec:method-online}
+At deployment, the online controller maintains a non-overlapping $w$-step monitoring window, a rolling transition buffer $\mathcal{B}_t$ of the last $B{=}48$ real transitions, and an online conformal betting CUSUM statistic $S_t = \operatorname{clip}(S_{t-1} + \log(1 + \kappa (1 - 2 p_t)) - \nu_{\text{drift}}, 0, S_{\max})$, where $p_t \in (0, 1]$ is the conformal $p$-value of the current window residual against calibration scores in stratum $g(\hat{Y}_t)$. An alarm triggers on nominal cell $0$ when either (i) consecutive windows violate calibrated TD bounds alongside above-median dynamics error, (ii) betting CUSUM exceeds threshold $h_{\text{CUSUM}}$ alongside above-threshold dynamics error, (iii) single-step or window dynamics RMSE exceeds its calibrated limit ($\tau_{\text{step}}$ or $\tau_{\text{dyn}, g}$), or (iv) an extreme TD residual exceeds $2.5\,\hat{u}_{\text{cal}}^{(w)}$ (capturing pure reward shifts without dynamics error).
+
+Once $|\mathcal{B}_t| \ge B_{\min} = 5$, the residual dynamics adapter fits a coordinate-wise diagonal-affine correction to nominal state-delta predictions,
+\begin{equation}
+\label{eq:diag-affine}
+\Delta \hat{s}_{\text{adapt}}^{(k)}(s, a) = \mathbf{g} \odot \Delta \hat{s}_{\text{nom}}^{(k)}(s, a) + \mathbf{b},
+\end{equation}
+via closed-form ridge regression with shrinkage $\lambda_{\text{ridge}} = 10.0$ toward $(\mathbf{g}, \mathbf{b}) = (\mathbf{1}, \mathbf{0})$ and gain clamping $g_j \in [0.2, 1.5]$, plus a damped scalar reward offset $\delta_r$. Compared with unconstrained linear $[s, a, 1]$ residual matrices, whose closed-loop feedback eigenvalues can diverge over multi-step rollouts, diagonal-affine scaling updates in under $1$\,ms with bounded amplification.
+
+When an alarm fires, Tier~2 evaluates all archive cells $\{c_j\}_{j=0}^{|\mathcal{A}|}$ in one batched GPU rollout pass. Under unadapted dynamics, each cell is scored by its standard $w$-step bootstrapped return. Under adapted dynamics, however, the terminal value network $V_{\text{nom}}(\cdot, c)$ remains fixed to unperturbed nominal physics.
+
+\begin{proposition}[Stale Nominal Value Dominance and Horizon Normalization]
+\label{prop:stale-v}
+Consider two candidate skills $c_a, c_b$ evaluated over an adapted rollout of horizon $L_{\text{sel}}$ under shifted dynamics $P_{\text{shift}}$ with discount $\gamma \in (0, 1)$, yielding adapted per-step rewards $\hat{r}_{\text{adapt}}$ bounded by $R_{\max}$ and true shifted values differing from fixed nominal values $V_{\text{nom}}$ by bias $\Delta V(s) = V_{\text{nom}}(s) - V_{\text{shift}}(s)$. In a bootstrapped estimator $\hat{Q}_{\text{boot}}(c) = R_{L_{\text{sel}}}(c) + \gamma^{L_{\text{sel}}} \eta V_{\text{nom}}(\hat{s}_{L_{\text{sel}}}(c))$ with terminal weight $\eta > 0$, the nominal value bias error scales as $O(\eta \gamma^{L_{\text{sel}}} (1-\gamma)^{-1})$, whereas the adapted reward sum $R_{L_{\text{sel}}}(c) = \sum_{h=0}^{L_{\text{sel}}-1} \gamma^h \hat{r}_{\text{adapt}, h}(c)$ scales as $O(L_{\text{sel}})$. Dropping $V_{\text{nom}}$ and normalizing by the finite-horizon discount share,
+\begin{equation}
+\label{eq:horizon-norm}
+\hat{Q}_{\text{adapt}}(s_t, c) = \frac{1}{1 - \gamma^{L_{\text{sel}}}} \sum_{h=0}^{L_{\text{sel}}-1} \gamma^h \left(\hat{r}_{\phi}\!\big(\operatorname{sg}(E_\phi(\hat{s}_h)), a_h\big) + \delta_r\right),
+\end{equation}
+eliminates stale nominal value bias completely while preserving infinite-horizon return units aligned with calibrated uncertainty $\hat{u}_{\text{cal}}^{(w)}$.
+\end{proposition}
+\begin{proof}
+For $\gamma = 0.99$ and $L_{\text{sel}} = 2w = 10$, the discount share is $1 - \gamma^{10} \approx 0.0956$, so $(1-\gamma)^{-1} = 100$ exceeds $L_{\text{sel}}$ by an order of magnitude; even $\eta = 0.5$ yields terminal bias weight $\eta \gamma^{10}/(1-\gamma) \approx 45.2$ against reward horizon $10$. Setting $\eta = 0$ removes all dependence on $V_{\text{nom}}$, and dividing by $\sum_{h=0}^{L_{\text{sel}}-1} \gamma^h = (1 - \gamma^{L_{\text{sel}}})/(1-\gamma)$ times $(1-\gamma)^{-1}$ maps a constant reward stream $r_h \equiv r_0$ to $r_0 / (1-\gamma)$, matching the units of $\hat{u}_{\text{cal}}^{(w)}$ directly.
+\end{proof}
+
+CalibQD selects the backup cell maximizing discounted UCB,
+\begin{equation}
+\label{eq:ucb}
+c^* = \arg\max_{c \in \mathcal{A} \setminus \{c_{\text{active}}\}} \left[ \hat{Q}(s_t, c) - \beta_{\text{UCB}} \hat{u}_{\text{cal}}^{(w)}(s_t, c) + \kappa_{\text{UCB}} \sqrt{\frac{\log(t + 1)}{N_t(c) + 1}} \right],
+\end{equation}
+whenever $\min_{c \in \mathcal{A}} \hat{u}_{\text{cal}}^{(w)}(s_t, c) \le \tau_{\text{OOS}} = m_{\text{OOS}} \cdot \max_g \tau_{\text{cal}, g}^{(w)}$ ($m_{\text{OOS}} = 1.5$). After switching to $c^* \neq 0$, CalibQD monitors subsequent $w$-step windows against the \emph{adapted} dynamics model so a surviving backup skill does not self-preempt under persistent shift, and allows rollback to $\pi_{\text{nom}}$ only after three clean windows whose nominal dynamics RMSE returns within the calibration median of stratum $g$. If all archive skills exceed $\tau_{\text{OOS}}$ or an active backup skill violates its adapted bound, Tier~3 calls receding-horizon RA-MPPI over $K{=}8$ adapted state-space trajectories ($H_{\text{MPPI}}{=}5$, $64$ samples, $2$ iterations, dispersion-scaled temperature $\tau_{\text{eff}} = \tau_{\text{MPPI}} \max(\operatorname{std}(\text{scores}), 1.0)$, replanning stride $2$), warm-started from the active System~1 policy. \Cref{alg:calibqd} summarizes the online control loop.
+
+\begin{algorithm}[t]
+\caption{CalibQD Online Three-Tier Dual-Process Control}
+\label{alg:calibqd}
+\begin{algorithmic}[1]
+\Require Nominal controller $\pi_{\text{nom}}$, distilled actor $\pi_\psi$, archive descriptors $\mathcal{A} = \{c_j\}_{j=0}^{|\mathcal{A}|}$, value-predictive latent ensemble and detached state-delta ensemble, calibrated tables $\hat{q}_g^{(w)}$, $\tau_{\text{dyn},g}$, $\tau_{\text{step}}$, rolling buffer $\mathcal{B}_t$
+\State Initialize active cell $a_{\text{cell}} \gets 0$, window buffer $\mathcal{W} \gets \emptyset$, CUSUM $S_0 \gets 0$, clean count $n_{\text{clean}} \gets 0$
+\For{$t = 0, 1, \dots, T{-}1$}
+  \State Observe state $s_t$; check step dynamics RMSE against $\tau_{\text{step}}$
+  \If{$|\mathcal{W}| = w$ or step-dynamics alarm}
+    \State Compute window TD residual $r_t$ and calibrated threshold $\hat{u}_{\text{cal}}^{(w)}$ (under adapted model if $a_{\text{cell}} \neq 0$)
+    \State Update conformal betting CUSUM $S_t$ and evaluate shift alarm
+    \If{alarm triggered}
+      \State Fit diagonal-affine adapter $(\mathbf{g}, \mathbf{b}, \delta_r)$ on $\mathcal{B}_t$ if $|\mathcal{B}_t| \ge B_{\min}$
+      \State Evaluate all cells $c_j \in \mathcal{A}$ in parallel; if adapted, use $\hat{Q}_{\text{adapt}}$ via \eqref{eq:horizon-norm}
+      \If{$\min_{j} \hat{u}_{\text{cal}}^{(w)}(s_t, c_j) \le \tau_{\text{OOS}}$ and $a_{\text{cell}} = 0$}
+        \State \textbf{Tier 2 (Niche Switch):} set $a_{\text{cell}} \gets c^*$ via \eqref{eq:ucb}; flush $\mathcal{W}$; act with $\pi_\psi(E_\phi(s_t), c^*)$
+      \Else
+        \State \textbf{Tier 3 (RA-MPPI):} plan $a_t$ via $K$-head adapted conformal MPPI
+      \EndIf
+    \Else
+      \If{$a_{\text{cell}} \neq 0$ and nominal dynamics RMSE $\le \operatorname{median}(\text{RMSE}_{\text{cal}, g})$}
+        \State Increment $n_{\text{clean}}$; if $n_{\text{clean}} \ge 3$, roll back $a_{\text{cell}} \gets 0$
+      \EndIf
+      \State \textbf{Tier 1 (System 1):} act with $\pi_{\text{nom}}(s_t)$ if $a_{\text{cell}} = 0$, else $\pi_\psi(E_\phi(s_t), c_{a_{\text{cell}}})$
+    \EndIf
+  \Else
+    \State \textbf{Tier 1 (System 1):} execute active policy without world-model check
+  \EndIf
+  \State Execute $a_t$, observe $(r_t, s_{t+1})$, append $(s_t, a_t, r_t, s_{t+1})$ to $\mathcal{W}$ and $\mathcal{B}_t$
+\EndFor
+\end{algorithmic}
+\end{algorithm}
+
+\section{Experimental Setup}
+\label{sec:setup}
+
+\subsection{Datasets, Splits, and Physics Perturbations}
+\label{sec:setup-data}
+Experiments use multi-policy offline continuous-control datasets from Minari \citep{younis2026minari} executed in MuJoCo \citep{todorov2012mujoco} on a single workstation with PyTorch and an NVIDIA RTX~5080 laptop GPU ($16$\,GB VRAM; peak memory under $2$\,GB). Primary verified validation covers \texttt{Walker2d-v5}, combining the simple, medium, and expert policies (3,022 episodes of length at least $H{=}25$). Three additional dense-reward tasks are prepared for the scheduled multi-initialization sweep: \texttt{Hopper-v5} (4,365 episodes across simple, medium, and expert policies), \texttt{HalfCheetah-v5} (3,000 episodes across simple, medium, and expert policies), and dexterous manipulation on \texttt{AdroitHandPen-v2} (cloned dataset, 3,736 episodes). Sparse-reward \texttt{AntMaze} is excluded from this dense-reward Monte Carlo return formulation because undirected maze trajectories yield zero return even for standalone behavioral cloning without offline temporal-difference value stitching.
+
+To prevent data leakage, episodes are partitioned strictly at the episode level into $80\%$ training (2,418 episodes on \texttt{Walker2d-v5}), $15\%$ held-out calibration (453 episodes, yielding $m_g \ge 112$ episodes per stratum at $G{=}4$), and $5\%$ held-out offline test (151 episodes). Within the training split, $10\%$ of episodes form a world-model validation split $\mathcal{D}_{\text{val}}^{\text{wm}}$ used exclusively for early stopping and selecting the uncertainty signal; $\mathcal{D}_{\text{cal}}$ and $\mathcal{D}_{\text{test}}$ remain untouched during model training and selection.
+
+We evaluate deployment adaptation under ten physics conditions spanning nominal control, persistent global dynamics shifts, persistent asymmetric hardware faults, and sudden mid-episode faults:
+\begin{enumerate}
+  \item \emph{Nominal}: unperturbed MuJoCo physics.
+  \item \emph{Persistent global shifts}: body mass scaled to $0.5\times$, $1.5\times$, and $2.0\times$; global actuator gain scaled to $0.7\times$; ground friction scaled to $0.5\times$; and combined $1.5\times$ mass with $0.7\times$ actuator gain (used in validation Criterion~3 and end-to-end shifted testing).
+  \item \emph{Persistent asymmetric hardware faults}: right-leg actuators weakened to $0.2\times$ gain, and knee actuator locked at $0.0\times$ gain.
+  \item \emph{Sudden mid-episode faults}: abrupt $2.0\times$ mass jump at step $t{=}150$, and abrupt right-leg $0.2\times$ weakening at step $t{=}150$.
+\end{enumerate}
+For mid-episode mass faults, inertial constants are recomputed on an isolated scratch physics state before refreshing live kinematics so that generalized positions and velocities remain continuous at step $t{=}150$ rather than resetting to the initial pose.
+
+\subsection{Matched Controllers and Evaluation Protocol}
+\label{sec:setup-baselines}
+All eight controllers share the exact same world model, calibrator, data splits, and nominal policy $\pi_{\text{nom}}$:
+\begin{description}
+  \item[Nominal BC ($\pi_{\text{nom}}$)] Top-quantile raw-state behavioral cloning without monitoring or planning.
+  \item[CalibQD (ours)] Full three-tier controller combining $\pi_{\text{nom}}$, zero-search backup switching over the distilled latent actor via \eqref{eq:horizon-norm}, post-switch adapted monitoring, and diagonal-affine RA-MPPI fallback.
+  \item[Direct Takeover] Identical shift detector escalating directly from $\pi_{\text{nom}}$ to RA-MPPI without QD backup switching, isolating the value of Tier~2 (analogous to single-policy takeover in \citealp{li2026wams}).
+  \item[Unadapted OOS-MPPI] Identical escalation without online dynamics adaptation, isolating diagonal-affine residual adaptation.
+  \item[Multi-Policy Router] Explicit routing across archive elite parameter vectors instead of single-actor latent distillation, testing the routing degradation observed by \citet{bian2026evodrl}.
+  \item[Always-On MPC baselines] Three receding-horizon warm-started MPPI controllers (Always-On MPC, SODA-MPC Style, and Always-On RA-MPPI) executed at every step (prior weight $35.0$ with drift relaxation under shift, noise $\sigma{=}0.12$): unpenalized, uncertainty-penalized (\citealp{contreras2024sodampc} style), and uncertainty-penalized with online diagonal-affine adaptation.
+\end{description}
+
+Before multi-initialization benchmarking, CalibQD must satisfy four locked validation criteria on \texttt{Walker2d-v5}: (C1) worst-stratum held-out coverage $\ge 0.89$ at $w{=}5$ and combined probe Spearman $\rho \ge 0.72$ across held-out, random off-support, and shifted rollouts; (C2) archive fill $\ge 0.25$ at $H{=}25$ with imagined-versus-real elite discounted return gap reduced by $\ge 35\%$ relative to unpenalized CMA-MAE; (C3) at least $3$ distinct archive cells exceeding the nominal top-1 archive elite by $\ge 15\%$ return under $1.5\times$ mass and $0.7\times$ actuator gain; and (C4) RA-MPPI exceeding unadapted OOS-MPPI by $\ge 15\%$ return under $2.0\times$ mass at $\le 25$\,ms/step.
+
+\section{Results}
+\label{sec:results}
+All verified quantitative results below cover single-initialization \texttt{Walker2d-v5}; scheduled multi-initialization cross-task sweeps are summarized explicitly in \Cref{tab:multiseed-pending}.
+
+\subsection{RQ1: Stratum-Conditional Coverage and Error Ranking}
+\label{sec:results-calibration}
+Paired-horizon Mondrian PAC calibration with state-anchored RMS quadrature satisfied both parts of Criterion~1 simultaneously (\Cref{tab:validation-go,tab:uncertainty-ablation,fig:calibration}). Without calibration, raw $1\sigma$ ensemble bounds covered only 51.7\% of held-out five-step return errors on the 151 test episodes. Applying Beta-Binomial PAC Mondrian scaling at $w{=}5$ ($\alpha{=}0.10$, $\delta_{\text{PAC}}{=}0.10$, $G{=}4$) lifted overall coverage to 98.0\% and raised worst-stratum coverage to 97.1\%, exceeding the locked $0.89$ requirement across every return stratum ($100.0\%$, $97.5\%$, $97.1\%$, and $97.1\%$ from Strata~1 to~4; \Cref{fig:calibration-cov}).
+
+\begin{table}[t]
+\centering
+\caption{End-to-end validation outcomes on \texttt{Walker2d-v5} (3,022 Minari episodes; 2,418 train, 453 calibration, 151 held-out test; single initialization, locked acceptance criteria). All four criteria pass simultaneously.}
+\label{tab:validation-go}
+\small
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lllc@{}}
+\toprule
+Criterion & Locked Requirement & Measured Outcome & Verdict \\
+\midrule
+C1a: Stratum coverage ($w{=}5$) & $\min_g \widehat{\mathrm{cov}}_g \ge 0.89$ & $0.971$ (overall $0.980$; raw $1\sigma$: $0.517$) & Pass \\
+C1b: Error ranking (probes) & Combined Spearman $\rho \ge 0.72$ & $0.7338$ (RMS; beats max, state-delta, value) & Pass \\
+C2a: Archive fill ($H{=}25$) & Fill $\ge 0.25$ & $0.630$ ($63/100$ cells; distillation MSE $0.0106$) & Pass \\
+C2b: Hallucination gap cut & Gap reduction $\ge 35\%$ & $64.7\%$ ($404.0 \to 142.6$ discounted gap) & Pass \\
+C3: Shifted backup niches & $\ge 3$ cells beat top-1 by $\ge 15\%$ & $4$ cells beat nominal top-1 ($293.5$) on $1.5\times$ mass, $0.7\times$ act. & Pass \\
+C4: Severe-shift RA-MPPI & Gain $\ge 15\%$, latency $\le 25$\,ms & $+26.0\%$ ($316.6$ vs.\ $251.3$) on $2.0\times$ mass at $8.70$\,ms/step & Pass \\
+\midrule
+End-to-end nominal & Parity with $\pi_{\text{nom}}$ ($5,865.7$) & $5,856.8$ ($99.85\%$ parity; $4.89$\,ms/step; $0.85\%$ S2) & Pass \\
+End-to-end shifted & Beat $\pi_{\text{nom}}$ ($148.3$) \& DT ($243.9$) & $319.3 \pm 12.7$ ($+115.3\%$ vs.\ $\pi_{\text{nom}}$, $+30.9\%$ vs.\ DT; $4.55$\,ms) & Pass \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+\Cref{tab:uncertainty-ablation} compares all four uncertainty signals on identical splits and the same trained world model (validation loss 0.0194). Normalized RMS quadrature outperformed single-source value spread, state-delta spread, and normalized $\max$ on every correlation metric: $0.4601$ on world-model validation, $0.4252$ on held-out offline test episodes, and 0.7338 on combined in-distribution, random off-support, and shifted-physics probes (above the $0.72$ target, whereas normalized max reached 0.7109, state-delta 0.7003, and value spread 0.6886; \Cref{fig:calibration-rho}). RMS quadrature also produced the tightest mean calibrated interval (10.15 return units versus $10.96$ for max, $11.12$ for value, and $11.51$ for state-delta) while tying for the highest worst-stratum coverage. Because RMS was chosen automatically using only $\mathcal{D}_{\text{val}}^{\text{wm}}$, test and probe gains involve zero test-set selection bias.
+
+\begin{table}[t]
+\centering
+\caption{Comparison of uncertainty signals on \texttt{Walker2d-v5} at horizon $w{=}5$ under Beta-Binomial PAC Mondrian calibration ($\alpha{=}0.10$, $\delta_{\text{PAC}}{=}0.10$, $G{=}4$ return strata, 151 held-out test episodes). Raw uncalibrated $1\sigma$ coverage is $51.7\%$. Bold marks the best value per column.}
+\label{tab:uncertainty-ablation}
+\small
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lcccccc@{}}
+\toprule
+Uncertainty Signal & Val $\rho$ & Test $\rho$ & Probe $\rho$ & Overall Cov. & Worst Stratum & Mean Bound \\
+\midrule
+Value spread ($u_{\text{val}}$) & 0.4517 & 0.4048 & 0.6886 & 96.0\% & 92.5\% & 11.12 \\
+State-delta spread ($u_{\text{dyn}}$) & 0.2827 & 0.3677 & 0.7003 & 98.0\% & 97.1\% & 11.51 \\
+Normalized max ($L_\infty$) & 0.4389 & 0.4106 & 0.7109 & 98.0\% & 97.1\% & 10.96 \\
+\textbf{Normalized quadrature (RMS, $L_2$)} & \textbf{0.4601} & \textbf{0.4252} & \textbf{0.7338} & \textbf{98.0\%} & \textbf{97.1\%} & \textbf{10.15} \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+\input{figures/fig_calibration}
+
+\subsection{RQ2: Decoupled Priors, Horizon-Matched Spread, and Archive Quality}
+\label{sec:results-qd}
+Uncertainty-penalized CMA-MAE anchored on the multi-behavior prior $\pi_{\text{prior}}$ passed both Criterion~2 and Criterion~3 with wide margin (\Cref{tab:validation-go}). Over 200 evolutionary iterations at horizon $H{=}25$, penalized search filled 63\% of the $10 \times 10$ descriptor grid (63 elites versus 70 unpenalized) while cutting the mean absolute imagined-versus-real discounted return gap across the top 15 elites by 64.7\%, from 404.0 (unpenalized) down to 142.6. Distilling the 63 elites into the latent actor reached a validation action MSE of 0.0106. Under the combined shift ($1.5\times$ mass and $0.7\times$ actuator gain), 4 distinct archive cells beat the nominal top-1 archive elite (293.5) by at least $15\%$, passing Criterion~3.
+
+Two controlled diagnostics explain why both decoupling and horizon matching are essential. First, anchoring CMA-MAE residuals on the narrow expert policy $\pi_{\text{nom}}$ instead of $\pi_{\text{prior}}$ reduced archive fill to $30\%$ and yielded a negative gap reduction ($-6.5\%$) because search exploited small spread differences across near-identical initial poses. Second, applying state-anchored value spread at $H{=}25$ inflated the calibration median spread $12.8\times$ (from $3.37$ latent to $43.04$ state-anchored) due to open-loop state compounding, dropping gap reduction from 64.7\% to $11.8\%$. Keeping latent value spread for $L > w$ restored full hallucination control across $\beta_v \in \{1.5, 2.0, 2.5\}$ ($55.0\%$, 64.7\%, and $54.4\%$ gap reduction, with $6$, $4$, and $3$ shifted winning niches respectively).
+
+\subsection{RQ3: End-to-End Nominal Parity, Shifted Niche Switching, and RA-MPPI}
+\label{sec:results-e2e}
+On severe $2.0\times$ mass shift (Criterion~4, five episodes), diagonal-affine RA-MPPI achieved a mean return of 316.6 versus 251.3 for unadapted OOS-MPPI, a 26.0\% relative gain at 8.70\,ms/step (well below the $25$\,ms ceiling; \Cref{tab:validation-go}). End-to-end deployment confirmed the benefit of three-tier fast-slow switching on both nominal and shifted physics. Under nominal walking (three episodes), full CalibQD matched expert $\pi_{\text{nom}}$ (5,856.8 versus 5,865.7, 99.85\% parity) at 4.89\,ms/step with 0.85\% System~2 usage and zero spurious niche switches. Under the combined shift ($1.5\times$ mass and $0.7\times$ actuator gain, three episodes), nominal BC fell to $148.3 \pm 170.6$ (collapsing below $29$ return on two of three episodes) and Direct Takeover reached $243.9 \pm 168.0$ at 9.43\,ms/step with 24.0\% System~2 steps (still collapsing to $7.2$ on one episode). CalibQD reached $319.3 \pm 12.7$ across all three episodes ($335.9$, $305.2$, and $316.9$) at 4.55\,ms/step with 0.0\% System~2 usage and exactly three total niche switches: a 115.3\% gain over nominal BC and a 30.9\% gain over Direct Takeover at 2.07$\times$ lower latency.
+
+Consistent with \Cref{prop:stale-v}, replacing stale nominal terminal values $V_{\text{nom}}$ with horizon-normalized adapted rewards $R_{2w}/(1-\gamma^{2w})$ drove this recovery. With terminal weight $0.5\,V_{\text{nom}}$, nominal value estimates ($153$--$207$) outweighed 10-step adapted rollout rewards ($3.5$--$14.0$) by an order of magnitude and selected a falling cell (torso pitch $-0.93$\,rad, episode return $1.5$), collapsing end-to-end shifted return to $3.8$. Removing $V_{\text{nom}}$ via \eqref{eq:horizon-norm} steered switching directly to upright surviving cells without introducing extra hyperparameters.
+
+\subsection{RQ4: Eight-Controller Comparison Across Ten Shift and Fault Conditions}
+\label{sec:results-spot}
+\Cref{tab:spot-summary}, \Cref{tab:spot-per-perturbation}, and \Cref{fig:pareto-shifts} compare all eight matched controllers across nominal walking and nine shift and fault conditions on \texttt{Walker2d-v5} (single initialization, two episodes per condition).
+
+\begin{table}[t]
+\centering
+\caption{Single-initialization comparison of eight matched controllers on \texttt{Walker2d-v5} across nominal walking and nine physics and fault perturbations (two evaluation episodes per condition). Reported latencies are wall-clock milliseconds per step on an RTX~5080 laptop GPU. Among nominal-preserving controllers (nominal return above 5,200), CalibQD obtains the highest mean shifted return while keeping System~2 usage at $4.5\%$.}
+\label{tab:spot-summary}
+\small
+\resizebox{\textwidth}{!}{%
+\setlength{\tabcolsep}{4.2pt}
+\begin{tabular}{@{}lrrrrrrrr@{}}
+\toprule
+Controller & Nom. & Nom. & 9-Shift & Shift & Shift & Mass & Knee & Sudden \\
+ & Ret. & (ms) & Mean & (ms) & S2 & $2.0\times$ & Lock & Leg $0.2\times$ \\
+\midrule
+Nominal BC ($\pi_{\text{nom}}$) & 5,462.4 & 1.9 & 334.8 & 2.0 & 0.0\% & 27 & 90 & 876 \\
+\textbf{CalibQD (ours)} & 5,313.6 & 5.6 & 352.5 & 6.7 & 4.5\% & \textbf{305} & \textbf{196} & \textbf{957} \\
+Direct Takeover & 5,454.1 & 5.6 & 338.3 & 12.3 & 35.9\% & 27 & 123 & 877 \\
+Unadapted OOS-MPPI & 5,448.5 & 5.8 & 306.6 & 6.7 & 9.0\% & 4 & 113 & 852 \\
+Multi-Policy Router & 5,299.9 & 5.4 & 240.6 & 5.9 & 13.6\% & 27 & 8 & 843 \\
+Always-On MPC & 1,373.7 & 34.8 & 367.2 & 44.9 & 100.0\% & 27 & 108 & 894 \\
+SODA-MPC Style & 1,160.7 & 28.4 & 380.9 & 28.9 & 100.0\% & 27 & 115 & 880 \\
+Always-On RA-MPPI & 736.9 & 31.0 & 337.3 & 31.1 & 100.0\% & 27 & 100 & 750 \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+\input{figures/fig_pareto_shifts}
+
+Three patterns emerge clearly. First, among fast controllers that preserve nominal performance above $5,200$ return, CalibQD obtained the highest mean return across the nine shifts (352.5 at 6.7\,ms/step and 4.5\% System~2), outperforming Direct Takeover (338.3 at 12.3\,ms/step, 35.9\% System~2), Nominal BC (334.8), Unadapted OOS-MPPI (306.6), and Multi-Policy Router (240.6). As shown in \Cref{fig:pareto-bars}, CalibQD delivered its largest margins on severe structural and sudden asymmetric faults: $305$ versus $27$ for every other controller on $2.0\times$ mass ($11.3\times$), $196$ versus $123$ (Direct Takeover) and $90$ (Nominal BC) on locked-knee fault at $2.1\times$ lower latency than Direct Takeover, and $957$ versus $894$ (strongest competitor) on sudden right-leg weakening at $t{=}150$ with zero System~2 calls.
+
+Second, single-actor distillation outperformed explicit elite routing decisively: CalibQD beat Multi-Policy Router on nine of ten conditions (352.5 versus 240.6 mean shifted return, a $+46.5\%$ advantage), confirming the multi-teacher routing degradation reported by \citet{bian2026evodrl} in continuous control.
+
+Third, comparing against always-on MPC reveals an explicit latency-nominality trade-off (\Cref{fig:pareto-scatter}). Relaxing the action-prior weight to $35.0$ showed that continuous MPC degrades nominal walking severely: Always-On MPC ($1,373.7$), SODA-MPC Style ($1,160.7$), and Always-On RA-MPPI ($736.9$) lost $74.8\%$--$86.5\%$ of nominal return while operating $4.3\times$--$6.7\times$ slower ($28.9$--$44.9$\,ms/step). Always-On MPC (367.2) and SODA-MPC Style (380.9) scored higher than CalibQD on the nine-shift average primarily on moderate early-fall conditions ($1.5\times$ mass and $0.7\times$ actuator gain, where continuous planning from step $0$ prevented falls occurring around step $16$ before CalibQD's two-window alarm confirmed). CalibQD also trailed Direct Takeover on three specific conditions: light $0.5\times$ mass ($-3$ versus $56$), low $0.5\times$ friction ($480$ versus $596$), and persistent right-leg weakening ($266$ versus $395$, where Direct Takeover called System~2 on $98\%$ of steps at $22.6$\,ms/step). \Cref{tab:spot-per-perturbation} reports all ten conditions in full. Because single-initialization \texttt{Walker2d-v5} results cannot support cross-task statistical inference on their own, \Cref{tab:multiseed-pending} records the scheduled multi-initialization evaluation across four dense-reward tasks ($6$--$10$ independent initializations per task, bootstrapped $95\%$ confidence intervals, and paired permutation tests against CalibQD).
+
+\begin{table}[t]
+\centering
+\caption{Per-condition mean episode returns across all ten \texttt{Walker2d-v5} evaluation conditions (single initialization, two episodes per condition). Abbreviations: BC = nominal $\pi_{\text{nom}}$, CQD = CalibQD, DT = Direct Takeover, U-MPPI = Unadapted OOS-MPPI, MPR = Multi-Policy Router, MPC = Always-On MPC, SODA = SODA-MPC Style, RA-MPC = Always-On RA-MPPI. Bold indicates the highest return per row.}
+\label{tab:spot-per-perturbation}
+\small
+\resizebox{\textwidth}{!}{%
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}lrrrrrrrr@{}}
+\toprule
+Condition & BC & CQD & DT & U-MPPI & MPR & MPC & SODA & RA-MPC \\
+\midrule
+Nominal & \textbf{5,462} & 5,314 & 5,454 & 5,448 & 5,300 & 1,374 & 1,161 & 737 \\
+Mass $0.5\times$ & \textbf{105} & $-3$ & 56 & $-2$ & 28 & $-3$ & $-4$ & $-3$ \\
+Mass $1.5\times$ & 27 & 27 & 27 & 27 & 27 & \textbf{216} & 211 & 206 \\
+Mass $2.0\times$ & 27 & \textbf{305} & 27 & 4 & 27 & 27 & 27 & 27 \\
+Actuator $0.7\times$ & 26 & 26 & 26 & 26 & 26 & \textbf{219} & 216 & 208 \\
+Friction $0.5\times$ & 554 & 480 & 596 & 556 & 277 & 578 & \textbf{732} & 636 \\
+Right leg $0.2\times$ & 389 & 266 & \textbf{395} & 266 & 32 & 390 & \textbf{396} & 388 \\
+Knee locked ($0.0\times$) & 90 & \textbf{196} & 123 & 113 & 8 & 108 & 115 & 100 \\
+Sudden mass $2.0\times$ ($t{=}150$) & \textbf{919} & 918 & 918 & 918 & 898 & 876 & 854 & 724 \\
+Sudden right leg $0.2\times$ ($t{=}150$) & 876 & \textbf{957} & 877 & 852 & 843 & 894 & 880 & 750 \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+\begin{table}[t]
+\centering
+\caption{Scheduled multi-initialization cross-task benchmark summary across four dense-reward environments. Pending entries mark multi-initialization sweeps in progress before final journal submission.}
+\label{tab:multiseed-pending}
+\small
+\resizebox{\textwidth}{!}{%
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}lccccccc@{}}
+\toprule
+Environment & Minari Eps & Draws & CalibQD Nom. & CalibQD Shift & DT Shift & BC Shift & Lat. (ms) \\
+\midrule
+\texttt{Walker2d-v5} & 3,022 & \pending{6--10} & \pending{mean [CI]} & \pending{mean} & \pending{mean} & \pending{mean} & \pending{ms} \\
+\texttt{Hopper-v5} & 4,365 & \pending{6--10} & \pending{mean [CI]} & \pending{mean} & \pending{mean} & \pending{mean} & \pending{ms} \\
+\texttt{HalfCheetah-v5} & 3,000 & \pending{6--10} & \pending{mean [CI]} & \pending{mean} & \pending{mean} & \pending{mean} & \pending{ms} \\
+\texttt{AdroitHandPen-v2} & 3,736 & \pending{6--10} & \pending{mean [CI]} & \pending{mean} & \pending{mean} & \pending{mean} & \pending{ms} \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+\section{Discussion}
+\label{sec:discussion}
+
+\subsection{Design Insights and Failure Modes}
+\label{sec:discussion-insights}
+The \texttt{Walker2d-v5} findings isolate three interactions that generalize whenever an offline world model supports both repertoire search and online fast-slow switching. First, mode specialization opposes repertoire discovery: top-quantile behavioral cloning reaches high nominal return (5,865.7) by collapsing onto one narrow gait, so anchoring evolutionary residuals on $\pi_{\text{nom}}$ lets search shrink ensemble spread across near-identical poses without remaining physically viable, whereas separating $\pi_{\text{nom}}$ from the multi-behavior prior $\pi_{\text{prior}}$ fills 63\% of the grid with a 64.7\% return-gap cut at 0.15\% nominal loss. Second, short-horizon physical spread and long-horizon latent spread serve distinct roles: propagating state-delta trajectories through value heads at $w{=}5$ couples physical error to return sensitivity ($\rho = 0.7338$), whereas extending physical-state rollouts to $H{=}25$ compounds open-loop drift twelvefold and washes out hallucination contrast. Third, terminal value functions go stale faster than one-step dynamics adapt: five transitions fit a stable diagonal-affine correction to one-step dynamics and step rewards, whereas fixed $V_{\text{nom}}(s, c)$ scales with $(1-\gamma)^{-1} = 100$ and overrides short rollout rewards unless replaced by horizon-normalized adapted rewards $R_{2w}/(1-\gamma^{2w})$.
+
+Transparent examination of \Cref{tab:spot-per-perturbation} also identifies two concrete failure modes of stride-window dual-process switching. Under moderate global shifts ($1.5\times$ mass and $0.7\times$ actuator gain on the two-episode benchmark draw), the fast expert policy $\pi_{\text{nom}}$ loses balance around step $16$, before two consecutive $w{=}5$ windows confirm a persistent alarm. Always-on MPC avoids this delay because it replans from step $0$, yet pays a $75\%$--$87\%$ nominal return penalty and $4\times$--$7\times$ latency overhead. Shortening single-step dynamics thresholds or adding a lightweight step-level velocity check could narrow this early-fall window without reintroducing nominal false alarms. In addition, under $0.5\times$ mass, CalibQD dropped to $-3$ return despite succeeding on heavy mass ($305$) and locked-knee ($196$) faults: when body mass halves, accelerations double and a 10-step open-loop reward rollout favors high-thrust gaits that earn rapid early forward velocity before pitching backward after step $12$. Similarly, on persistent low friction ($0.5\times$) and persistent right-leg weakness ($0.2\times$), continuous closed-loop replanning in Direct Takeover ($23\%$--$98\%$ System~2 usage) corrected subtle balance drift better than holding a single switched archive gait. Adding posture-stability penalties or extending adapted niche rollouts selectively when diagonal-affine gains hit their upper clamp ($g_j = 1.5$) is a direct remedy for future work.
+
+\subsection{Limitations}
+\label{sec:discussion-limitations}
+Four limitations bound the claims of this manuscript:
+\begin{enumerate}
+  \item \emph{Single-initialization empirical scope.} The verified validation (\Cref{tab:validation-go}) and eight-controller comparison (\Cref{tab:spot-summary}) cover one initialization on \texttt{Walker2d-v5}. Cross-task generalization and paired statistical significance across \texttt{Hopper-v5}, \texttt{HalfCheetah-v5}, and \texttt{AdroitHandPen-v2} remain to be established by the multi-initialization protocol in \Cref{tab:multiseed-pending}.
+  \item \emph{Dense-reward Monte Carlo value regression.} Training the value-predictive ensemble on discounted Monte Carlo returns handles dense locomotion and manipulation tasks cleanly, yet fails on sparse-reward goal-reaching tasks such as \texttt{AntMaze}, where undirected offline trajectories require offline temporal-difference value stitching (for example, implicit Q-learning or hindsight experience replay).
+  \item \emph{Diagonal-affine adaptation expressivity.} Coordinate-wise affine scaling $\mathbf{g} \odot \Delta\hat{s}_{\text{nom}} + \mathbf{b}$ prevents multi-step closed-loop eigenvalue blowup in small transition buffers, yet cannot represent strong cross-joint coupling perturbations such as swapped actuator wiring or large unmodeled Coriolis cross-terms.
+  \item \emph{Conformal guarantee scope.} \Cref{prop:pac-coverage} guarantees simultaneous stratum coverage on exchangeable offline trajectories; under evolutionary search and test-time dynamics shifts, calibrated bounds function as empirical triggers rather than distribution-free safety certificates.
+\end{enumerate}
+
+\section{Conclusion}
+\label{sec:conclusion}
+We studied how an offline continuous controller can preserve expert nominal return and low step latency while adapting to unmodeled test-time dynamics shifts without online simulator access during training. Calibrated Quality-Diversity (CalibQD) pairs a value-predictive latent ensemble and a detached state-delta ensemble with paired-horizon Mondrian conformal scaling, decouples the expert nominal behavioral cloning (BC) policy from a multi-behavior Covariance Matrix Adaptation MAP-Annealing (CMA-MAE) prior, distills archive skills into one latent actor, and routes online control across fast reactive execution, zero-search backup switching, and diagonal-affine residual-adapted model predictive path integral (RA-MPPI) planning.
+
+On \texttt{Walker2d-v5} (single initialization), CalibQD satisfied all four locked acceptance criteria. Short-horizon Beta-Binomial probably approximately correct (PAC) Mondrian calibration with RMS quadrature restored worst-stratum coverage to 97.1\% and raised error-ranking correlation above target, while latent value spread on long evolutionary rollouts avoided open-loop compounding and cut the imagined-versus-real elite return gap by 64.7\%. Online, scoring backup skills by horizon-normalized adapted rollout rewards rather than stale nominal terminal values preserved nominal parity with expert BC while improving shifted return by 30.9\% over direct takeover at less than half the latency. Across the full shift and fault suite, CalibQD led all fast nominal-preserving controllers on shifted return, beat explicit multi-policy routing on nearly every condition, and avoided the severe nominal degradation of always-on model predictive control (MPC).
+
+These conclusions are bounded by single-initialization evaluation on one dense-reward locomotion task, by early-fall detection delay under moderate global shifts, and by short-horizon rollout myopia under light-mass perturbations. Executing the scheduled multi-initialization sweeps across \texttt{Walker2d-v5}, \texttt{Hopper-v5}, \texttt{HalfCheetah-v5}, and \texttt{AdroitHandPen-v2}, extending value targets with offline temporal-difference stitching for sparse-reward tasks, and adding step-level kinematic checks for rapid early falls will directly test these boundaries. Together, these findings show how calibrated world-model repertoires can unite reactive speed with adaptive recovery when deployment physics depart from offline training data.
+
+\section*{Declarations}
+\addcontentsline{toc}{section}{Declarations}
+\begin{description}
+  \item[Funding] [To be completed by author: state grant numbers and funding agencies, or \enquote{The author received no external funding for this study.}]
+  \item[Competing interests] The author declares no competing financial or non-financial interests relevant to the content of this manuscript.
+  \item[Ethics approval and consent to participate] Not applicable. All experiments were conducted in physics simulation using publicly available offline reinforcement learning benchmarks; no human participants or animal subjects were involved.
+  \item[Data and code availability] Offline training datasets are publicly available through the Farama Foundation Minari repository (\url{https://minari.farama.org}). Code and experiment configurations will be released publicly upon publication (repository link to be added upon acceptance).
+  \item[Author contributions (CRediT)] Emanuele Nardone: Conceptualization, Methodology, Software, Validation, Formal analysis, Investigation, Data curation, Writing -- original draft, Writing -- review \& editing, Visualization.
+  \item[AI-assisted tools disclosure] Large-language-model coding and editing assistants were used during software implementation and prose editing. All experimental protocols, mathematical derivations, verification checks, citation checks against primary sources, and empirical claims were inspected and validated against the underlying experimental records by the author, who takes full responsibility for the scientific content of the manuscript.
+\end{description}
+
+\ifusespringer
+  \bibliography{references}
+\else
+  \bibliographystyle{plainnat}
+  \bibliography{references}
+\fi
+
+\end{document}

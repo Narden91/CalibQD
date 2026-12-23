@@ -54,11 +54,87 @@ class PolicySpec:
         )
 
 
+def _unpack_policy_params(
+    params: Tensor,
+    spec: PolicySpec,
+) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+    p_count = params.shape[0]
+    d_z, d_h, d_a = spec.latent_dim, spec.hidden_dim, spec.action_dim
+    w1_end = d_z * d_h
+    b1_end = w1_end + d_h
+    w2_end = b1_end + d_h * d_a
+    w1 = params[:, :w1_end].reshape(p_count, d_z, d_h)
+    b1 = params[:, w1_end:b1_end].unsqueeze(1)
+    w2 = params[:, b1_end:w2_end].reshape(p_count, d_h, d_a)
+    b2 = params[:, w2_end:].unsqueeze(1)
+    return w1, b1, w2, b2
+
+
+def _resolve_base_policy_meta(
+    base_policy: nn.Module | None,
+) -> tuple[torch.device | None, torch.dtype | None, bool]:
+    if base_policy is None:
+        return None, None, False
+    bp_param = next(base_policy.parameters(), None)
+    if bp_param is None:
+        bp_param = next(base_policy.buffers(), None)
+    bp_dev = None if bp_param is None else bp_param.device
+    bp_dt = None if bp_param is None else bp_param.dtype
+    uses_raw = bool(getattr(base_policy, "uses_raw_state", False))
+    return bp_dev, bp_dt, uses_raw
+
+
+def _eval_unpacked_policy_actions(
+    w1: Tensor,
+    b1: Tensor,
+    w2: Tensor,
+    b2: Tensor,
+    z: Tensor,
+    spec: PolicySpec,
+    base_policy: nn.Module | None,
+    bp_dev: torch.device | None,
+    bp_dt: torch.dtype | None,
+    uses_raw_state: bool,
+    states: Tensor | None,
+) -> Tensor:
+    p_count, b_count, d_z = z.shape
+    d_a = spec.action_dim
+    hidden = torch.tanh(torch.bmm(z, w1) + b1)
+    delta = torch.tanh(torch.bmm(hidden, w2) + b2)
+    if base_policy is not None:
+        z_flat = z.reshape(-1, d_z)
+        z_arg = (
+            z_flat.to(device=bp_dev, dtype=bp_dt)
+            if bp_dev is not None and (bp_dev != z.device or bp_dt != z.dtype)
+            else z_flat
+        )
+        if states is not None and uses_raw_state:
+            s_flat = states.reshape(-1, states.shape[-1])
+            s_arg = (
+                s_flat.to(device=bp_dev, dtype=bp_dt)
+                if bp_dev is not None and (bp_dev != s_flat.device or bp_dt != s_flat.dtype)
+                else s_flat
+            )
+            base_act = base_policy(z_arg, state=s_arg)
+        else:
+            base_act = base_policy(z_arg)
+        if base_act.device != z.device or base_act.dtype != z.dtype:
+            base_act = base_act.to(device=z.device, dtype=z.dtype)
+        base_act = base_act.reshape(p_count, b_count, d_a)
+        return torch.clamp(
+            base_act + delta * (spec.residual_scale * spec.action_scale),
+            -spec.action_scale,
+            spec.action_scale,
+        )
+    return delta * spec.action_scale
+
+
 def batched_policy_actions(
     params: Tensor,
     latents: Tensor,
     spec: PolicySpec,
     base_policy: nn.Module | None = None,
+    states: Tensor | None = None,
 ) -> Tensor:
     """Evaluate P candidate 2-layer tanh (or BC-residual) policies on [P, B, D_z] or [P, D_z] latents."""
     if params.ndim != 2 or params.shape[1] != spec.param_dim:
@@ -83,6 +159,21 @@ def batched_policy_actions(
     else:
         raise ValueError(f"latents must be 2D or 3D; got shape {tuple(latents.shape)}")
 
+    s_flat: Tensor | None = None
+    if states is not None:
+        if squeeze_batch:
+            if states.ndim != 2 or states.shape[0] != p_count:
+                raise ValueError(
+                    f"2D states must have leading dim {p_count}; got {tuple(states.shape)}"
+                )
+            s_flat = states.unsqueeze(1).reshape(-1, states.shape[-1])
+        else:
+            if states.ndim != 3 or states.shape[:2] != (p_count, z.shape[1]):
+                raise ValueError(
+                    f"3D states must have leading shape {(p_count, z.shape[1])}; got {tuple(states.shape)}"
+                )
+            s_flat = states.reshape(-1, states.shape[-1])
+
     p_tensor = params.to(device=z.device, dtype=z.dtype)
     d_z, d_h, d_a = spec.latent_dim, spec.hidden_dim, spec.action_dim
     w1_end = d_z * d_h
@@ -101,12 +192,20 @@ def batched_policy_actions(
         if bp_param is None:
             bp_param = next(base_policy.buffers(), None)
         z_flat = z.reshape(-1, d_z)
-        if bp_param is not None and (bp_param.device != z.device or bp_param.dtype != z.dtype):
-            base_act = base_policy(
-                z_flat.to(device=bp_param.device, dtype=bp_param.dtype)
-            ).to(device=z.device, dtype=z.dtype)
+        z_arg = (
+            z_flat.to(device=bp_param.device, dtype=bp_param.dtype)
+            if bp_param is not None and (bp_param.device != z.device or bp_param.dtype != z.dtype)
+            else z_flat
+        )
+        if s_flat is not None and getattr(base_policy, "uses_raw_state", False):
+            s_arg = (
+                s_flat.to(device=bp_param.device, dtype=bp_param.dtype)
+                if bp_param is not None and (bp_param.device != s_flat.device or bp_param.dtype != s_flat.dtype)
+                else s_flat
+            )
+            base_act = base_policy(z_arg, state=s_arg).to(device=z.device, dtype=z.dtype)
         else:
-            base_act = base_policy(z_flat).to(device=z.device, dtype=z.dtype)
+            base_act = base_policy(z_arg).to(device=z.device, dtype=z.dtype)
         base_act = base_act.reshape(p_count, z.shape[1], d_a)
         actions = torch.clamp(
             base_act + delta * (spec.residual_scale * spec.action_scale),
@@ -123,6 +222,7 @@ def single_policy_action(
     latent: Tensor,
     spec: PolicySpec,
     base_policy: nn.Module | None = None,
+    state: Tensor | None = None,
 ) -> Tensor:
     """Evaluate one flattened policy parameter vector on [D_z] or [B, D_z] latents."""
     if param.numel() != spec.param_dim:
@@ -133,7 +233,10 @@ def single_policy_action(
             f"got {tuple(latent.shape)}"
         )
     p = param.reshape(1, spec.param_dim)
-    return batched_policy_actions(p, latent.unsqueeze(0), spec, base_policy=base_policy).squeeze(0)
+    states_arg = None if state is None else state.unsqueeze(0)
+    return batched_policy_actions(
+        p, latent.unsqueeze(0), spec, base_policy=base_policy, states=states_arg
+    ).squeeze(0)
 
 
 @dataclass(frozen=True)
@@ -343,60 +446,84 @@ class UncertaintyCMAMAE:
         )
 
 
-@torch.no_grad()
-def _rollout_candidates_in_world_model(
-    world_model: ValueEnsemble,
-    solutions: NDArray[Any],
+def _prepare_start_states(
     start_states: Tensor,
-    policy_spec: PolicySpec,
-    horizon: int,
-    descriptor_fn: Callable[[Tensor, Tensor], Tensor],
-    gamma: float | None = None,
-    track_delta_spread: bool = False,
-    require_state_anchor: bool = False,
-    base_policy: nn.Module | None = None,
-) -> tuple[FloatArray, FloatArray, FloatArray, FloatArray, FloatArray | None]:
-    if horizon < 1:
-        raise ValueError("horizon must be >= 1.")
-    anchor = world_model.state_delta_anchor
-    if (track_delta_spread or require_state_anchor) and anchor is None:
-        raise ValueError(
-            "world_model.state_delta_anchor is required for state-space descriptors or state-delta uncertainty."
-        )
-
+    state_dim: int,
+    device: torch.device,
+    dtype: torch.dtype,
+) -> Tensor:
     start_s = start_states.detach()
     if start_s.ndim == 1:
         start_s = start_s.unsqueeze(0)
-    if start_s.ndim != 2 or start_s.shape[0] < 1 or start_s.shape[1] != world_model.state_dim:
+    if start_s.ndim != 2 or start_s.shape[0] < 1 or start_s.shape[1] != state_dim:
         raise ValueError(
-            f"start_states must have shape [B, {world_model.state_dim}] with B >= 1; got {tuple(start_s.shape)}"
+            f"start_states must have shape [B, {state_dim}] with B >= 1; got {tuple(start_s.shape)}"
         )
+    return start_s.to(device=device, dtype=dtype)
 
-    wm_param = next(world_model.parameters())
-    device, dtype = wm_param.device, wm_param.dtype
-    start_s = start_s.to(device=device, dtype=dtype)
-    params = torch.as_tensor(solutions, device=device, dtype=dtype)
-    if params.ndim != 2 or params.shape[0] < 1 or params.shape[1] != policy_spec.param_dim:
-        raise ValueError(
-            f"solutions must have shape [P, {policy_spec.param_dim}] with P >= 1; got {tuple(params.shape)}"
-        )
 
+def _unpack_rollout_np(
+    packed_np: FloatArray,
+    desc_dim: int,
+    track_delta_spread: bool,
+) -> tuple[FloatArray, FloatArray, FloatArray, FloatArray, FloatArray | None]:
+    j_hat = np.ascontiguousarray(packed_np[:, 0])
+    val_spread = np.ascontiguousarray(packed_np[:, 1])
+    b_end = 2 + desc_dim
+    sb_end = b_end + desc_dim
+    b_hat = np.ascontiguousarray(packed_np[:, 2:b_end])
+    sigma_b = np.ascontiguousarray(packed_np[:, b_end:sb_end])
+    dyn_spread = np.ascontiguousarray(packed_np[:, sb_end]) if track_delta_spread else None
+    return j_hat, b_hat, val_spread, sigma_b, dyn_spread
+
+
+@torch.no_grad()
+def _rollout_candidates_packed(
+    world_model: ValueEnsemble,
+    params: Tensor,
+    start_s: Tensor,
+    z_start: Tensor,
+    policy_spec: PolicySpec,
+    horizon: int,
+    descriptor_fn: Callable[[Tensor, Tensor], Tensor],
+    discount: float,
+    track_delta_spread: bool,
+    base_policy: nn.Module | None,
+    track_value_spread: bool,
+    split_b: int | None = None,
+    bp_dev: torch.device | None = None,
+    bp_dt: torch.dtype | None = None,
+    uses_raw_state: bool = False,
+) -> Tensor:
+    anchor = world_model.state_delta_anchor
     p_count = params.shape[0]
     b_count = start_s.shape[0]
     k = world_model.config.ensemble_size
     d_z = world_model.config.latent_dim
     d_a = world_model.action_dim
-    discount = world_model.config.gamma if gamma is None else gamma
+    device, dtype = params.device, params.dtype
+
+    w1, b1, w2, b2 = _unpack_policy_params(params, policy_spec)
 
     # 1. Generate each candidate's canonical H-step action sequence in head-0 latent space so
     # all K ensemble heads evaluate the exact same action sequence (matching calibrator.fit_horizon).
-    z_pol = world_model.encode(start_s, detach=True).unsqueeze(0).expand(p_count, b_count, d_z).clone()
-    z_cur = world_model.encode_k(start_s, detach=True).unsqueeze(1).expand(k, p_count, b_count, d_z).clone()
+    z_pol = z_start.unsqueeze(0).expand(p_count, b_count, d_z)
+    z_cur = z_start.view(1, 1, b_count, d_z).expand(k, p_count, b_count, d_z)
     returns = torch.zeros((k, p_count, b_count), device=device, dtype=dtype)
 
     cur_states = (
-        start_s.unsqueeze(0).expand(k, p_count, b_count, world_model.state_dim).clone()
+        start_s.view(1, 1, b_count, world_model.state_dim).expand(k, p_count, b_count, world_model.state_dim)
         if anchor is not None
+        else None
+    )
+    state_returns = (
+        torch.zeros((k, p_count, b_count), device=device, dtype=dtype)
+        if (
+            track_value_spread
+            and horizon <= world_model.config.online_window
+            and cur_states is not None
+            and anchor is not None
+        )
         else None
     )
     delta_spread_acc = (
@@ -404,20 +531,32 @@ def _rollout_candidates_in_world_model(
     )
 
     traj_steps: list[Tensor] = [cur_states if cur_states is not None else z_cur]
-    action_steps: list[Tensor] = []
+    action_pb_steps: list[Tensor] = []
     factor = 1.0
 
-    for _ in range(horizon):
-        act_pb = batched_policy_actions(params, z_pol, policy_spec, base_policy=base_policy)
-        z_pol = world_model.step_canonical_latent(z_pol, act_pb)
+    for step in range(horizon):
+        mean_states = (
+            cur_states.mean(dim=0)
+            if (uses_raw_state and cur_states is not None)
+            else None
+        )
+        act_pb = _eval_unpacked_policy_actions(
+            w1, b1, w2, b2, z_pol, policy_spec, base_policy, bp_dev, bp_dt, uses_raw_state, mean_states
+        )
+        if step < horizon - 1:
+            z_pol = world_model.step_canonical_latent(z_pol, act_pb)
+        action_pb_steps.append(act_pb)
         act_k = act_pb.unsqueeze(0).expand(k, p_count, b_count, d_a)
-        action_steps.append(act_k)
 
         za = torch.cat([z_cur, act_k], dim=-1)
-        returns = returns + factor * world_model.predict_rewards_k(z_cur, act_k)
+        rew_k = world_model.reward_heads(za).squeeze(-1) * world_model.reward_std + world_model.reward_mean
+        returns = returns + factor * rew_k
         z_cur = z_cur + world_model.dynamics_heads(za)
 
         if cur_states is not None and anchor is not None:
+            if state_returns is not None:
+                z_state_k = world_model.encode(cur_states, detach=True)
+                state_returns = state_returns + factor * world_model.predict_rewards_k(z_state_k, act_k)
             cur_states = cur_states + anchor.predict_deltas_per_head(cur_states, act_k)
             traj_steps.append(cur_states)
             if track_delta_spread and delta_spread_acc is not None:
@@ -429,13 +568,15 @@ def _rollout_candidates_in_world_model(
         factor *= discount
 
     imagined_traj = torch.stack(traj_steps, dim=3)
-    imagined_actions = torch.stack(action_steps, dim=3)
+    imagined_actions = torch.stack(action_pb_steps, dim=2).unsqueeze(0).expand(k, p_count, b_count, horizon, d_a)
     if anchor is None and getattr(descriptor_fn, "requires_state_space", False):
         raise ValueError(
             "descriptor_fn requires state-space rollouts, but world_model.state_delta_anchor is None."
         )
     try:
-        desc_raw = descriptor_fn(imagined_traj, imagined_actions).to(device=device, dtype=dtype)
+        desc_raw = descriptor_fn(imagined_traj, imagined_actions)
+        if desc_raw.device != device or desc_raw.dtype != dtype:
+            desc_raw = desc_raw.to(device=device, dtype=dtype)
     except (IndexError, RuntimeError) as exc:
         if anchor is None:
             raise ValueError(
@@ -451,8 +592,6 @@ def _rollout_candidates_in_world_model(
                 f"got {tuple(desc_raw.shape)}"
             )
         desc_per_head = desc_raw
-        b_hat = desc_per_head.mean(dim=(0, 2))
-        sigma_b = desc_per_head.std(dim=0, unbiased=False).mean(dim=1)
     elif desc_raw.ndim == 3:
         if desc_raw.shape[:2] != (p_count, b_count):
             raise ValueError(
@@ -460,8 +599,6 @@ def _rollout_candidates_in_world_model(
                 f"got {tuple(desc_raw.shape)}"
             )
         desc_per_head = desc_raw.unsqueeze(0).expand(k, p_count, b_count, -1)
-        b_hat = desc_raw.mean(dim=1)
-        sigma_b = torch.zeros_like(b_hat)
     else:
         raise ValueError(
             f"descriptor_fn must return shape [K, P, B, D_c] or [P, B, D_c]; got {tuple(desc_raw.shape)}"
@@ -473,17 +610,220 @@ def _rollout_candidates_in_world_model(
         )
 
     returns = returns + factor * world_model.predict_values_k(z_cur, desc_per_head)
+    if state_returns is not None and cur_states is not None:
+        # Match ValueEnsemble.rollout_return_stats so QD value spread shares the calibrated state-anchored scale.
+        z_state_end = world_model.encode(cur_states, detach=True)
+        state_returns = state_returns + factor * world_model.predict_values_k(z_state_end, desc_per_head)
+        val_spread_t = state_returns.std(dim=0, unbiased=False)
+    else:
+        val_spread_t = returns.std(dim=0, unbiased=False)
 
-    j_hat_np = returns.mean(dim=(0, 2)).detach().cpu().numpy().astype(np.float64)
-    val_spread_np = returns.std(dim=0, unbiased=False).mean(dim=1).detach().cpu().numpy().astype(np.float64)
-    dyn_spread_np = (
-        (delta_spread_acc / float(horizon)).mean(dim=1).detach().cpu().numpy().astype(np.float64)
-        if track_delta_spread and delta_spread_acc is not None
-        else None
+    def _pack_slice(b_start: int, b_end: int) -> Tensor:
+        j_sl = returns[:, :, b_start:b_end].mean(dim=(0, 2)).unsqueeze(-1)
+        val_sl = val_spread_t[:, b_start:b_end].mean(dim=1).unsqueeze(-1)
+        if desc_raw.ndim == 4:
+            desc_sl = desc_per_head[:, :, b_start:b_end, :]
+            b_sl = desc_sl.mean(dim=(0, 2))
+            sb_sl = desc_sl.std(dim=0, unbiased=False).mean(dim=1)
+        else:
+            desc_sl = desc_raw[:, b_start:b_end, :]
+            b_sl = desc_sl.mean(dim=1)
+            sb_sl = torch.zeros_like(b_sl)
+        parts = [j_sl, val_sl, b_sl, sb_sl]
+        if track_delta_spread and delta_spread_acc is not None:
+            dyn_sl = (delta_spread_acc[:, b_start:b_end] / float(horizon)).mean(dim=1).unsqueeze(-1)
+            parts.append(dyn_sl)
+        return torch.cat(parts, dim=-1)
+
+    if split_b is None:
+        return _pack_slice(0, b_count)
+    return torch.cat([_pack_slice(0, split_b), _pack_slice(split_b, b_count)], dim=-1)
+
+
+class _RolloutGraphRunner:
+    """Local fixed-shape CUDA Graph runner for evolve_repertoire iterations with eager fallback."""
+
+    def __init__(
+        self,
+        world_model: ValueEnsemble,
+        combined_s: Tensor,
+        z_start: Tensor,
+        split_b: int | None,
+        policy_spec: PolicySpec,
+        horizon: int,
+        descriptor_fn: Callable[[Tensor, Tensor], Tensor],
+        discount: float,
+        track_delta_spread: bool,
+        base_policy: nn.Module | None,
+        bp_dev: torch.device | None,
+        bp_dt: torch.dtype | None,
+        uses_raw_state: bool,
+    ) -> None:
+        self.world_model = world_model
+        self.combined_s = combined_s
+        self.z_start = z_start
+        self.split_b = split_b
+        self.policy_spec = policy_spec
+        self.horizon = horizon
+        self.descriptor_fn = descriptor_fn
+        self.discount = discount
+        self.track_delta_spread = track_delta_spread
+        self.base_policy = base_policy
+        self.bp_dev = bp_dev
+        self.bp_dt = bp_dt
+        self.uses_raw_state = uses_raw_state
+        self.device = combined_s.device
+        self.dtype = combined_s.dtype
+        self._graph: torch.cuda.CUDAGraph | None = None
+        self._captured_p: int = -1
+        self._static_params: Tensor | None = None
+        self._static_out: Tensor | None = None
+        self._disabled: bool = not (
+            self.device.type == "cuda"
+            and self.dtype == torch.float32
+            and (bp_dev is None or bp_dev == self.device)
+        )
+
+    def _run_packed(self, params: Tensor) -> Tensor:
+        return _rollout_candidates_packed(
+            world_model=self.world_model,
+            params=params,
+            start_s=self.combined_s,
+            z_start=self.z_start,
+            policy_spec=self.policy_spec,
+            horizon=self.horizon,
+            descriptor_fn=self.descriptor_fn,
+            discount=self.discount,
+            track_delta_spread=self.track_delta_spread,
+            base_policy=self.base_policy,
+            track_value_spread=True,
+            split_b=self.split_b,
+            bp_dev=self.bp_dev,
+            bp_dt=self.bp_dt,
+            uses_raw_state=self.uses_raw_state,
+        )
+
+    def _solutions_to_cpu_tensor(self, solutions: NDArray[Any]) -> Tensor:
+        if self.dtype == torch.float32:
+            arr = np.ascontiguousarray(solutions, dtype=np.float32)
+            return torch.from_numpy(arr)
+        return torch.as_tensor(solutions, dtype=self.dtype)
+
+    @torch.no_grad()
+    def __call__(self, solutions: NDArray[Any]) -> FloatArray:
+        if isinstance(solutions, Tensor):
+            params_src = solutions.detach()
+            if params_src.ndim != 2 or params_src.shape[0] < 1 or params_src.shape[1] != self.policy_spec.param_dim:
+                raise ValueError(
+                    f"solutions must have shape [P, {self.policy_spec.param_dim}] with P >= 1; "
+                    f"got {tuple(params_src.shape)}"
+                )
+            p_count = int(params_src.shape[0])
+            params_for_copy = params_src.to(device=self.device, dtype=self.dtype)
+        else:
+            sol_arr = np.asarray(solutions)
+            if sol_arr.ndim != 2 or sol_arr.shape[0] < 1 or sol_arr.shape[1] != self.policy_spec.param_dim:
+                raise ValueError(
+                    f"solutions must have shape [P, {self.policy_spec.param_dim}] with P >= 1; "
+                    f"got {tuple(sol_arr.shape)}"
+                )
+            p_count = int(sol_arr.shape[0])
+            params_for_copy = self._solutions_to_cpu_tensor(sol_arr)
+
+        if self._disabled:
+            params_dev = params_for_copy.to(device=self.device, dtype=self.dtype)
+            return self._run_packed(params_dev).detach().cpu().numpy().astype(np.float64)
+
+        if self._graph is None:
+            static_params = torch.empty((p_count, self.policy_spec.param_dim), device=self.device, dtype=self.dtype)
+            static_params.copy_(params_for_copy)
+            capture_stream = torch.cuda.Stream(device=self.device)
+            capture_stream.wait_stream(torch.cuda.current_stream(self.device))
+            with torch.cuda.stream(capture_stream):
+                warmup_out = self._run_packed(static_params)
+            try:
+                with torch.cuda.stream(capture_stream):
+                    graph = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(graph, stream=capture_stream):
+                        static_out = self._run_packed(static_params)
+                torch.cuda.current_stream(self.device).wait_stream(capture_stream)
+                self._graph = graph
+                self._captured_p = p_count
+                self._static_params = static_params
+                self._static_out = static_out
+            except RuntimeError:
+                torch.cuda.current_stream(self.device).wait_stream(capture_stream)
+                self._disabled = True
+            return warmup_out.detach().cpu().numpy().astype(np.float64)
+
+        if p_count == self._captured_p and self._static_params is not None and self._static_out is not None:
+            self._static_params.copy_(params_for_copy)
+            self._graph.replay()
+            return self._static_out.detach().cpu().numpy().astype(np.float64)
+
+        params_dev = params_for_copy.to(device=self.device, dtype=self.dtype)
+        return self._run_packed(params_dev).detach().cpu().numpy().astype(np.float64)
+
+
+@torch.no_grad()
+def _rollout_candidates_in_world_model(
+    world_model: ValueEnsemble,
+    solutions: NDArray[Any],
+    start_states: Tensor,
+    policy_spec: PolicySpec,
+    horizon: int,
+    descriptor_fn: Callable[[Tensor, Tensor], Tensor],
+    gamma: float | None = None,
+    track_delta_spread: bool = False,
+    require_state_anchor: bool = False,
+    base_policy: nn.Module | None = None,
+    track_value_spread: bool = True,
+    *,
+    pre_encoded_z: Tensor | None = None,
+) -> tuple[FloatArray, FloatArray, FloatArray, FloatArray, FloatArray | None]:
+    if horizon < 1:
+        raise ValueError("horizon must be >= 1.")
+    anchor = world_model.state_delta_anchor
+    if (track_delta_spread or require_state_anchor) and anchor is None:
+        raise ValueError(
+            "world_model.state_delta_anchor is required for state-space descriptors or state-delta uncertainty."
+        )
+
+    wm_param = next(world_model.parameters())
+    device, dtype = wm_param.device, wm_param.dtype
+    start_s = _prepare_start_states(start_states, world_model.state_dim, device, dtype)
+    params = torch.as_tensor(solutions, device=device, dtype=dtype)
+    if params.ndim != 2 or params.shape[0] < 1 or params.shape[1] != policy_spec.param_dim:
+        raise ValueError(
+            f"solutions must have shape [P, {policy_spec.param_dim}] with P >= 1; got {tuple(params.shape)}"
+        )
+
+    discount = world_model.config.gamma if gamma is None else gamma
+    z_start = (
+        world_model.encode(start_s, detach=True)
+        if pre_encoded_z is None
+        else pre_encoded_z.detach().to(device=device, dtype=dtype)
     )
-    b_hat_np = b_hat.detach().cpu().numpy().astype(np.float64)
-    sigma_b_np = sigma_b.detach().cpu().numpy().astype(np.float64)
-    return j_hat_np, b_hat_np, val_spread_np, sigma_b_np, dyn_spread_np
+    bp_dev, bp_dt, uses_raw_state = _resolve_base_policy_meta(base_policy)
+    packed = _rollout_candidates_packed(
+        world_model=world_model,
+        params=params,
+        start_s=start_s,
+        z_start=z_start,
+        policy_spec=policy_spec,
+        horizon=horizon,
+        descriptor_fn=descriptor_fn,
+        discount=discount,
+        track_delta_spread=track_delta_spread,
+        base_policy=base_policy,
+        track_value_spread=track_value_spread,
+        split_b=None,
+        bp_dev=bp_dev,
+        bp_dt=bp_dt,
+        uses_raw_state=uses_raw_state,
+    )
+    packed_np = packed.detach().cpu().numpy().astype(np.float64)
+    return _unpack_rollout_np(packed_np, world_model.desc_dim, track_delta_spread)
 
 
 @torch.no_grad()
@@ -510,41 +850,21 @@ def evaluate_policies_imagined_return(
         track_delta_spread=False,
         require_state_anchor=require_state_anchor,
         base_policy=base_policy,
+        track_value_spread=False,
     )
     return j_hat_np
 
 
-@torch.no_grad()
-def evaluate_candidates_in_world_model(
-    world_model: ValueEnsemble,
+def _calibrate_rollout_uncertainty(
     calibrator: MondrianEnsembleCalibrator,
-    solutions: NDArray[Any],
-    start_states: Tensor,
-    policy_spec: PolicySpec,
     horizon: int,
-    descriptor_fn: Callable[[Tensor, Tensor], Tensor],
-    uncertainty_source: str = "value",
-    gamma: float | None = None,
-    require_state_anchor: bool = False,
-    base_policy: nn.Module | None = None,
-) -> tuple[FloatArray, FloatArray, FloatArray, FloatArray]:
-    """Vectorized GPU H-step K-head rollout returning (J_hat, b_hat, u_cal_H, sigma_b)."""
-    if uncertainty_source not in {"value", "state_delta", "max"}:
-        raise ValueError("uncertainty_source must be 'value', 'state_delta', or 'max'.")
-
-    j_hat_np, b_hat_np, val_spread_np, sigma_b_np, dyn_spread_np = _rollout_candidates_in_world_model(
-        world_model=world_model,
-        solutions=solutions,
-        start_states=start_states,
-        policy_spec=policy_spec,
-        horizon=horizon,
-        descriptor_fn=descriptor_fn,
-        gamma=gamma,
-        track_delta_spread=uncertainty_source in {"state_delta", "max"},
-        require_state_anchor=require_state_anchor,
-        base_policy=base_policy,
-    )
-
+    uncertainty_source: str,
+    j_hat_np: FloatArray,
+    b_hat_np: FloatArray,
+    val_spread_np: FloatArray,
+    sigma_b_np: FloatArray,
+    dyn_spread_np: FloatArray | None,
+) -> tuple[FloatArray, NDArray[np.bool_]]:
     p_count = j_hat_np.shape[0]
     spread_finite = np.isfinite(val_spread_np)
     if dyn_spread_np is not None:
@@ -566,10 +886,114 @@ def evaluate_candidates_in_world_model(
         u_cal_h[finite_mask] = calibrator.scale(
             horizon, j_hat_np[finite_mask], raw_spread_fin
         )
+    return u_cal_h, finite_mask
+
+
+@torch.no_grad()
+def evaluate_candidates_in_world_model(
+    world_model: ValueEnsemble,
+    calibrator: MondrianEnsembleCalibrator,
+    solutions: NDArray[Any],
+    start_states: Tensor,
+    policy_spec: PolicySpec,
+    horizon: int,
+    descriptor_fn: Callable[[Tensor, Tensor], Tensor],
+    uncertainty_source: str = "value",
+    gamma: float | None = None,
+    require_state_anchor: bool = False,
+    base_policy: nn.Module | None = None,
+    mid_states: Tensor | None = None,
+    mid_weight: float = 0.5,
+    *,
+    _precomputed_states: tuple[Tensor, Tensor, int | None] | None = None,
+    _graph_runner: _RolloutGraphRunner | None = None,
+) -> tuple[FloatArray, FloatArray, FloatArray, FloatArray]:
+    """Vectorized GPU H-step K-head rollout returning (J_hat, b_hat, u_cal_H, sigma_b)."""
+    if uncertainty_source not in {"value", "state_delta", "max", "rms"}:
+        raise ValueError("uncertainty_source must be 'value', 'state_delta', 'max', or 'rms'.")
+    if not math.isfinite(mid_weight) or not (0.0 <= mid_weight <= 1.0):
+        raise ValueError(f"mid_weight must lie in [0, 1]; got {mid_weight}.")
+    if horizon < 1:
+        raise ValueError("horizon must be >= 1.")
+
+    track_delta = uncertainty_source in {"state_delta", "max", "rms"}
+    if (track_delta or require_state_anchor) and world_model.state_delta_anchor is None:
+        raise ValueError(
+            "world_model.state_delta_anchor is required for state-space descriptors or state-delta uncertainty."
+        )
+
+    if _graph_runner is not None:
+        packed_np = _graph_runner(solutions)
+        split_b = _graph_runner.split_b
+    else:
+        wm_param = next(world_model.parameters())
+        device, dtype = wm_param.device, wm_param.dtype
+        params = torch.as_tensor(solutions, device=device, dtype=dtype)
+        if params.ndim != 2 or params.shape[0] < 1 or params.shape[1] != policy_spec.param_dim:
+            raise ValueError(
+                f"solutions must have shape [P, {policy_spec.param_dim}] with P >= 1; got {tuple(params.shape)}"
+            )
+        if _precomputed_states is not None:
+            combined_s, z_start, split_b = _precomputed_states
+        else:
+            start_s0 = _prepare_start_states(start_states, world_model.state_dim, device, dtype)
+            if mid_states is not None:
+                mid_s = _prepare_start_states(mid_states, world_model.state_dim, device, dtype)
+                combined_s = torch.cat([start_s0, mid_s], dim=0)
+                split_b = int(start_s0.shape[0])
+            else:
+                combined_s = start_s0
+                split_b = None
+            z_start = world_model.encode(combined_s, detach=True)
+        discount = world_model.config.gamma if gamma is None else gamma
+        bp_dev, bp_dt, uses_raw_state = _resolve_base_policy_meta(base_policy)
+        packed = _rollout_candidates_packed(
+            world_model=world_model,
+            params=params,
+            start_s=combined_s,
+            z_start=z_start,
+            policy_spec=policy_spec,
+            horizon=horizon,
+            descriptor_fn=descriptor_fn,
+            discount=discount,
+            track_delta_spread=track_delta,
+            base_policy=base_policy,
+            track_value_spread=True,
+            split_b=split_b,
+            bp_dev=bp_dev,
+            bp_dt=bp_dt,
+            uses_raw_state=uses_raw_state,
+        )
+        packed_np = packed.detach().cpu().numpy().astype(np.float64)
+
+    cols_per_half = 2 + 2 * world_model.desc_dim + (1 if track_delta else 0)
+    j_0, b_hat_np, val_spread_0, sigma_b_np, dyn_spread_0 = _unpack_rollout_np(
+        packed_np[:, :cols_per_half], world_model.desc_dim, track_delta
+    )
+    u_0, finite_0 = _calibrate_rollout_uncertainty(
+        calibrator, horizon, uncertainty_source, j_0, b_hat_np, val_spread_0, sigma_b_np, dyn_spread_0
+    )
+
+    if split_b is not None:
+        j_mid, b_mid, val_spread_mid, sigma_b_mid, dyn_spread_mid = _unpack_rollout_np(
+            packed_np[:, cols_per_half:], world_model.desc_dim, track_delta
+        )
+        u_mid, finite_mid = _calibrate_rollout_uncertainty(
+            calibrator, horizon, uncertainty_source, j_mid, b_mid, val_spread_mid, sigma_b_mid, dyn_spread_mid
+        )
+        finite_mask = finite_0 & finite_mid
+        j_hat_np = (1.0 - mid_weight) * j_0 + mid_weight * j_mid
+        u_cal_h = np.maximum(u_0, u_mid)
+    else:
+        finite_mask = finite_0
+        j_hat_np = j_0
+        u_cal_h = u_0
+
     if not np.all(finite_mask):
         j_hat_np = np.where(finite_mask, j_hat_np, -1e9)
         b_hat_np = np.where(finite_mask[:, None], b_hat_np, 0.0)
         sigma_b_np = np.where(finite_mask[:, None], sigma_b_np, 0.0)
+        u_cal_h = np.where(finite_mask, u_cal_h, np.inf)
 
     return j_hat_np, b_hat_np, u_cal_h, sigma_b_np
 
@@ -584,6 +1008,8 @@ def compute_bc_descriptor(
     horizon: int,
     uncertainty_source: str = "value",
     base_policy: nn.Module | None = None,
+    *,
+    _precomputed_states: tuple[Tensor, Tensor, int | None] | None = None,
 ) -> FloatArray:
     """Evaluate theta=0 inside the world model on start_states to obtain descriptor c_bc."""
     zero_param = np.zeros((1, policy_spec.param_dim), dtype=np.float64)
@@ -597,6 +1023,7 @@ def compute_bc_descriptor(
         descriptor_fn=descriptor_fn,
         uncertainty_source=uncertainty_source,
         base_policy=base_policy,
+        _precomputed_states=_precomputed_states,
     )
     c_bc = np.asarray(b_hat[0], dtype=np.float64).reshape(-1)
     if not np.all(np.isfinite(c_bc)):
@@ -617,6 +1044,10 @@ def _estimate_threshold_min(
     uncertainty_source: str,
     require_state_anchor: bool,
     base_policy: nn.Module | None = None,
+    mid_states: Tensor | None = None,
+    mid_weight: float = 0.5,
+    *,
+    _precomputed_states: tuple[Tensor, Tensor, int | None] | None = None,
 ) -> float:
     """Derive scale-matched CMA-MAE threshold_min from the initial candidate LCB distribution."""
     probe_rng = np.random.default_rng(seed)
@@ -633,6 +1064,9 @@ def _estimate_threshold_min(
         uncertainty_source=uncertainty_source,
         require_state_anchor=require_state_anchor,
         base_policy=base_policy,
+        mid_states=mid_states,
+        mid_weight=mid_weight,
+        _precomputed_states=_precomputed_states,
     )
     lcb = score_lcb(j_hat, u_cal_h, sigma_b, effective_cfg.beta_val, effective_cfg.beta_desc)
     admissible = filter_admissible(u_cal_h, u_max)
@@ -665,10 +1099,42 @@ def evolve_repertoire(
     threshold_min: float | None = None,
     require_state_anchor: bool = False,
     base_policy: nn.Module | None = None,
+    nominal_policy: nn.Module | None = None,
+    mid_states: Tensor | None = None,
+    mid_weight: float = 0.5,
 ) -> tuple[UncertaintyCMAMAE, dict[str, Any]]:
     """Run CMA-MAE inside the world model; unpenalized=True runs the DA-QD ablation."""
+    if uncertainty_source not in {"value", "state_delta", "max", "rms"}:
+        raise ValueError("uncertainty_source must be 'value', 'state_delta', 'max', or 'rms'.")
+    if not math.isfinite(mid_weight) or not (0.0 <= mid_weight <= 1.0):
+        raise ValueError(f"mid_weight must lie in [0, 1]; got {mid_weight}.")
+    if horizon < 1:
+        raise ValueError("horizon must be >= 1.")
+    track_delta = uncertainty_source in {"state_delta", "max", "rms"}
+    if (track_delta or require_state_anchor) and world_model.state_delta_anchor is None:
+        raise ValueError(
+            "world_model.state_delta_anchor is required for state-space descriptors or state-delta uncertainty."
+        )
+
     effective_cfg = replace(qd_cfg, beta_val=0.0, beta_desc=0.0) if unpenalized else qd_cfg
     u_max = math.inf if unpenalized else calibrator.u_max(horizon)
+
+    wm_param = next(world_model.parameters())
+    wm_device, wm_dtype = wm_param.device, wm_param.dtype
+    with torch.no_grad():
+        start_s0 = _prepare_start_states(start_states, world_model.state_dim, wm_device, wm_dtype)
+        if mid_states is not None:
+            mid_s = _prepare_start_states(mid_states, world_model.state_dim, wm_device, wm_dtype)
+            combined_s = torch.cat([start_s0, mid_s], dim=0)
+            split_b: int | None = int(start_s0.shape[0])
+        else:
+            combined_s = start_s0
+            split_b = None
+        z_start_combined = world_model.encode(combined_s, detach=True)
+        z_start0 = z_start_combined if split_b is None else z_start_combined[:split_b]
+    precomputed_combined = (combined_s, z_start_combined, split_b)
+    precomputed_start_only = (start_s0, z_start0, None)
+
     resolved_threshold_min = (
         _estimate_threshold_min(
             world_model=world_model,
@@ -683,6 +1149,9 @@ def evolve_repertoire(
             uncertainty_source=uncertainty_source,
             require_state_anchor=require_state_anchor,
             base_policy=base_policy,
+            mid_states=mid_states,
+            mid_weight=mid_weight,
+            _precomputed_states=precomputed_combined,
         )
         if threshold_min is None
         else float(threshold_min)
@@ -719,6 +1188,9 @@ def evolve_repertoire(
         uncertainty_source=uncertainty_source,
         require_state_anchor=require_state_anchor,
         base_policy=base_policy,
+        mid_states=mid_states,
+        mid_weight=mid_weight,
+        _precomputed_states=precomputed_combined,
     )
     seed_lcb = score_lcb(seed_j, seed_u, seed_sb, effective_cfg.beta_val, effective_cfg.beta_desc)
     seed_ok = filter_admissible(seed_u, u_max) & np.isfinite(seed_lcb) & (seed_lcb > resolved_threshold_min)
@@ -726,6 +1198,21 @@ def evolve_repertoire(
         qd.archive.add(seed_sols[seed_ok], seed_lcb[seed_ok], seed_b[seed_ok])
         qd.result_archive.add(seed_sols[seed_ok], seed_lcb[seed_ok], seed_b[seed_ok])
 
+    bc_desc_vec = (
+        compute_bc_descriptor(
+            world_model=world_model,
+            calibrator=calibrator,
+            start_states=start_states,
+            policy_spec=policy_spec,
+            descriptor_fn=descriptor_fn,
+            horizon=horizon,
+            uncertainty_source=uncertainty_source,
+            base_policy=nominal_policy,
+            _precomputed_states=precomputed_start_only,
+        )
+        if nominal_policy is not None and nominal_policy is not base_policy
+        else seed_b[0]
+    )
     history: dict[str, Any] = {
         "coverage": [],
         "qd_score": [],
@@ -738,8 +1225,29 @@ def evolve_repertoire(
         "threshold_min": float(resolved_threshold_min),
         "es": qd.es,
         "unpenalized": bool(unpenalized),
-        "bc_descriptor": [float(x) for x in seed_b[0]],
+        "bc_descriptor": [float(x) for x in bc_desc_vec],
     }
+
+    bp_dev, bp_dt, uses_raw_state = _resolve_base_policy_meta(base_policy)
+    graph_runner = (
+        _RolloutGraphRunner(
+            world_model=world_model,
+            combined_s=combined_s,
+            z_start=z_start_combined,
+            split_b=split_b,
+            policy_spec=policy_spec,
+            horizon=horizon,
+            descriptor_fn=descriptor_fn,
+            discount=world_model.config.gamma,
+            track_delta_spread=track_delta,
+            base_policy=base_policy,
+            bp_dev=bp_dev,
+            bp_dt=bp_dt,
+            uses_raw_state=uses_raw_state,
+        )
+        if effective_cfg.iterations >= 2
+        else None
+    )
 
     total_admitted = 0
     total_rejected = 0
@@ -756,6 +1264,10 @@ def evolve_repertoire(
             uncertainty_source=uncertainty_source,
             require_state_anchor=require_state_anchor,
             base_policy=base_policy,
+            mid_states=mid_states,
+            mid_weight=mid_weight,
+            _precomputed_states=precomputed_combined,
+            _graph_runner=graph_runner,
         )
         summary = qd.tell_scored(j_hat, b_hat, u_cal_h, sigma_b)
         total_admitted += summary.admitted_candidates

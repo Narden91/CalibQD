@@ -1,0 +1,329 @@
+% CalibQD Architecture Overview — Standalone TikZ at 1:1 print width (16.0 cm).
+% Palette A (dusty teal / sky / sand / coral / olive), CVD-verified with greyscale-safe border cues:
+%   - Primary / Nominal (palTeal): solid border
+%   - Calibration / Monitoring (palSand): double border
+%   - Repertoire / Tier 2 Switching (palOlive): thick solid border + grid glyph
+%   - Detached Physics / Tier 3 RA-MPPI (palCoral): densely dashed border
+\documentclass[tikz,border=3pt]{standalone}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage{helvet}
+\renewcommand{\familydefault}{\sfdefault}
+\usepackage{amsmath,amssymb}
+\usetikzlibrary{arrows.meta,calc,positioning,patterns,shapes.geometric}
+
+% Palette A hex colors
+\definecolor{palTeal}{HTML}{46788E}
+\definecolor{palTealBg}{HTML}{EAF2F5}
+\definecolor{palSky}{HTML}{78B7C9}
+\definecolor{palSkyBg}{HTML}{F0F8FA}
+\definecolor{palSand}{HTML}{F6E093}
+\definecolor{palSandBg}{HTML}{FDF8E4}
+\definecolor{palSandDark}{HTML}{8A6D1C}
+\definecolor{palCoral}{HTML}{E58B7B}
+\definecolor{palCoralDark}{HTML}{9E4333}
+\definecolor{palCoralBg}{HTML}{FDF1EE}
+\definecolor{palOlive}{HTML}{97B319}
+\definecolor{palOliveDark}{HTML}{586B0C}
+\definecolor{palOliveBg}{HTML}{F4F7E6}
+\definecolor{inkDark}{HTML}{1F2933}
+\definecolor{inkMuted}{HTML}{52606D}
+\definecolor{lineGray}{HTML}{9AA5B1}
+\definecolor{panelBg}{HTML}{FAFBFD}
+
+% Stacked 3D-offset slabs for K-head ensemble (cx, cy, w, h, count, fill, draw, style)
+\newcommand{\drawEnsembleSlabs}[8]{%
+  \foreach \k in {1,...,#5} {%
+    \pgfmathsetmacro{\dx}{(\k - (#5+1)/2)*0.075}%
+    \pgfmathsetmacro{\dy}{-((\k - (#5+1)/2)*0.05)}%
+    \filldraw[fill=#6, draw=#7, line width=0.55pt, rounded corners=0.8pt, #8]
+      ({#1 - #3/2 + \dx}, {#2 - #4/2 + \dy}) rectangle ({#1 + #3/2 + \dx}, {#2 + #4/2 + \dy});%
+  }%
+}
+
+% Compact 3-layer MLP node graph (x0, cy, fill1, fill2, fill3, stroke)
+\newcommand{\drawMiniMLP}[6]{%
+  \def\dxA{0.0}\def\dxB{0.38}\def\dxC{0.76}%
+  \foreach \i in {-1,0,1}{\foreach \j in {-1,0,1}{%
+    \draw[lineGray!80, line width=0.35pt] ({#1+\dxA},{#2+\i*0.20}) -- ({#1+\dxB},{#2+\j*0.20});}}
+  \foreach \j in {-1,0,1}{\foreach \k in {-0.5,0.5}{%
+    \draw[lineGray!80, line width=0.35pt] ({#1+\dxB},{#2+\j*0.20}) -- ({#1+\dxC},{#2+\k*0.22});}}
+  \foreach \i in {-1,0,1}{%
+    \filldraw[fill=#3, draw=#6, line width=0.45pt] ({#1+\dxA},{#2+\i*0.20}) circle (0.06);}
+  \foreach \j in {-1,0,1}{%
+    \filldraw[fill=#4, draw=#6, line width=0.45pt] ({#1+\dxB},{#2+\j*0.20}) circle (0.06);}
+  \foreach \k in {-0.5,0.5}{%
+    \filldraw[fill=#5, draw=#6, line width=0.45pt] ({#1+\dxC},{#2+\k*0.22}) circle (0.06);}
+}
+
+% Padlock micro-icon for fixed offline artifacts (cx, cy)
+\newcommand{\drawPadlock}[2]{%
+  \draw[inkMuted, line width=0.65pt] ({#1-0.065},{#2+0.025}) arc[start angle=180,end angle=0,radius=0.065];%
+  \filldraw[fill=palSandBg, draw=inkMuted, line width=0.55pt, rounded corners=0.7pt]
+    ({#1-0.105},{#2-0.105}) rectangle ({#1+0.105},{#2+0.025});%
+  \fill[inkMuted] (#1,{#2-0.04}) circle (0.022);%
+}
+
+\begin{document}
+\begin{tikzpicture}[
+    x=1cm, y=1cm,
+    arr/.style={-{Stealth[length=1.7mm,width=1.2mm]}, line width=0.75pt, draw=inkDark},
+    darr/.style={-{Stealth[length=1.6mm,width=1.15mm]}, line width=0.65pt, densely dashed, draw=inkMuted},
+    sarr/.style={-{Stealth[length=1.5mm,width=1.05mm]}, line width=0.65pt, draw=palTeal},
+    oarr/.style={-{Stealth[length=1.5mm,width=1.05mm]}, line width=0.65pt, draw=palCoralDark},
+    lbl/.style={font=\fontsize{7.5}{8.5}\selectfont\bfseries, text=inkDark},
+    pill/.style={rounded corners=2pt, inner xsep=3.6pt, inner ysep=1.7pt, font=\fontsize{6.0}{6.8}\selectfont\bfseries}
+]
+
+% ============================================================================
+% PANEL A: OFFLINE SYNTHESIS (y = 5.38 .. 10.06)
+% ============================================================================
+\filldraw[fill=panelBg, draw=lineGray!55, line width=0.5pt, rounded corners=3pt]
+  (0.0, 5.38) rectangle (16.0, 10.06);
+
+% Panel A Header
+\node[anchor=west, font=\fontsize{8.8}{9.6}\selectfont\bfseries, text=inkDark] at (0.20, 9.80) {a};
+\node[anchor=west, font=\fontsize{8.0}{8.8}\selectfont\bfseries, text=inkDark] at (0.52, 9.80) {Offline Synthesis};
+
+% --- A1: Offline Dataset (x = 0.25 .. 2.45, y = 6.02 .. 9.04) ---
+\filldraw[fill=white, draw=palTeal, line width=0.8pt, rounded corners=2.5pt]
+  (0.25, 6.02) rectangle (2.45, 9.04);
+\node[lbl] at (1.35, 8.80) {Offline Dataset};
+
+\filldraw[fill=palTealBg, draw=palTeal!80, line width=0.55pt, rounded corners=1.5pt]
+  (0.42, 7.16) rectangle (2.28, 8.52);
+\draw[palTeal, line width=0.85pt] plot[smooth] coordinates {(0.56,8.24) (0.86,8.34) (1.20,8.27) (1.58,8.38) (1.92,8.31) (2.14,8.39)};
+\draw[palSky!85!black, line width=0.7pt] plot[smooth] coordinates {(0.56,7.92) (0.90,8.02) (1.25,7.88) (1.60,7.99) (1.94,7.91) (2.14,7.96)};
+\draw[palOliveDark!85, line width=0.65pt] plot[smooth] coordinates {(0.56,7.64) (0.92,7.70) (1.30,7.62) (1.68,7.68) (2.14,7.63)};
+\node[font=\fontsize{6.2}{7.0}\selectfont\bfseries, text=palTeal] at (1.35, 7.36) {$\mathcal{D}_{\text{train}}$ (80\%)};
+
+\draw[lineGray, densely dotted, line width=0.6pt] (0.42, 7.03) -- (2.28, 7.03);
+
+\filldraw[fill=palSandBg, draw=palSandDark, line width=0.55pt, densely dashed, rounded corners=1.5pt]
+  (0.42, 6.18) rectangle (2.28, 6.90);
+\foreach \xx in {0.62, 0.96, 1.30, 1.64, 1.98} {%
+  \filldraw[fill=palSand, draw=palSandDark, line width=0.4pt, rounded corners=0.5pt] (\xx, 6.58) rectangle ++(0.17, 0.21);%
+}
+\node[font=\fontsize{6.2}{7.0}\selectfont\bfseries, text=palSandDark] at (1.35, 6.36) {$\mathcal{D}_{\text{cal}}$ (15\%)};
+
+% --- A2: World Model (x = 3.05 .. 5.95, y = 6.02 .. 9.04) ---
+\filldraw[fill=white, draw=lineGray!85, line width=0.6pt, rounded corners=2.5pt]
+  (3.05, 6.02) rectangle (5.95, 9.04);
+\node[lbl] at (4.50, 8.80) {World Model ($K{=}8$)};
+
+\filldraw[fill=palTealBg, draw=palTeal, line width=0.8pt, rounded corners=2pt]
+  (3.22, 7.56) rectangle (5.78, 8.54);
+\filldraw[fill=palSky!65, draw=palTeal, line width=0.55pt]
+  (3.40, 8.38) -- (3.80, 8.26) -- (3.80, 8.00) -- (3.40, 7.88) -- cycle;
+\node[font=\fontsize{5.8}{6.4}\selectfont\bfseries, text=inkDark] at (3.59, 8.13) {$E_\phi$};
+\draw[sarr] (3.80, 8.13) -- (4.20, 8.13);
+\drawEnsembleSlabs{4.72}{8.13}{0.72}{0.42}{4}{palSky!75}{palTeal}{solid}
+\node[font=\fontsize{5.8}{6.4}\selectfont\bfseries, text=inkDark] at (4.80, 8.13) {$V_k,\hat{r}_k$};
+\node[font=\fontsize{5.8}{6.4}\selectfont, text=inkMuted] at (5.50, 8.13) {$z_t$};
+\node[font=\fontsize{6.1}{6.9}\selectfont\bfseries, text=palTeal] at (4.50, 7.71) {Value Ensemble};
+
+\draw[palCoralDark, densely dotted, line width=0.6pt] (3.26, 7.38) -- (4.06, 7.38);
+\draw[palCoralDark, densely dotted, line width=0.6pt] (4.94, 7.38) -- (5.74, 7.38);
+\node[pill, fill=palCoralBg, draw=palCoralDark, line width=0.5pt, text=palCoralDark] at (4.50, 7.38) {detached};
+
+\filldraw[fill=palCoralBg, draw=palCoralDark, line width=0.8pt, densely dashed, rounded corners=2pt]
+  (3.22, 6.18) rectangle (5.78, 7.20);
+\drawEnsembleSlabs{4.50}{6.82}{0.82}{0.40}{4}{palCoral!70}{palCoralDark}{densely dashed}
+\node[font=\fontsize{6.0}{6.6}\selectfont\bfseries, text=inkDark] at (4.58, 6.82) {$\Delta\hat{s}_k$};
+\node[font=\fontsize{6.1}{6.9}\selectfont\bfseries, text=palCoralDark] at (4.50, 6.36) {State-$\Delta$ Ensemble};
+
+% --- A3: Paired Mondrian PAC Calibration (x = 6.55 .. 9.15, y = 6.02 .. 9.04) ---
+\filldraw[fill=palSandBg, draw=palSandDark, double, double distance=0.9pt, line width=0.65pt, rounded corners=2.5pt]
+  (6.55, 6.02) rectangle (9.15, 9.04);
+\node[lbl] at (7.85, 8.80) {Mondrian PAC};
+
+\draw[inkMuted, line width=0.5pt] (6.84, 7.56) -- (8.86, 7.56);
+\filldraw[fill=palTeal!80, draw=inkDark, line width=0.45pt] (6.98, 7.56) rectangle ++(0.30, 0.72);
+\filldraw[fill=palSky!85, draw=inkDark, line width=0.45pt] (7.44, 7.56) rectangle ++(0.30, 0.88);
+\filldraw[fill=palOlive!80, draw=inkDark, line width=0.45pt] (7.90, 7.56) rectangle ++(0.30, 0.80);
+\filldraw[fill=palCoral!85, draw=inkDark, line width=0.45pt, postaction={pattern=north east lines, pattern color=white}] (8.36, 7.56) rectangle ++(0.30, 0.64);
+\draw[palCoralDark, densely dashed, line width=0.7pt] (6.84, 8.32) -- (8.86, 8.32);
+
+\node[pill, fill=white, draw=palSandDark, line width=0.55pt, text=inkDark] at (7.85, 7.04) {$w{=}5$: PAC RMS};
+\node[pill, fill=white, draw=palSandDark, line width=0.55pt, text=inkDark] at (7.85, 6.46) {$H{=}25$: split $u_{\max}$};
+
+% --- A4: Decoupled-Prior CMA-MAE (x = 9.75 .. 12.55, y = 6.02 .. 9.04) ---
+\filldraw[fill=palOliveBg, draw=palOliveDark, line width=0.95pt, rounded corners=2.5pt]
+  (9.75, 6.02) rectangle (12.55, 9.04);
+\node[lbl] at (11.15, 8.80) {CMA-MAE Search};
+
+\def\gx{9.94}\def\gy{7.08}\def\cs{0.27}
+\foreach \r in {0,...,4}{%
+  \foreach \c in {0,...,4}{%
+    \filldraw[fill=white, draw=lineGray!70, line width=0.35pt]
+      ({\gx+\c*\cs},{\gy+\r*\cs}) rectangle ++(\cs,\cs);%
+  }%
+}
+\foreach \r/\c/\col in {
+  0/1/palSky!65, 0/2/palTeal!65, 0/3/palTeal!85,
+  1/0/palSky!50, 1/1/palOlive!55, 1/2/palOlive!80, 1/3/palTeal!75, 1/4/palSky!70,
+  2/1/palOlive!70, 2/2/palOlive!95, 2/3/palTeal!90, 2/4/palOlive!65,
+  3/1/palSky!60, 3/2/palOlive!85, 3/3/palOlive!95,
+  4/2/palTeal!70, 4/3/palSky!75
+}{%
+  \filldraw[fill=\col, draw=inkDark!65, line width=0.35pt]
+    ({\gx+\c*\cs},{\gy+\r*\cs}) rectangle ++(\cs,\cs);%
+}
+\foreach \r/\c in {4/0, 3/4}{%
+  \filldraw[fill=palCoralBg, draw=palCoralDark, line width=0.45pt]
+    ({\gx+\c*\cs},{\gy+\r*\cs}) rectangle ++(\cs,\cs);%
+  \draw[palCoralDark, line width=0.6pt]
+    ({\gx+\c*\cs+0.05},{\gy+\r*\cs+0.05}) -- ({\gx+\c*\cs+\cs-0.05},{\gy+\r*\cs+\cs-0.05});%
+  \draw[palCoralDark, line width=0.6pt]
+    ({\gx+\c*\cs+\cs-0.05},{\gy+\r*\cs+0.05}) -- ({\gx+\c*\cs+0.05},{\gy+\r*\cs+\cs-0.05});%
+}
+\node[font=\fontsize{5.8}{6.4}\selectfont\bfseries, text=palOliveDark, anchor=west] at (11.40, 8.06) {$F_{\text{LCB}}$};
+\node[font=\fontsize{5.6}{6.4}\selectfont, text=palCoralDark, anchor=west] at (11.40, 7.52) {$\times\,{>}\,u_{\max}$};
+
+\node[pill, fill=white, draw=palOliveDark, line width=0.55pt, text=palOliveDark] at (11.15, 6.46) {prior $\pi_{\text{prior}}$};
+
+% --- A5: Decoupled Policy Artifacts (x = 13.15 .. 15.75) ---
+\filldraw[fill=palTealBg, draw=palTeal, line width=0.95pt, rounded corners=2.5pt]
+  (13.15, 7.78) rectangle (15.75, 9.04);
+\node[lbl, text=palTeal] at (14.45, 8.80) {Nominal $\pi_{\text{nom}}$};
+\drawMiniMLP{13.48}{8.24}{palSky!75}{palSky!85}{palTeal}{palTeal}
+\node[font=\fontsize{6.3}{7.1}\selectfont, text=inkDark, anchor=west] at (14.62, 8.24) {$s_t$};
+
+\filldraw[fill=palOliveBg, draw=palOliveDark, line width=0.95pt, rounded corners=2.5pt]
+  (13.15, 6.02) rectangle (15.75, 7.46);
+\node[lbl, text=palOliveDark] at (14.45, 7.22) {Latent Actor $\pi_\psi$};
+\drawMiniMLP{13.48}{6.58}{palOlive!60}{palOlive!80}{palOliveDark!85}{palOliveDark}
+\node[font=\fontsize{6.3}{7.1}\selectfont, text=inkDark, anchor=west] at (14.52, 6.58) {$(z_t, c)$};
+
+% --- Offline Flow Arrows ---
+\draw[arr] (2.45, 7.82) -- (3.05, 7.82);
+\draw[sarr, line width=0.75pt] (1.35, 9.04) -- (1.35, 9.42) -- node[above=-0.5pt, font=\fontsize{5.9}{6.7}\selectfont\bfseries, text=palTeal]{top-20\% BC} (14.45, 9.42) -- (14.45, 9.04);
+\draw[arr, draw=palSandDark] (1.35, 6.02) -- (1.35, 5.66) -- node[above=-0.5pt, font=\fontsize{5.9}{6.7}\selectfont\bfseries, text=palSandDark]{held-out slices} (7.85, 5.66) -- (7.85, 6.02);
+\draw[arr] (5.95, 7.70) -- (6.55, 7.70);
+\draw[arr] (9.15, 7.70) -- (9.75, 7.70);
+\draw[arr] (12.55, 6.74) -- (13.15, 6.74);
+
+% ============================================================================
+% FIXED HANDOFF CORRIDOR (y = 4.68 .. 5.38)
+% ============================================================================
+\draw[darr] (4.32, 5.38) -- (4.32, 4.68);
+\drawPadlock{4.32}{5.03}
+\node[font=\fontsize{5.8}{6.6}\selectfont, text=inkMuted, anchor=west] at (4.50, 5.03) {WM, $w$-tables};
+
+\draw[darr] (11.18, 5.38) -- (11.18, 4.68);
+\drawPadlock{11.18}{5.14}
+\node[font=\fontsize{5.8}{6.6}\selectfont, text=inkMuted, anchor=west] at (11.36, 5.14) {Archive $\mathcal{A}$};
+
+\draw[darr] (14.45, 5.38) -- (14.45, 4.84) -- (7.75, 4.84) -- (7.75, 4.68);
+\drawPadlock{14.45}{5.14}
+\node[font=\fontsize{5.8}{6.6}\selectfont, text=inkMuted, anchor=east] at (14.25, 5.14) {$\pi_{\text{nom}}, \pi_\psi$};
+
+% ============================================================================
+% PANEL B: ONLINE THREE-TIER DEPLOYMENT (y = 0.62 .. 4.68)
+% ============================================================================
+\filldraw[fill=panelBg, draw=lineGray!55, line width=0.5pt, rounded corners=3pt]
+  (0.0, 0.62) rectangle (16.0, 4.68);
+
+\node[anchor=west, font=\fontsize{8.8}{9.6}\selectfont\bfseries, text=inkDark] at (0.20, 4.42) {b};
+\node[anchor=west, font=\fontsize{8.0}{8.8}\selectfont\bfseries, text=inkDark] at (0.52, 4.42) {Online Three-Tier Deployment};
+
+% --- B1: Environment + Rolling Buffer (x = 0.25 .. 2.35, y = 1.62 .. 3.74) ---
+\filldraw[fill=white, draw=inkDark!75, line width=0.8pt, rounded corners=2.5pt]
+  (0.25, 1.62) rectangle (2.35, 3.74);
+\node[lbl] at (1.30, 3.50) {Environment};
+
+\begin{scope}[shift={(0.84, 2.74)}, scale=0.39]
+  \draw[inkDark, line width=1.4pt, line cap=round] (0.0, 0.85) -- (0.18, 0.10);
+  \fill[palTeal] (0.0, 0.92) circle (0.18);
+  \draw[palTeal, line width=1.3pt, line cap=round] (0.18, 0.10) -- (0.58, -0.42) -- (0.35, -0.95);
+  \draw[palCoralDark, line width=1.2pt, line cap=round] (0.18, 0.10) -- (-0.25, -0.38) -- (-0.42, -0.95);
+  \draw[lineGray, line width=0.9pt] (-0.75, -1.00) -- (0.95, -1.00);
+\end{scope}
+\node[font=\fontsize{5.9}{6.7}\selectfont, text=inkMuted, align=left, anchor=west] at (1.36, 2.82) {$P_{\text{nom}}$\\$P_{\text{shift}}$};
+
+\filldraw[fill=palCoralBg, draw=palCoralDark, line width=0.55pt, densely dashed, rounded corners=1.5pt]
+  (0.42, 1.78) rectangle (2.18, 2.22);
+\node[font=\fontsize{6.1}{6.9}\selectfont\bfseries, text=palCoralDark] at (1.30, 2.00) {Buffer $\mathcal{B}_t$};
+
+% --- B2: Stride-w Conformal Monitor (x = 3.00 .. 5.65, y = 1.62 .. 3.74) ---
+\filldraw[fill=palSandBg, draw=palSandDark, double, double distance=0.9pt, line width=0.65pt, rounded corners=2.5pt]
+  (3.00, 1.62) rectangle (5.65, 3.74);
+\node[lbl] at (4.32, 3.50) {Stride-$w$ Monitor};
+
+\filldraw[fill=white, draw=lineGray!70, line width=0.45pt, rounded corners=1.2pt]
+  (3.22, 2.26) rectangle (5.42, 3.24);
+\draw[palCoralDark, densely dashed, line width=0.65pt] (3.28, 2.84) -- (5.36, 2.84);
+\draw[palTeal, line width=0.85pt] plot[smooth] coordinates {(3.32,2.46) (3.65,2.56) (3.95,2.50) (4.25,2.62) (4.55,2.94) (4.88,3.11) (5.25,3.06)};
+\fill[palCoralDark] (4.55, 2.94) circle (0.055);
+\node[font=\fontsize{5.6}{6.2}\selectfont, text=palCoralDark, anchor=east] at (5.34, 2.68) {$\hat{u}_{\text{cal}}^{(w)}$};
+
+\node[font=\fontsize{5.9}{6.7}\selectfont, text=inkDark] at (4.32, 1.94) {TD + CUSUM + Dyn.\ RMSE};
+
+% --- B3: Tier 1 System 1 (x = 6.45 .. 9.05, y = 1.62 .. 3.74) ---
+\filldraw[fill=palTealBg, draw=palTeal, line width=0.95pt, rounded corners=2.5pt]
+  (6.45, 1.62) rectangle (9.05, 3.74);
+\node[lbl, text=palTeal] at (7.75, 3.50) {Tier 1: System 1};
+
+\filldraw[fill=white, draw=palTeal!70, line width=0.55pt, rounded corners=1.5pt]
+  (6.68, 2.08) rectangle (8.82, 3.12);
+\filldraw[fill=palSand, draw=palSandDark, line width=0.5pt]
+  (7.08, 2.88) -- (6.92, 2.58) -- (7.06, 2.58) -- (6.96, 2.28) -- (7.26, 2.64) -- (7.11, 2.64) -- cycle;
+\node[font=\fontsize{6.6}{7.4}\selectfont\bfseries, text=inkDark, anchor=west] at (7.38, 2.60) {$\pi_{\text{nom}}$ or $\pi_\psi$};
+
+% --- B4: Tier 2 Niche Switch (x = 9.85 .. 12.50, y = 1.62 .. 3.74) ---
+\filldraw[fill=palOliveBg, draw=palOliveDark, line width=0.95pt, rounded corners=2.5pt]
+  (9.85, 1.62) rectangle (12.50, 3.74);
+\node[lbl, text=palOliveDark] at (11.18, 3.50) {Tier 2: Niche Switch};
+
+\def\ngx{10.10}\def\ngy{2.12}\def\ncs{0.23}
+\foreach \r in {0,...,3}{%
+  \foreach \c in {0,...,3}{%
+    \filldraw[fill=white, draw=lineGray!70, line width=0.35pt]
+      ({\ngx+\c*\ncs},{\ngy+\r*\ncs}) rectangle ++(\ncs,\ncs);%
+  }%
+}
+\foreach \r/\c/\col in {0/1/palSky!65, 1/2/palOlive!70, 2/1/palTeal!70, 2/3/palOlive!85, 3/2/palSky!75}{%
+  \filldraw[fill=\col, draw=inkDark!60, line width=0.3pt]
+    ({\ngx+\c*\ncs},{\ngy+\r*\ncs}) rectangle ++(\ncs,\ncs);%
+}
+\filldraw[fill=palSand, draw=palOliveDark, line width=0.75pt]
+  ({\ngx+2*\ncs},{\ngy+2*\ncs}) rectangle ++(\ncs,\ncs);
+\node[font=\fontsize{6.0}{6.0}\selectfont, text=palOliveDark] at ({\ngx+2.5*\ncs},{\ngy+2.5*\ncs}) {$\star$};
+
+\node[font=\fontsize{6.2}{7.2}\selectfont\bfseries, text=inkDark, align=left, anchor=west] at (11.16, 2.60) {UCB\\$\frac{R_{2w}}{1{-}\gamma^{2w}}$};
+
+% --- B5: Tier 3 RA-MPPI (x = 13.30 .. 15.75, y = 1.62 .. 3.74) ---
+\filldraw[fill=palCoralBg, draw=palCoralDark, line width=0.95pt, densely dashed, rounded corners=2.5pt]
+  (13.30, 1.62) rectangle (15.75, 3.74);
+\node[lbl, text=palCoralDark] at (14.52, 3.50) {Tier 3: RA-MPPI};
+
+\filldraw[fill=white, draw=palCoralDark!70, line width=0.5pt, rounded corners=1.5pt]
+  (13.50, 2.30) rectangle (15.55, 3.22);
+\foreach \ang/\yy in {-0.30/2.43, -0.18/2.54, -0.06/2.67, 0.08/2.84, 0.22/3.00, 0.32/3.10}{%
+  \draw[palCoral!85, line width=0.5pt] (13.66, 2.76) .. controls (14.25, {2.76+\ang*0.5}) and (14.85, {\yy-\ang*0.15}) .. (15.38, \yy);%
+}
+\draw[palCoralDark, line width=1.15pt] (13.66, 2.76) .. controls (14.28, 2.84) and (14.86, 2.96) .. (15.38, 3.04);
+\fill[inkDark] (13.66, 2.76) circle (0.045);
+
+\node[font=\fontsize{6.1}{6.9}\selectfont\bfseries, text=palCoralDark] at (14.52, 1.96) {$\mathbf{g}\odot\Delta\hat{s}+\mathbf{b}$};
+
+% --- Online Routing Arrows ---
+\draw[arr] (2.35, 2.74) -- node[above=1pt, font=\fontsize{5.9}{6.7}\selectfont, text=inkDark]{$s_t, r_t$} (3.00, 2.74);
+\draw[arr] (5.65, 2.74) -- node[above=1pt, font=\fontsize{5.9}{6.7}\selectfont\bfseries, text=palTeal]{ok} (6.45, 2.74);
+\draw[arr] (9.05, 2.74) -- node[above=1pt, font=\fontsize{5.8}{6.5}\selectfont\bfseries, text=palOliveDark]{alarm} node[below=1pt, font=\fontsize{5.5}{6.1}\selectfont, text=inkMuted]{$\le\!\tau_{\text{OOS}}$} (9.85, 2.74);
+\draw[oarr] (12.50, 2.74) -- node[above=1pt, font=\fontsize{5.8}{6.5}\selectfont\bfseries, text=palCoralDark]{OOS} node[below=1pt, font=\fontsize{5.5}{6.1}\selectfont, text=inkMuted]{or fail} (13.30, 2.74);
+
+\draw[darr, draw=palOliveDark] (11.18, 3.74) -- (11.18, 4.02) -- node[above=-0.5pt, font=\fontsize{5.8}{6.6}\selectfont\bfseries, text=palOliveDark]{adapted check \& rollback} (4.32, 4.02) -- (4.32, 3.74);
+
+\draw[oarr, densely dashed] (1.30, 1.62) -- (1.30, 1.28) -- (14.52, 1.28) -- (14.52, 1.62);
+\draw[oarr, densely dashed] (11.18, 1.28) -- (11.18, 1.62);
+\node[font=\fontsize{5.8}{6.5}\selectfont\bfseries, text=palCoralDark, fill=panelBg, inner sep=1.8pt] at (5.60, 1.28) {affine fit from $\mathcal{B}_t$};
+
+\draw[arr, draw=inkDark!80] (7.75, 1.62) -- (7.75, 0.94) -- (0.75, 0.94) -- (0.75, 1.62);
+\draw[line width=0.75pt, draw=inkDark!80] (11.65, 1.62) -- (11.65, 0.94) -- (7.75, 0.94);
+\draw[line width=0.75pt, draw=inkDark!80] (15.05, 1.62) -- (15.05, 0.94) -- (11.65, 0.94);
+\node[font=\fontsize{5.9}{6.6}\selectfont\bfseries, text=inkDark, fill=panelBg, inner sep=1.8pt] at (3.20, 0.94) {action $a_t$};
+
+\end{tikzpicture}
+\end{document}
