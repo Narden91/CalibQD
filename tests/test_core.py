@@ -348,7 +348,8 @@ def test_controllers_dtype_device_and_residual_adapter_shapes() -> None:
         torch.zeros((2, latent_dim), dtype=torch.float64),
         torch.zeros((2, desc_dim), dtype=torch.float64),
     )
-    assert out_f64.dtype == torch.float64 and torch.all(torch.isfinite(out_f64))
+    assert out_f64.dtype == torch.float64
+    assert torch.all(torch.isfinite(out_f64))
     assert next(base_pol_f32.parameters()).dtype == torch.float32
     empty_act = batched_policy_actions(torch.empty((0, spec.param_dim)), torch.empty((0, latent_dim)), spec)
     assert empty_act.shape == (0, action_dim)
@@ -436,13 +437,17 @@ def test_uncertainty_cma_mae_and_config_nonfinite_validation(tmp_path) -> None:
         lambda: PolicySpec(8, 4, 2, action_scale=float("nan")),
         lambda: DynamicsPerturbation("bad", mass_scale=float("nan")),
     ):
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match="finite"):
             bad_ctor()
 
-    for bad_json in ('{"qd": {"beta_val": NaN}}', '{"qd": null}', '{"seed": true}'):
+    for bad_json, match_pat in (
+        ('{"qd": {"beta_val": NaN}}', "Non-finite"),
+        ('{"qd": null}', "JSON object"),
+        ('{"seed": true}', "must be an integer"),
+    ):
         p = tmp_path / "bad_cfg.json"
         p.write_text(bad_json, encoding="utf-8")
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match=match_pat):
             CalibQDConfig.from_json(p)
 
 
@@ -547,7 +552,8 @@ def test_upfront_contracts_and_online_nonfinite_guards() -> None:
     unadapted = UnadaptedOOSMPPIBaseline(actor64, wm, cal, descs_t, agent_cfg)
     router_no_s2 = MultiPolicyRouterBaseline(wm, sols, descs_np, spec, cal, agent_cfg, allow_system2=False)
     always_on_no_adapt = AlwaysOnMPCBaseline(wm, descs_t[0], agent_cfg, adapt_residual=False)
-    assert always_on_no_adapt.residual_adapter is None and router_no_s2.residual_adapter is None
+    assert always_on_no_adapt.residual_adapter is None
+    assert router_no_s2.residual_adapter is None
     assert not unadapted._use_residual_adapter
 
     s_ok = torch.zeros(4)
@@ -891,7 +897,8 @@ def test_residual_adapter_diagonal_affine_and_fallback() -> None:
 
     assert adapter_aff.fit()
     assert adapter_aff._affine_gain is not None
-    assert torch.all(adapter_aff._affine_gain >= 0.2) and torch.all(adapter_aff._affine_gain <= 1.5)
+    assert torch.all(adapter_aff._affine_gain >= 0.2)
+    assert torch.all(adapter_aff._affine_gain <= 1.5)
 
     test_nom = torch.randn(32, state_dim) * 2.0
     test_actual = g_true * test_nom + b_true
@@ -1029,14 +1036,16 @@ def test_always_on_mpc_warmstart_and_receding_horizon(monkeypatch: pytest.Monkey
     torch.manual_seed(123)
     warm_act1, _ = warm_mpc.act(s0)
     warm_plan1 = warm_mpc._prev_mean.clone() if warm_mpc._prev_mean is not None else None
-    assert warm_plan1 is not None and warm_plan1.shape == (cfg.mppi_horizon, action_dim)
+    assert warm_plan1 is not None
+    assert warm_plan1.shape == (cfg.mppi_horizon, action_dim)
 
     torch.manual_seed(123)
     cold_act1, _ = cold_mpc.act(s0)
     cold_plan1 = cold_mpc._prev_mean.clone() if cold_mpc._prev_mean is not None else None
     assert cold_plan1 is not None
 
-    assert recorded_calls[0][0] == cfg.mppi_samples and recorded_calls[0][1] == cfg.mppi_iterations
+    assert recorded_calls[0][0] == cfg.mppi_samples
+    assert recorded_calls[0][1] == cfg.mppi_iterations
     assert recorded_calls[0][2] is not None
     assert torch.allclose(recorded_calls[0][2][0], target, atol=1e-5)
     assert recorded_calls[1][2] is None
@@ -1067,7 +1076,8 @@ def test_always_on_mpc_warmstart_and_receding_horizon(monkeypatch: pytest.Monkey
     expected_tail = (1.0 - blend) * a_bc_rollout[1:] + blend * expected_shifted_prev
     assert torch.allclose(step2_init_mean[0], a_bc_rollout[0], atol=1e-6)
     assert torch.allclose(step2_init_mean[1:], expected_tail, atol=1e-6)
-    assert warm_mpc._prev_mean is not None and not torch.allclose(warm_mpc._prev_mean, warm_plan1, atol=1e-6)
+    assert warm_mpc._prev_mean is not None
+    assert not torch.allclose(warm_mpc._prev_mean, warm_plan1, atol=1e-6)
     warm_mpc.reset_episode()
     assert warm_mpc._prev_mean is None
 
@@ -1092,7 +1102,7 @@ def test_always_on_mpc_warmstart_and_receding_horizon(monkeypatch: pytest.Monkey
         {"mppi_action_prior_weight": -0.1},
         {"receding_blend": 1.2},
     ):
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match=r"mppi_noise_sigma|mppi_action_prior_weight|receding_blend"):
             AlwaysOnMPCBaseline(wm, desc, config=cfg, **bad_mpc_kw)  # type: ignore[arg-type]
 
     override_mpc = AlwaysOnMPCBaseline(
@@ -1197,7 +1207,7 @@ def test_always_on_mpc_warmstart_and_receding_horizon(monkeypatch: pytest.Monkey
     ],
 )
 def test_vector_actuator_faults_validation(bad_kwargs: dict[str, object]) -> None:
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match=r"actuator_gain|fault_onset_step"):
         DynamicsPerturbation("invalid", **bad_kwargs)  # type: ignore[arg-type]
 
 
@@ -1439,7 +1449,8 @@ def test_phase1_raw_bc_conformal_cusum_flush_and_rollback() -> None:
         agent.observe_transition(s0, a0, 0.0, ns_fault)
     _, info_suppressed = agent.act(s0)  # _step=3 <= 4
     assert info_suppressed.mode == "system1"
-    assert agent._step == 3 and agent._cusum_score == 0.0
+    assert agent._step == 3
+    assert agent._cusum_score == 0.0
     agent.observe_transition(s0, a0, 0.0, s0)
 
     # Clean nominal window completes launch phase (_step=5 > 4) while keeping CUSUM at 0.0.
@@ -1467,7 +1478,8 @@ def test_phase1_raw_bc_conformal_cusum_flush_and_rollback() -> None:
     _, info_cusum_sw = agent.act(s0)  # _step=9 > 4
     assert info_cusum_sw.mode == "niche_switch"
     assert info_cusum_sw.active_niche == 1
-    assert info_cusum_sw.td_residual is not None and info_cusum_sw.threshold is not None
+    assert info_cusum_sw.td_residual is not None
+    assert info_cusum_sw.threshold is not None
     assert info_cusum_sw.td_residual <= info_cusum_sw.threshold
     # flush_stale_nominal(0.5) drops the 2 stale nominal transitions (norm_r=0.0) and retains all 6 post-fault ones.
     assert len(agent.residual_adapter) == 6
@@ -1489,22 +1501,27 @@ def test_phase1_raw_bc_conformal_cusum_flush_and_rollback() -> None:
     for idx in range(10):
         adapter_norm.add(s0, a0, res_samples[idx], nom_delta=nom_samples[idx])
         adapter_unnorm.add(s0, a0, res_samples[idx], nom_delta=nom_samples[idx])
-    assert adapter_norm.fit() and adapter_unnorm.fit()
-    assert adapter_norm._affine_gain is not None and adapter_unnorm._affine_gain is not None
+    assert adapter_norm.fit()
+    assert adapter_unnorm.fit()
+    assert adapter_norm._affine_gain is not None
+    assert adapter_unnorm._affine_gain is not None
     assert torch.isclose(adapter_norm._affine_gain[0], adapter_unnorm._affine_gain[0], atol=1e-6)
     assert float(adapter_norm._affine_gain[1].item()) > float(adapter_unnorm._affine_gain[1].item())
 
     # Two consecutive clean windows on niche 1 trigger reversible rollback to nominal_niche=0.
     agent.observe_transition(s0, a0, 0.0, s0)
     _, info_s10 = agent.act(s0)
-    assert info_s10.mode == "system1" and info_s10.active_niche == 1
+    assert info_s10.mode == "system1"
+    assert info_s10.active_niche == 1
     agent.observe_transition(s0, a0, 0.0, s0)
     _, info_rb1 = agent.act(s0)
-    assert info_rb1.mode == "system1" and info_rb1.active_niche == 1
+    assert info_rb1.mode == "system1"
+    assert info_rb1.active_niche == 1
 
     agent.observe_transition(s0, a0, 0.0, s0)
     _, info_s12 = agent.act(s0)
-    assert info_s12.mode == "system1" and info_s12.active_niche == 1
+    assert info_s12.mode == "system1"
+    assert info_s12.active_niche == 1
     agent.observe_transition(s0, a0, 0.0, s0)
     _, info_rb2 = agent.act(s0)
     assert info_rb2.mode == "niche_switch"
@@ -1552,7 +1569,8 @@ def test_phase1_raw_bc_conformal_cusum_flush_and_rollback() -> None:
     assert info_s2_t.min_archive_uncertainty is not None
     assert info_s2_t.min_archive_uncertainty > s2_agent.config.tau_oos_multiplier * cal.u_max(2)
     assert s2_agent._last_s2_warm_niche == 0
-    assert s2_agent._prev_mppi_mean is not None and s2_agent._prev_mppi_mean.shape == (4, action_dim)
+    assert s2_agent._prev_mppi_mean is not None
+    assert s2_agent._prev_mppi_mean.shape == (4, action_dim)
     assert len(s2_agent._s2_queue) == 1
     plan_t = s2_agent._prev_mppi_mean.clone()
 
@@ -1562,14 +1580,16 @@ def test_phase1_raw_bc_conformal_cusum_flush_and_rollback() -> None:
     assert info_q.mode == "system2_ra_mppi"
     assert torch.allclose(act_q, plan_t[1], atol=1e-6)
     assert len(s2_agent._s2_queue) == 0
-    assert s2_agent._prev_mppi_mean is not None and s2_agent._prev_mppi_mean.shape == (3, action_dim)
+    assert s2_agent._prev_mppi_mean is not None
+    assert s2_agent._prev_mppi_mean.shape == (3, action_dim)
 
     # Step t+2: plan_mppi aligns cleanly with the length-3 _prev_mppi_mean and refills queue.
     s2_agent.observe_transition(s0, a0, 100.0, s0)
     act_replan, info_replan = s2_agent.act(s0)
     assert info_replan.mode == "system2_ra_mppi"
     assert torch.all(torch.isfinite(act_replan))
-    assert s2_agent._prev_mppi_mean is not None and s2_agent._prev_mppi_mean.shape == (4, action_dim)
+    assert s2_agent._prev_mppi_mean is not None
+    assert s2_agent._prev_mppi_mean.shape == (4, action_dim)
     assert len(s2_agent._s2_queue) == 1
 
 
@@ -1602,7 +1622,8 @@ def test_rms_quadrature_stratified_dyn_and_decoupled_nominal_policy() -> None:
     # dyn_rmse=0.5 is extreme in Stratum 0 (p_dyn = 1/21) yet completely normal in Stratum 1 (p_dyn = 1.0).
     p_low = cal.conformal_p_value(5, pred_return=0.0, td_residual=0.0, raw_spread=1.0, dyn_rmse=0.5)
     p_high = cal.conformal_p_value(5, pred_return=100.0, td_residual=0.0, raw_spread=1.0, dyn_rmse=0.5)
-    assert p_low is not None and p_high is not None
+    assert p_low is not None
+    assert p_high is not None
     assert p_low == pytest.approx(min(1.0, 2.0 * (1.0 / 21.0)))
     assert p_high == pytest.approx(1.0)
 
@@ -1695,7 +1716,8 @@ def test_horizon_matched_value_spread_and_adapted_niche_scoring() -> None:
     st_long = wm.rollout_return_stats(s0, act_long, desc)
     latent_long_spread = st_long.head_returns.std(dim=0, unbiased=False)
     assert torch.allclose(st_long.value_spread, latent_long_spread, atol=1e-5)
-    assert st_short.state_delta_spread is not None and st_long.state_delta_spread is not None
+    assert st_short.state_delta_spread is not None
+    assert st_long.state_delta_spread is not None
 
     # Verify adapted _evaluate_niches uses horizon-normalized adapted rollout return rather than stale V_nom.
     cal = MondrianEnsembleCalibrator(
@@ -1782,7 +1804,8 @@ def test_conformal_serialization_and_cached_quantiles() -> None:
         ConformalConfig(alpha=1e-6, pac_delta=None, num_strata=1, fallback_strata=1, min_stratum_episodes=2)
     )
     tbl_inf = cal_inf.fit_horizon(25, preds[:5], targets[:5], spreads[:5])
-    assert math.isinf(tbl_inf.scales[0]) and math.isinf(tbl_inf.u_max)
+    assert math.isinf(tbl_inf.scales[0])
+    assert math.isinf(tbl_inf.u_max)
 
     for original in (cal, cal_inf):
         raw_json = json.dumps(original.to_dict(), allow_nan=False)
@@ -1791,8 +1814,10 @@ def test_conformal_serialization_and_cached_quantiles() -> None:
         assert restored.horizons == original.horizons
         for h in original.horizons:
             ta, tb = original.get_table(h), restored.get_table(h)
-            assert np.array_equal(ta.bin_edges, tb.bin_edges) and not tb.bin_edges.flags.writeable
-            assert np.array_equal(ta.scales, tb.scales) and not tb.scales.flags.writeable
+            assert np.array_equal(ta.bin_edges, tb.bin_edges)
+            assert not tb.bin_edges.flags.writeable
+            assert np.array_equal(ta.scales, tb.scales)
+            assert not tb.scales.flags.writeable
             assert ta.u_max == tb.u_max
             assert ta.cal_dyn_median == tb.cal_dyn_median
             assert ta.stratum_dyn_medians == tb.stratum_dyn_medians
@@ -1800,7 +1825,8 @@ def test_conformal_serialization_and_cached_quantiles() -> None:
             if ta.cal_scores is not None:
                 assert tb.cal_scores is not None
                 for sa, sb in zip(ta.cal_scores, tb.cal_scores, strict=True):
-                    assert np.array_equal(sa, sb) and not sb.flags.writeable
+                    assert np.array_equal(sa, sb)
+                    assert not sb.flags.writeable
 
 
 def test_residual_adapter_ring_buffer_dirty_and_lazy_reward(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1845,10 +1871,12 @@ def test_residual_adapter_ring_buffer_dirty_and_lazy_reward(monkeypatch: pytest.
     assert resolve_calls == 0  # Lazy rewards must NOT be evaluated before fit().
     assert [float(s[0].item()) for s, _, _ in lazy_adapter._buffer] == [2.0, 3.0, 4.0, 5.0]
 
-    assert lazy_adapter.fit() and eager_adapter.fit()
+    assert lazy_adapter.fit()
+    assert eager_adapter.fit()
     assert resolve_calls == 1
     assert np.isclose(lazy_adapter.predict_reward_offset(), eager_adapter.predict_reward_offset(), atol=1e-5)
-    assert lazy_adapter._affine_gain is not None and eager_adapter._affine_gain is not None
+    assert lazy_adapter._affine_gain is not None
+    assert eager_adapter._affine_gain is not None
     assert torch.allclose(lazy_adapter._affine_gain, eager_adapter._affine_gain, atol=1e-6)
 
     # _dirty short-circuit: second fit() must be a no-op.
@@ -1880,12 +1908,14 @@ def test_residual_adapter_ring_buffer_dirty_and_lazy_reward(monkeypatch: pytest.
 
     # 3. Legacy linear ridge fallback (nom_delta=None) uses _weights and leaves _affine_gain as None.
     ridge = ResidualDynamicsAdapter(4, 2, buffer_size=8, min_steps=3, ridge_lambda=1.0)
-    for i in range(4):
+    for _ in range(4):
         ridge.add(torch.randn(4), torch.randn(2), torch.randn(4), nom_delta=None)
     assert ridge.fit()
-    assert ridge._weights is not None and ridge._affine_gain is None
+    assert ridge._weights is not None
+    assert ridge._affine_gain is None
     pred_res = ridge.predict_correction(torch.zeros(4), torch.zeros(2))
-    assert pred_res.shape == (4,) and torch.all(torch.isfinite(pred_res))
+    assert pred_res.shape == (4,)
+    assert torch.all(torch.isfinite(pred_res))
 
 
 

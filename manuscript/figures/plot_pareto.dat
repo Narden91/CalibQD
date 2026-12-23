@@ -4,6 +4,6 @@ calibqd CalibQD 6.66 5313.6 352.5 4.5
 direct_takeover DT 12.33 5454.1 338.3 35.9
 unadapted_oos_mppi U-MPPI 6.67 5448.5 306.6 9.0
 multi_policy_router MPR 5.91 5299.9 240.6 13.6
-always_on_mpc MPC 44.91 1373.7 367.2 100.0
+always_on_mpc AO-MPC 44.91 1373.7 367.2 100.0
 soda_mpc_style SODA 28.91 1160.7 380.9 100.0
-always_on_ra_mppi RA-MPC 31.05 736.9 337.3 100.0
+always_on_ra_mppi AO-RA 31.05 736.9 337.3 100.0

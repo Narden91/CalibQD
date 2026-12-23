@@ -9,6 +9,7 @@ import subprocess
 import sys
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
@@ -34,8 +35,8 @@ from calibqd import (
     TrainConfig,
     ValueEnsemble,
     WorldModelConfig,
-    compute_bootstrapped_td_targets,
     compute_bc_descriptor,
+    compute_bootstrapped_td_targets,
     compute_mc_returns,
     distill_archive,
     evaluate_policies_imagined_return,
@@ -279,7 +280,8 @@ def test_cli_verify_config_rejects_invalid_and_import_isolation(tmp_path: Path) 
 def _load_script_module(name: str, rel_path: str):
     root = Path(__file__).resolve().parents[1]
     spec = importlib.util.spec_from_file_location(name, root / rel_path)
-    assert spec is not None and spec.loader is not None
+    assert spec is not None
+    assert spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
@@ -804,13 +806,17 @@ def test_stage_checkpoints_roundtrip_invalidation_and_cuda_graph_parity(
         seed=0, eval_episodes=1, max_eval_steps=5, uncertainty_source="rms",
         checkpoint_dir=ckpt_dir, world_model_mirror_path=mirror_wm,
     )
-    assert counters["wm"] == 1 and counters["cal"] == 1 and counters["bc"] == 2 and counters["qd"] == 1
+    assert counters["wm"] == 1
+    assert counters["cal"] == 1
+    assert counters["bc"] == 2
+    assert counters["qd"] == 1
     for fname in ("world_model.pt", "calibrators.json", "priors.pt", "archive.npz", "archive_meta.json", "actor.pt"):
         assert (ckpt_dir / fname).is_file(), f"Missing stage artifact {fname}"
     assert mirror_wm.is_file()
     # Flat mirror must stay directly readable by legacy load_checkpoint().
     wm_mirror = load_checkpoint(mirror_wm, torch.device("cpu"))
-    assert wm_mirror.state_dim == 17 and wm_mirror.action_dim == 6
+    assert wm_mirror.state_dim == 17
+    assert wm_mirror.action_dim == 6
     cal_payload = json.loads((ckpt_dir / "calibrators.json").read_text(encoding="utf-8"))
     assert set(cal_payload["calibrators"]) == {"value", "state_delta", "max", "rms"}
 
@@ -832,7 +838,10 @@ def test_stage_checkpoints_roundtrip_invalidation_and_cuda_graph_parity(
         seed=0, eval_episodes=1, max_eval_steps=5, uncertainty_source="rms",
         checkpoint_dir=ckpt_dir, world_model_mirror_path=mirror_wm,
     )
-    assert counters["wm"] == 0 and counters["cal"] == 0 and counters["bc"] == 0 and counters["qd"] == 1
+    assert counters["wm"] == 0
+    assert counters["cal"] == 0
+    assert counters["bc"] == 0
+    assert counters["qd"] == 1
 
     # 3. Bit-exact (0.0) CUDA Graph vs eager parity on score_mppi_batch and _rollout_candidates_in_world_model.
     if torch.cuda.is_available():
@@ -892,7 +901,8 @@ def test_stage_checkpoints_roundtrip_invalidation_and_cuda_graph_parity(
             wm_c, cal_c, sols_c, start_c, spec_c, 5, tdesc_c,
             uncertainty_source="rms", gamma=0.99, require_state_anchor=True, base_policy=base_c, _graph_runner=runner,
         )
-        assert not runner._disabled and runner._graph is not None
+        assert not runner._disabled
+        assert runner._graph is not None
         g_out = qd_mod.evaluate_candidates_in_world_model(
             wm_c, cal_c, sols_c, start_c, spec_c, 5, tdesc_c,
             uncertainty_source="rms", gamma=0.99, require_state_anchor=True, base_policy=base_c, _graph_runner=runner,

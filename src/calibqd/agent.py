@@ -126,7 +126,7 @@ def _get_wm_graph_cache(world_model: ValueEnsemble) -> dict[Any, Any]:
     cache = getattr(world_model, "_eval_graph_cache", None)
     if not isinstance(cache, dict):
         cache = {}
-        setattr(world_model, "_eval_graph_cache", cache)
+        world_model._eval_graph_cache = cache
     if len(cache) >= _MAX_EVAL_GRAPH_CACHE_ENTRIES:
         cache.clear()
     return cache
@@ -359,12 +359,10 @@ class ResidualDynamicsAdapter:
             self.reset()
             return dropped
 
-        assert (
-            self._s_buf is not None
-            and self._a_buf is not None
-            and self._dn_buf is not None
-            and self._da_buf is not None
-        )
+        assert self._s_buf is not None
+        assert self._a_buf is not None
+        assert self._dn_buf is not None
+        assert self._da_buf is not None
         old_slots = self._active_slots()
         kept_slots = [old_slots[i] for i in keep_pos]
         idx_t = torch.tensor(kept_slots, device=r_chr.device, dtype=torch.long)
@@ -461,14 +459,12 @@ class ResidualDynamicsAdapter:
                 raise ValueError(f"raw_reward must be finite; got {raw_reward}.")
 
         self._ensure_buffers(s.device)
-        assert (
-            self._buf_device is not None
-            and self._s_buf is not None
-            and self._a_buf is not None
-            and self._r_buf is not None
-            and self._dn_buf is not None
-            and self._da_buf is not None
-        )
+        assert self._buf_device is not None
+        assert self._s_buf is not None
+        assert self._a_buf is not None
+        assert self._r_buf is not None
+        assert self._dn_buf is not None
+        assert self._da_buf is not None
         dev = self._buf_device
         if s.device != dev:
             s = s.to(device=dev)
@@ -545,13 +541,11 @@ class ResidualDynamicsAdapter:
         else:
             self._reward_offset = 0.0
 
-        assert (
-            self._s_buf is not None
-            and self._a_buf is not None
-            and self._r_buf is not None
-            and self._dn_buf is not None
-            and self._da_buf is not None
-        )
+        assert self._s_buf is not None
+        assert self._a_buf is not None
+        assert self._r_buf is not None
+        assert self._dn_buf is not None
+        assert self._da_buf is not None
         if all(self._affine_valid[slot] for slot in active_slots):
             dn = self._chrono_slice(self._dn_buf)
             da = self._chrono_slice(self._da_buf)
@@ -914,7 +908,8 @@ def _rollout_warmstart_policy_fast(
                     cur_z = world_model.encode(cur_s, detach=True)
                     act = call_base_fn(cur_z, cur_s)
             else:
-                assert call_actor_fn is not None and desc_1 is not None
+                assert call_actor_fn is not None
+                assert desc_1 is not None
                 cur_z = world_model.encode(cur_s, detach=True)
                 act = call_actor_fn(cur_z, desc_1, cur_s)
             warm_actions.append(act.squeeze(0))
@@ -934,7 +929,8 @@ def _rollout_warmstart_policy_fast(
             if use_base:
                 act = call_base_fn(cur_z, step_s)
             else:
-                assert call_actor_fn is not None and desc_1 is not None
+                assert call_actor_fn is not None
+                assert desc_1 is not None
                 act = call_actor_fn(cur_z, desc_1, step_s)
             warm_actions.append(act.squeeze(0))
             cur_z = world_model.step_canonical_latent(cur_z, act)
@@ -2065,7 +2061,8 @@ class DualProcessAgent:
                 cache[key] = runner
 
             graph, buf_start_s, buf_actions, buf_cur_s, buf_desc, buf_g, buf_b, buf_rew_off, buf_out = runner
-            assert self.residual_adapter._affine_gain is not None and self.residual_adapter._affine_bias is not None
+            assert self.residual_adapter._affine_gain is not None
+            assert self.residual_adapter._affine_bias is not None
             buf_start_s.copy_(start_s)
             buf_actions.copy_(actions_t)
             buf_cur_s[0].copy_(cur_s)
@@ -2292,11 +2289,10 @@ class DualProcessAgent:
                                 assert head_ret is not None
                                 w_head_ret = head_ret + fac * self.world_model.predict_values_k(w_z_k_cached, desc_k_w)
                                 w_state_sp = torch.stack(spreads_g, dim=0).mean(dim=0)
-                        assert head_ret is not None and w_head_ret is not None and w_state_sp is not None
-                        if adapted:
-                            head_ret = head_ret / horizon_share
-                        else:
-                            head_ret = w_head_ret
+                        assert head_ret is not None
+                        assert w_head_ret is not None
+                        assert w_state_sp is not None
+                        head_ret = head_ret / horizon_share if adapted else w_head_ret
                         buf_out[0].copy_(head_ret.mean(dim=0))
                         buf_out[1].copy_(w_head_ret.mean(dim=0))
                         buf_out[2].copy_(w_head_ret.std(dim=0, unbiased=False))
@@ -2390,7 +2386,9 @@ class DualProcessAgent:
                     w_head_returns = head_returns + factor * self.world_model.predict_values_k(w_z_k_cached, desc_k_w)
                     w_state_spread = torch.stack(spreads, dim=0).mean(dim=0)
 
-            assert head_returns is not None and w_head_returns is not None and w_state_spread is not None
+            assert head_returns is not None
+            assert w_head_returns is not None
+            assert w_state_spread is not None
             if adapted:
                 # Under physics shift, nominal V_nom(s, c) reflects stale unperturbed physics and
                 # can outweigh adapted multi-step rewards by an order of magnitude. Rescale the

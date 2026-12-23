@@ -5,29 +5,38 @@
 \begin{tikzpicture}
 \begin{axis}[
     ybar,
-    bar width=9pt,
+    bar width=16pt,
     width=\linewidth,
-    height=4.7cm,
-    ymin=0, ymax=112,
+    height=4.9cm,
+    ymin=0, ymax=118,
     ylabel={Held-out coverage (\%)},
-    xlabel={Return stratum $g$},
+    xlabel={Return stratum $g$ ($n_g$ test episodes)},
     xtick={1,2,3,4},
-    xticklabels={$g{=}1$, $g{=}2$, $g{=}3$, $g{=}4$},
+    xticklabels={$g{=}1$ (42), $g{=}2$ (40), $g{=}3$ (34), $g{=}4$ (35)},
     ymajorgrids=true,
     grid style={dashed, gray!35},
-    legend style={at={(0.5,1.03)}, anchor=south, legend columns=2, column sep=6pt, draw=none, font=\scriptsize},
+    legend style={at={(0.5,1.03)}, anchor=south, legend columns=1, draw=none, font=\scriptsize},
     tick label style={font=\scriptsize},
     label style={font=\footnotesize},
     enlarge x limits=0.22,
 ]
-\addplot[fill=oiGrey!65, draw=black!70] table[x=stratum, y=raw_cov] {figures/plot_stratum_cov.dat};
-\addplot[fill=oiBlue!80, draw=black!80] table[x=stratum, y=mondrian_cov] {figures/plot_stratum_cov.dat};
+\addplot[
+    fill=oiBlue!80,
+    draw=black!80,
+    error bars/.cd,
+    y dir=both,
+    y explicit,
+    error bar style={line width=0.8pt, color=black!85},
+    error mark options={rotate=90, mark size=2.5pt, line width=0.8pt}
+] table[x=stratum, y=mondrian_cov, y error minus=ci_minus, y error plus=ci_plus] {figures/plot_stratum_cov.dat};
 \draw[oiVerm, dashed, thick] (axis cs:0.35,90) -- (axis cs:4.65,90);
-\node[font=\scriptsize, text=oiVerm, anchor=south west, inner sep=1pt] at (axis cs:0.38, 91.5) {$90\%$};
-\legend{Raw $1\sigma$ (pooled), Mondrian PAC}
+\node[font=\scriptsize, text=oiVerm, anchor=north west, inner sep=1.2pt, fill=white, fill opacity=0.90, text opacity=1] at (axis cs:0.42, 88.2) {$90\%$ PAC target};
+\draw[oiGrey!90!black, densely dotted, very thick] (axis cs:0.35,51.66) -- (axis cs:4.65,51.66);
+\node[font=\scriptsize, text=oiGrey!85!black, anchor=south west, inner sep=1.2pt, fill=white, fill opacity=0.90, text opacity=1] at (axis cs:0.42, 53.5) {Pooled raw $1\sigma$: $51.7\%$ ($68.3\%$ target)};
+\legend{Mondrian PAC (95\% Clopper--Pearson CI)}
 \end{axis}
 \end{tikzpicture}
-\caption{Per-stratum coverage.}
+\caption{Per-stratum PAC coverage versus pooled raw $1\sigma$.}
 \label{fig:calibration-cov}
 \end{subfigure}
 \hfill
@@ -38,12 +47,12 @@
     ybar,
     bar width=6.5pt,
     width=\linewidth,
-    height=4.7cm,
-    ymin=0.20, ymax=0.86,
+    height=4.9cm,
+    ymin=0.0, ymax=0.88,
     ylabel={Spearman rank correlation $\rho$},
     xlabel={Uncertainty signal},
     xtick={1,2,3,4},
-    xticklabels={Value, State-$\Delta$, Max, \textbf{RMS}},
+    xticklabels={Value, State-delta, Max, \textbf{$L_2$ quad.}},
     ymajorgrids=true,
     grid style={dashed, gray!35},
     legend style={at={(0.5,1.03)}, anchor=south, legend columns=3, column sep=5pt, draw=none, font=\scriptsize},
@@ -55,13 +64,13 @@
 \addplot[fill=oiTeal!75, draw=black!75] table[x=idx, y=test_rho] {figures/plot_rho.dat};
 \addplot[fill=oiOrange!85, draw=black!80] table[x=idx, y=probe_rho] {figures/plot_rho.dat};
 \draw[oiVerm, dashed, thick] (axis cs:0.4,0.72) -- (axis cs:4.6,0.72);
-\node[font=\scriptsize, text=oiVerm, anchor=south west, inner sep=1pt] at (axis cs:0.50, 0.735) {$\rho{=}0.72$};
+\node[font=\scriptsize, text=oiVerm, anchor=south west, inner sep=1.2pt, fill=white, fill opacity=0.90, text opacity=1] at (axis cs:0.48, 0.742) {$\rho{=}0.72$ target};
 \legend{Val, Test, Probe}
 \end{axis}
 \end{tikzpicture}
-\caption{Error-ranking correlation.}
+\caption{Error-ranking correlation across signals.}
 \label{fig:calibration-rho}
 \end{subfigure}
-\caption{Short-horizon ($w{=}5$) calibration on \texttt{Walker2d-v5} ($n{=}151$ test episodes). \textbf{(a)}~Mondrian PAC per-stratum coverage versus pooled raw $1\sigma$ coverage ($51.7\%$). \textbf{(b)}~Spearman error-ranking correlation across uncertainty signals.}
+\caption{Short-horizon ($w{=}5$) calibration on \texttt{Walker2d-v5} ($n{=}151$ held-out test episodes). \textbf{(a)}~Per-stratum Mondrian PAC coverage with exact $95\%$ Clopper--Pearson confidence intervals against the $90\%$ PAC target (dashed) and pooled raw $1\sigma$ coverage ($51.7\%$, dotted, $68.3\%$ Gaussian target). \textbf{(b)}~Spearman error-ranking correlation on validation, held-out test, and combined probes (zero-based axis).}
 \label{fig:calibration}
 \end{figure}

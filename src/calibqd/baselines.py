@@ -32,7 +32,6 @@ from calibqd.agent import (
     _validate_flat_finite_no_transfer,
     _world_model_device_dtype,
     run_mppi_plan_with_mean,
-    select_ucb_index,
 )
 from calibqd.config import AgentConfig
 from calibqd.conformal import MondrianEnsembleCalibrator
@@ -1222,54 +1221,57 @@ class MultiPolicyRouterBaseline:
         if not confirmed_violation:
             self._s2_action_queue.clear()
             self._s2_last_adapted = False
-            if (not single_violation) and (not cusum_alert):
-                if self._active_niche != self.nominal_niche or self._switched_from_nominal:
-                    self._post_switch_clean_windows += 1
-                    if self._post_switch_clean_windows >= self.config.rollback_clean_windows:
-                        self._switched_from_nominal = False
-                        if self._active_niche != self.nominal_niche:
-                            q_np, u_score = self._evaluate_elites(s)
-                            disc_counts = self._ucb_counts * self.config.ucb_discount
-                            safe_scores = _compute_ucb_scores_vector(
-                                q_np, u_score, disc_counts, self._step, self.config
+            if (
+                (not single_violation)
+                and (not cusum_alert)
+                and (self._active_niche != self.nominal_niche or self._switched_from_nominal)
+            ):
+                self._post_switch_clean_windows += 1
+                if self._post_switch_clean_windows >= self.config.rollback_clean_windows:
+                    self._switched_from_nominal = False
+                    if self._active_niche != self.nominal_niche:
+                        q_np, u_score = self._evaluate_elites(s)
+                        disc_counts = self._ucb_counts * self.config.ucb_discount
+                        safe_scores = _compute_ucb_scores_vector(
+                            q_np, u_score, disc_counts, self._step, self.config
+                        )
+                        tau_oos = self.config.tau_oos_multiplier * self.calibrator.u_max(w)
+                        nom_ok = bool(
+                            np.isfinite(u_score[self.nominal_niche])
+                            and u_score[self.nominal_niche] <= tau_oos
+                        )
+                        nom_score = safe_scores[self.nominal_niche]
+                        cur_score = safe_scores[self._active_niche]
+                        nom_beats = (
+                            (nom_score >= cur_score + self.config.switch_margin)
+                            if self.config.switch_margin > 0.0
+                            else (nom_score > cur_score)
+                        )
+                        if nom_ok and nom_beats:
+                            self._ucb_counts *= self.config.ucb_discount
+                            self._ucb_counts[self.nominal_niche] += 1.0
+                            self._active_niche = self.nominal_niche
+                            self._switched_from_nominal = False
+                            self._post_switch_clean_windows = 0
+                            self._window.clear()
+                            self._dyn_rmse_window.clear()
+                            self._steps_since_check = 0
+                            self._violation_streak = 0
+                            self._in_alert = False
+                            self._cusum_score = 0.0
+                            self._s2_action_queue.clear()
+                            self._s2_last_adapted = False
+                            action = self._elite_action(s, self._active_niche)
+                            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                            return action, StepInfo(
+                                "niche_switch",
+                                self._active_niche,
+                                td_res,
+                                thresh,
+                                float(u_score[self.nominal_niche]),
+                                False,
+                                elapsed_ms,
                             )
-                            tau_oos = self.config.tau_oos_multiplier * self.calibrator.u_max(w)
-                            nom_ok = bool(
-                                np.isfinite(u_score[self.nominal_niche])
-                                and u_score[self.nominal_niche] <= tau_oos
-                            )
-                            nom_score = safe_scores[self.nominal_niche]
-                            cur_score = safe_scores[self._active_niche]
-                            nom_beats = (
-                                (nom_score >= cur_score + self.config.switch_margin)
-                                if self.config.switch_margin > 0.0
-                                else (nom_score > cur_score)
-                            )
-                            if nom_ok and nom_beats:
-                                self._ucb_counts *= self.config.ucb_discount
-                                self._ucb_counts[self.nominal_niche] += 1.0
-                                self._active_niche = self.nominal_niche
-                                self._switched_from_nominal = False
-                                self._post_switch_clean_windows = 0
-                                self._window.clear()
-                                self._dyn_rmse_window.clear()
-                                self._steps_since_check = 0
-                                self._violation_streak = 0
-                                self._in_alert = False
-                                self._cusum_score = 0.0
-                                self._s2_action_queue.clear()
-                                self._s2_last_adapted = False
-                                action = self._elite_action(s, self._active_niche)
-                                elapsed_ms = (time.perf_counter() - t0) * 1000.0
-                                return action, StepInfo(
-                                    "niche_switch",
-                                    self._active_niche,
-                                    td_res,
-                                    thresh,
-                                    float(u_score[self.nominal_niche]),
-                                    False,
-                                    elapsed_ms,
-                                )
             action = self._elite_action(s, self._active_niche)
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             return action, StepInfo("system1", self._active_niche, td_res, thresh, None, False, elapsed_ms)

@@ -14,7 +14,7 @@ from numpy.typing import NDArray
 from torch import Tensor
 
 from calibqd.config import TrainConfig
-from calibqd.qd import PolicySpec, batched_policy_actions
+from calibqd.qd import PolicySpec
 from calibqd.world_model import ValueEnsemble, _build_mlp, set_seed
 
 
@@ -86,7 +86,8 @@ class BaseBCPolicy(nn.Module):
         if self.uses_raw_state and state is not None and self.state_net is not None:
             obs_mean = self.obs_mean
             obs_std = self.obs_std
-            assert isinstance(obs_mean, Tensor) and isinstance(obs_std, Tensor)
+            assert isinstance(obs_mean, Tensor)
+            assert isinstance(obs_std, Tensor)
             s = state.detach().to(device=obs_mean.device, dtype=obs_mean.dtype)
             s_norm = (s - obs_mean) / obs_std
             return torch.tanh(self.state_net(s_norm)) * self.action_scale
@@ -392,7 +393,9 @@ def train_base_bc_policy(
             total_acc.zero_()
 
         if use_cuda_graph:
-            assert graph_stream is not None and static_z is not None and static_a is not None
+            assert graph_stream is not None
+            assert static_z is not None
+            assert static_a is not None
             graph_stream.wait_stream(torch.cuda.current_stream(device))
             with torch.cuda.stream(graph_stream):
                 for b_idx in range(n_full):
@@ -748,7 +751,9 @@ def distill_archive(
         actor.train()
         train_loss_acc.zero_()
         if use_cuda_graph:
-            assert graph_stream is not None and static_s_idx is not None and static_e_idx is not None
+            assert graph_stream is not None
+            assert static_s_idx is not None
+            assert static_e_idx is not None
             graph_stream.wait_stream(torch.cuda.current_stream(device))
             with torch.cuda.stream(graph_stream):
                 for _ in range(steps_per_epoch):

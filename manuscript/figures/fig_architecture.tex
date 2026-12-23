@@ -1,6 +1,6 @@
 \begin{figure}[t]
 \centering
 \includegraphics[width=0.90\textwidth]{figures/fig1_architecture.pdf}
-\caption{CalibQD architecture (\Cref{sec:methods-offline,sec:methods-online}). \textbf{(a)}~Offline ensemble training, Mondrian PAC calibration, decoupled-prior CMA-MAE search, and single-actor distillation. \textbf{(b)}~Online stride-$w$ monitoring across reactive control, backup switching, and diagonal-affine RA-MPPI. LCB: lower confidence bound; RMSE: root-mean-square error.}
+\caption{CalibQD architecture (\Cref{sec:methods-offline,sec:methods-online}). \textbf{(a)}~Offline training of the value-predictive latent and detached state-delta ensembles, paired-horizon conformal tables ($w{=}5$ Mondrian PAC with normalized $L_2$ quadrature; $H{=}25$ split conformal), decoupled-prior CMA-MAE search, and single-actor distillation. \textbf{(b)}~Online stride-$w$ monitoring routing from the monitor to Tier~1 (reactive System~1), Tier~2 (zero-search backup switching scored by horizon-normalized $\hat{Q}_{\text{adapt}}$ at $L_{\text{sel}}{=}2w$), and Tier~3 (System~2, S2, diagonal-affine RA-MPPI). LCB: lower confidence bound; OOS: out-of-support; RMSE: root-mean-square error; UCB: upper confidence bound.}
 \label{fig:architecture}
 \end{figure}

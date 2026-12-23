@@ -1,4 +1,4 @@
-\begin{thebibliography}{72}
+\begin{thebibliography}{76}
 \providecommand{\natexlab}[1]{#1}
 \providecommand{\url}[1]{\texttt{#1}}
 \expandafter\ifx\csname urlstyle\endcsname\relax
@@ -101,7 +101,7 @@ Kurtland Chua, Roberto Calandra, Rowan McAllister, and Sergey Levine.
 \newblock Deep reinforcement learning in a handful of trials using
   probabilistic dynamics models.
 \newblock In \emph{Advances in Neural Information Processing Systems},
-  volume~31, pages 4754--4765. Curran Associates, Inc., 2018.
+  volume~31, pages 4759--4770. Curran Associates, Inc., 2018.
 \newblock URL
   \url{https://proceedings.neurips.cc/paper_files/paper/2018/file/3de568f8597b94bda53149c7d7f5958c-Paper.pdf}.
 
@@ -176,6 +176,14 @@ Matthew~C. Fontaine and Stefanos Nikolaidis.
 \newblock In \emph{Proceedings of the Genetic and Evolutionary Computation
   Conference (GECCO '23)}, pages 456--465. ACM, 2023.
 \newblock \doi{10.1145/3583131.3590389}.
+
+\bibitem[Fujimoto and Gu(2021)]{fujimoto2021td3bc}
+Scott Fujimoto and Shixiang~Shane Gu.
+\newblock A minimalist approach to offline reinforcement learning.
+\newblock In \emph{Advances in Neural Information Processing Systems},
+  volume~34, pages 20132--20145. Curran Associates, Inc., 2021.
+\newblock URL
+  \url{https://proceedings.neurips.cc/paper_files/paper/2021/hash/a8166da05c5a094f7dc03724b41886e5-Abstract.html}.
 
 \bibitem[Gaier et~al.(2018)Gaier, Asteroth, and Mouret]{gaier2018sail}
 Adam Gaier, Alexander Asteroth, and Jean-Baptiste Mouret.
@@ -317,7 +325,21 @@ Andreas Kirsch.
 \newblock \emph{Transactions on Machine Learning Research}, 2025.
 \newblock ISSN 2835-8856.
 \newblock URL \url{https://openreview.net/forum?id=ON7dtdEHVQ}.
-\newblock Expert Certification.
+
+\bibitem[Kostrikov et~al.(2022)Kostrikov, Nair, and Levine]{kostrikov2022iql}
+Ilya Kostrikov, Ashvin Nair, and Sergey Levine.
+\newblock Offline reinforcement learning with implicit {Q}-learning.
+\newblock In \emph{The Tenth International Conference on Learning
+  Representations (ICLR)}, 2022.
+\newblock URL \url{https://openreview.net/forum?id=68n2s9ZJWF8}.
+
+\bibitem[Kumar et~al.(2020)Kumar, Zhou, Tucker, and Levine]{kumar2020cql}
+Aviral Kumar, Aurick Zhou, George Tucker, and Sergey Levine.
+\newblock Conservative {Q}-learning for offline reinforcement learning.
+\newblock In \emph{Advances in Neural Information Processing Systems},
+  volume~33, pages 1179--1191. Curran Associates, Inc., 2020.
+\newblock URL
+  \url{https://proceedings.neurips.cc/paper_files/paper/2020/hash/0d2b2061826a5df3221116a5085a6052-Abstract.html}.
 
 \bibitem[Lebovitz et~al.(2023)Lebovitz, Cavigelli, Magno, and
   M{\"u}ller]{lebovitz2023cascades}
@@ -326,6 +348,15 @@ Luzian Lebovitz, Lukas Cavigelli, Michele Magno, and Lorenz~K. M{\"u}ller.
 \newblock \emph{Transactions on Machine Learning Research}, 2023.
 \newblock ISSN 2835-8856.
 \newblock URL \url{https://openreview.net/forum?id=obB415rg8q}.
+
+\bibitem[Lei et~al.(2018)Lei, G'Sell, Rinaldo, Tibshirani, and
+  Wasserman]{lei2018distribution}
+Jing Lei, Max G'Sell, Alessandro Rinaldo, Ryan~J. Tibshirani, and Larry
+  Wasserman.
+\newblock Distribution-free predictive inference for regression.
+\newblock \emph{Journal of the American Statistical Association}, 113\penalty0
+  (523):\penalty0 1094--1111, 2018.
+\newblock \doi{10.1080/01621459.2017.1307116}.
 
 \bibitem[Li et~al.(2026)Li, Han, Su, Wu, Huang, You, Wang, and Xu]{li2026wams}
 Wenhao Li, Yu~Han, Xiu Su, Dehao Wu, Keke Huang, Shan You, Fei Wang, and Chang
@@ -425,7 +456,7 @@ Yaniv Ovadia, Emily Fertig, Jie Ren, Zachary Nado, D.~Sculley, Sebastian
 \newblock Can you trust your model's uncertainty? {E}valuating predictive
   uncertainty under dataset shift.
 \newblock In \emph{Advances in Neural Information Processing Systems},
-  volume~32, pages 13991--14002. Curran Associates, Inc., 2019.
+  volume~32, pages 13969--13980. Curran Associates, Inc., 2019.
 \newblock URL
   \url{https://proceedings.neurips.cc/paper_files/paper/2019/file/8558cb408c1d76621371888657d2eb1d-Paper.pdf}.
 
