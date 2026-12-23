@@ -7,7 +7,7 @@
     ybar,
     bar width=9pt,
     width=\linewidth,
-    height=5.2cm,
+    height=4.7cm,
     ymin=0, ymax=112,
     ylabel={Held-out coverage (\%)},
     xlabel={Return stratum $g$},
@@ -24,7 +24,7 @@
 \addplot[fill=oiBlue!80, draw=black!80] table[x=stratum, y=mondrian_cov] {figures/plot_stratum_cov.dat};
 \draw[oiVerm, dashed, thick] (axis cs:0.35,90) -- (axis cs:4.65,90);
 \node[font=\scriptsize, text=oiVerm, anchor=south west, inner sep=1pt] at (axis cs:0.38, 91.5) {$90\%$};
-\legend{Raw $1\sigma$, Mondrian PAC}
+\legend{Raw $1\sigma$ (pooled), Mondrian PAC}
 \end{axis}
 \end{tikzpicture}
 \caption{Per-stratum coverage.}
@@ -38,7 +38,7 @@
     ybar,
     bar width=6.5pt,
     width=\linewidth,
-    height=5.2cm,
+    height=4.7cm,
     ymin=0.20, ymax=0.86,
     ylabel={Spearman rank correlation $\rho$},
     xlabel={Uncertainty signal},
@@ -62,6 +62,6 @@
 \caption{Error-ranking correlation.}
 \label{fig:calibration-rho}
 \end{subfigure}
-\caption{Short-horizon ($w{=}5$) uncertainty calibration and ranking on \texttt{Walker2d-v5} ($n{=}151$ test episodes). \textbf{(a)}~PAC Mondrian calibration lifts coverage from $51.7\%$ raw $1\sigma$ to $97.1\%$--$100.0\%$ across all four return strata. \textbf{(b)}~RMS quadrature ranks rollout error highest on validation, test, and combined probes ($0.7338$).}
+\caption{Short-horizon ($w{=}5$) calibration on \texttt{Walker2d-v5} ($n{=}151$ test episodes). \textbf{(a)}~Mondrian PAC per-stratum coverage versus pooled raw $1\sigma$ coverage ($51.7\%$). \textbf{(b)}~Spearman error-ranking correlation across uncertainty signals.}
 \label{fig:calibration}
 \end{figure}

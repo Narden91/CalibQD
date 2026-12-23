@@ -1,6 +1,6 @@
-\begin{figure}[!tbp]
+\begin{figure}[t]
 \centering
-\includegraphics[width=\textwidth]{figures/fig1_architecture.pdf}
-\caption{\textbf{CalibQD architecture.} \textbf{a}~Offline synthesis trains a value-predictive ensemble and a detached state-delta ensemble, fits paired-horizon Mondrian PAC bounds on held-out episodes, evolves a decoupled-prior CMA-MAE archive, and distills elites into one latent actor $\pi_\psi$ alongside nominal policy $\pi_{\text{nom}}$. \textbf{b}~Online deployment monitors stride-$w$ residuals, holds fast System~1 control by default, switches to an adapted-reward archive skill under shift, and escalates to diagonal-affine RA-MPPI when archive skills leave support (\Cref{sec:method-wm,sec:method-calibration,sec:method-qd,sec:method-online}).}
+\includegraphics[width=0.90\textwidth]{figures/fig1_architecture.pdf}
+\caption{CalibQD architecture (\Cref{sec:methods-offline,sec:methods-online}). \textbf{(a)}~Offline ensemble training, Mondrian PAC calibration, decoupled-prior CMA-MAE search, and single-actor distillation. \textbf{(b)}~Online stride-$w$ monitoring across reactive control, backup switching, and diagonal-affine RA-MPPI. LCB: lower confidence bound; RMSE: root-mean-square error.}
 \label{fig:architecture}
 \end{figure}

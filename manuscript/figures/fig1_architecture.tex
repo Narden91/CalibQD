@@ -83,29 +83,35 @@
   (0.0, 5.38) rectangle (16.0, 10.06);
 
 % Panel A Header
-\node[anchor=west, font=\fontsize{8.8}{9.6}\selectfont\bfseries, text=inkDark] at (0.20, 9.80) {a};
-\node[anchor=west, font=\fontsize{8.0}{8.8}\selectfont\bfseries, text=inkDark] at (0.52, 9.80) {Offline Synthesis};
+\node[anchor=west, font=\fontsize{8.5}{9.3}\selectfont\bfseries, text=inkDark] at (0.18, 9.80) {(a)};
+\node[anchor=west, font=\fontsize{8.0}{8.8}\selectfont\bfseries, text=inkDark] at (0.68, 9.80) {Offline Synthesis};
 
 % --- A1: Offline Dataset (x = 0.25 .. 2.45, y = 6.02 .. 9.04) ---
 \filldraw[fill=white, draw=palTeal, line width=0.8pt, rounded corners=2.5pt]
   (0.25, 6.02) rectangle (2.45, 9.04);
-\node[lbl] at (1.35, 8.80) {Offline Dataset};
+\node[lbl] at (1.35, 8.82) {Offline Dataset};
 
 \filldraw[fill=palTealBg, draw=palTeal!80, line width=0.55pt, rounded corners=1.5pt]
-  (0.42, 7.16) rectangle (2.28, 8.52);
-\draw[palTeal, line width=0.85pt] plot[smooth] coordinates {(0.56,8.24) (0.86,8.34) (1.20,8.27) (1.58,8.38) (1.92,8.31) (2.14,8.39)};
-\draw[palSky!85!black, line width=0.7pt] plot[smooth] coordinates {(0.56,7.92) (0.90,8.02) (1.25,7.88) (1.60,7.99) (1.94,7.91) (2.14,7.96)};
-\draw[palOliveDark!85, line width=0.65pt] plot[smooth] coordinates {(0.56,7.64) (0.92,7.70) (1.30,7.62) (1.68,7.68) (2.14,7.63)};
-\node[font=\fontsize{6.2}{7.0}\selectfont\bfseries, text=palTeal] at (1.35, 7.36) {$\mathcal{D}_{\text{train}}$ (80\%)};
+  (0.42, 7.56) rectangle (2.28, 8.58);
+\draw[palTeal, line width=0.85pt] plot[smooth] coordinates {(0.56,8.36) (0.86,8.44) (1.20,8.38) (1.58,8.46) (1.92,8.40) (2.14,8.47)};
+\draw[palSky!85!black, line width=0.7pt] plot[smooth] coordinates {(0.56,8.12) (0.90,8.20) (1.25,8.09) (1.60,8.18) (1.94,8.11) (2.14,8.15)};
+\draw[palOliveDark!85, line width=0.65pt] plot[smooth] coordinates {(0.56,7.91) (0.92,7.96) (1.30,7.89) (1.68,7.94) (2.14,7.90)};
+\node[font=\fontsize{6.1}{6.8}\selectfont\bfseries, text=palTeal] at (1.35, 7.71) {$\mathcal{D}_{\text{train}}$ (80\%)};
 
-\draw[lineGray, densely dotted, line width=0.6pt] (0.42, 7.03) -- (2.28, 7.03);
+\draw[lineGray, densely dotted, line width=0.55pt] (0.42, 7.48) -- (2.28, 7.48);
 
 \filldraw[fill=palSandBg, draw=palSandDark, line width=0.55pt, densely dashed, rounded corners=1.5pt]
-  (0.42, 6.18) rectangle (2.28, 6.90);
+  (0.42, 6.72) rectangle (2.28, 7.40);
 \foreach \xx in {0.62, 0.96, 1.30, 1.64, 1.98} {%
-  \filldraw[fill=palSand, draw=palSandDark, line width=0.4pt, rounded corners=0.5pt] (\xx, 6.58) rectangle ++(0.17, 0.21);%
+  \filldraw[fill=palSand, draw=palSandDark, line width=0.4pt, rounded corners=0.5pt] (\xx, 7.11) rectangle ++(0.17, 0.19);%
 }
-\node[font=\fontsize{6.2}{7.0}\selectfont\bfseries, text=palSandDark] at (1.35, 6.36) {$\mathcal{D}_{\text{cal}}$ (15\%)};
+\node[font=\fontsize{6.1}{6.8}\selectfont\bfseries, text=palSandDark] at (1.35, 6.89) {$\mathcal{D}_{\text{cal}}$ (15\%)};
+
+\draw[lineGray, densely dotted, line width=0.55pt] (0.42, 6.64) -- (2.28, 6.64);
+
+\filldraw[fill=panelBg, draw=lineGray, line width=0.55pt, densely dashed, rounded corners=1.5pt]
+  (0.42, 6.14) rectangle (2.28, 6.56);
+\node[font=\fontsize{6.0}{6.7}\selectfont\bfseries, text=inkMuted] at (1.35, 6.35) {$\mathcal{D}_{\text{test}}$ (5\%)};
 
 % --- A2: World Model (x = 3.05 .. 5.95, y = 6.02 .. 9.04) ---
 \filldraw[fill=white, draw=lineGray!85, line width=0.6pt, rounded corners=2.5pt]
@@ -198,8 +204,8 @@
 
 % --- Offline Flow Arrows ---
 \draw[arr] (2.45, 7.82) -- (3.05, 7.82);
-\draw[sarr, line width=0.75pt] (1.35, 9.04) -- (1.35, 9.42) -- node[above=-0.5pt, font=\fontsize{5.9}{6.7}\selectfont\bfseries, text=palTeal]{top-20\% BC} (14.45, 9.42) -- (14.45, 9.04);
-\draw[arr, draw=palSandDark] (1.35, 6.02) -- (1.35, 5.66) -- node[above=-0.5pt, font=\fontsize{5.9}{6.7}\selectfont\bfseries, text=palSandDark]{held-out slices} (7.85, 5.66) -- (7.85, 6.02);
+\draw[sarr, line width=0.75pt] (1.35, 9.04) -- (1.35, 9.42) -- node[above=-0.5pt, font=\fontsize{5.9}{6.7}\selectfont\bfseries, text=palTeal]{top-30\% BC} (14.45, 9.42) -- (14.45, 9.04);
+\draw[arr, draw=palSandDark] (1.35, 6.02) -- (1.35, 5.66) -- node[above=-0.5pt, font=\fontsize{5.9}{6.7}\selectfont\bfseries, text=palSandDark]{$\mathcal{D}_{\text{cal}}$ slices} (7.85, 5.66) -- (7.85, 6.02);
 \draw[arr] (5.95, 7.70) -- (6.55, 7.70);
 \draw[arr] (9.15, 7.70) -- (9.75, 7.70);
 \draw[arr] (12.55, 6.74) -- (13.15, 6.74);
@@ -209,7 +215,7 @@
 % ============================================================================
 \draw[darr] (4.32, 5.38) -- (4.32, 4.68);
 \drawPadlock{4.32}{5.03}
-\node[font=\fontsize{5.8}{6.6}\selectfont, text=inkMuted, anchor=west] at (4.50, 5.03) {WM, $w$-tables};
+\node[font=\fontsize{5.8}{6.6}\selectfont, text=inkMuted, anchor=west] at (4.50, 5.03) {World model, $w$-tables};
 
 \draw[darr] (11.18, 5.38) -- (11.18, 4.68);
 \drawPadlock{11.18}{5.14}
@@ -225,8 +231,8 @@
 \filldraw[fill=panelBg, draw=lineGray!55, line width=0.5pt, rounded corners=3pt]
   (0.0, 0.62) rectangle (16.0, 4.68);
 
-\node[anchor=west, font=\fontsize{8.8}{9.6}\selectfont\bfseries, text=inkDark] at (0.20, 4.42) {b};
-\node[anchor=west, font=\fontsize{8.0}{8.8}\selectfont\bfseries, text=inkDark] at (0.52, 4.42) {Online Three-Tier Deployment};
+\node[anchor=west, font=\fontsize{8.5}{9.3}\selectfont\bfseries, text=inkDark] at (0.18, 4.42) {(b)};
+\node[anchor=west, font=\fontsize{8.0}{8.8}\selectfont\bfseries, text=inkDark] at (0.68, 4.42) {Online Three-Tier Deployment};
 
 % --- B1: Environment + Rolling Buffer (x = 0.25 .. 2.35, y = 1.62 .. 3.74) ---
 \filldraw[fill=white, draw=inkDark!75, line width=0.8pt, rounded corners=2.5pt]
@@ -271,10 +277,10 @@
   (7.08, 2.88) -- (6.92, 2.58) -- (7.06, 2.58) -- (6.96, 2.28) -- (7.26, 2.64) -- (7.11, 2.64) -- cycle;
 \node[font=\fontsize{6.6}{7.4}\selectfont\bfseries, text=inkDark, anchor=west] at (7.38, 2.60) {$\pi_{\text{nom}}$ or $\pi_\psi$};
 
-% --- B4: Tier 2 Niche Switch (x = 9.85 .. 12.50, y = 1.62 .. 3.74) ---
+% --- B4: Tier 2 Backup Switch (x = 9.85 .. 12.50, y = 1.62 .. 3.74) ---
 \filldraw[fill=palOliveBg, draw=palOliveDark, line width=0.95pt, rounded corners=2.5pt]
   (9.85, 1.62) rectangle (12.50, 3.74);
-\node[lbl, text=palOliveDark] at (11.18, 3.50) {Tier 2: Niche Switch};
+\node[font=\fontsize{6.6}{7.4}\selectfont\bfseries, text=palOliveDark] at (11.18, 3.50) {Tier 2: Backup Switch};
 
 \def\ngx{10.10}\def\ngy{2.12}\def\ncs{0.23}
 \foreach \r in {0,...,3}{%

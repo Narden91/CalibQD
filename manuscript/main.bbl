@@ -1,4 +1,4 @@
-\begin{thebibliography}{79}
+\begin{thebibliography}{72}
 \providecommand{\natexlab}[1]{#1}
 \providecommand{\url}[1]{\texttt{#1}}
 \expandafter\ifx\csname urlstyle\endcsname\relax
@@ -135,12 +135,6 @@ Robin Dunn, Larry Wasserman, and Aaditya Ramdas.
   (544):\penalty0 2491--2502, 2023.
 \newblock \doi{10.1080/01621459.2022.2060112}.
 
-\bibitem[Eliades and Papadopoulos(2024)]{eliades2024icm}
-Charalambos Eliades and Harris Papadopoulos.
-\newblock {ICM} ensemble with novel betting functions for concept drift.
-\newblock \emph{Machine Learning}, 113\penalty0 (9):\penalty0 6911--6944, 2024.
-\newblock \doi{10.1007/s10994-024-06593-0}.
-
 \bibitem[Faldor et~al.(2023)Faldor, Chalumeau, Flageat, and
   Cully]{faldor2023dcg}
 Maxence Faldor, F{\'e}lix Chalumeau, Manon Flageat, and Antoine Cully.
@@ -158,15 +152,6 @@ Maxence Faldor, F{\'e}lix Chalumeau, Manon Flageat, and Antoine Cully.
 \newblock \emph{ACM Transactions on Evolutionary Learning and Optimization},
   5\penalty0 (1):\penalty0 1--35, 2025.
 \newblock \doi{10.1145/3696426}.
-
-\bibitem[Feldman et~al.(2026)Feldman, Vincent, Adang, Low, and
-  Schwager]{feldman2026safety}
-Aaron~O. Feldman, Joseph~A. Vincent, Maximilian Adang, JunEn Low, and Mac
-  Schwager.
-\newblock Learning robot safety from sparse human feedback using conformal
-  prediction.
-\newblock \emph{IEEE Transactions on Robotics}, 42:\penalty0 2824--2842, 2026.
-\newblock \doi{10.1109/TRO.2026.3706570}.
 
 \bibitem[Flageat and Cully(2024)]{flageat2024uqd}
 Manon Flageat and Antoine Cully.
@@ -367,13 +352,6 @@ Bryan Lim, Alexander Reichenbach, and Antoine Cully.
   Conference (GECCO '22)}, pages 86--94. ACM, 2022{\natexlab{b}}.
 \newblock \doi{10.1145/3512290.3528715}.
 
-\bibitem[Lim et~al.(2023)Lim, Allard, Grillotti, and Cully]{lim2023accelerated}
-Bryan Lim, Maxime Allard, Luca Grillotti, and Antoine Cully.
-\newblock Accelerated quality-diversity through massive parallelism.
-\newblock \emph{Transactions on Machine Learning Research}, 2023.
-\newblock ISSN 2835-8856.
-\newblock URL \url{https://openreview.net/forum?id=znNITCJyTI}.
-
 \bibitem[Lindemann et~al.(2023)Lindemann, Cleaveland, Shim, and
   Pappas]{lindemann2023safe}
 Lars Lindemann, Matthew Cleaveland, Gihyun Shim, and George~J. Pappas.
@@ -381,15 +359,6 @@ Lars Lindemann, Matthew Cleaveland, Gihyun Shim, and George~J. Pappas.
 \newblock \emph{IEEE Robotics and Automation Letters}, 8\penalty0 (8):\penalty0
   5116--5123, 2023.
 \newblock \doi{10.1109/LRA.2023.3292071}.
-
-\bibitem[Lindemann et~al.(2025)Lindemann, Zhao, Yu, Pappas, and
-  Deshmukh]{lindemann2025formal}
-Lars Lindemann, Yiqi Zhao, Xinyi Yu, George~J. Pappas, and Jyotirmoy~V.
-  Deshmukh.
-\newblock Formal verification and control with conformal prediction: Practical
-  safety guarantees for autonomous systems.
-\newblock \emph{IEEE Control Systems}, 45\penalty0 (6):\penalty0 72--122, 2025.
-\newblock \doi{10.1109/MCS.2025.3611545}.
 
 \bibitem[Loshchilov et~al.(2019)Loshchilov, Glasmachers, and
   Beyer]{loshchilov2019lmmaes}
@@ -441,12 +410,6 @@ Devesh Nath, Anutam Srinivasan, Haoran Yin, Ruitong Jiang, Jeffrey Fang, and
 \newblock arXiv preprint arXiv:2606.15594, 2026.
 \newblock URL \url{https://arxiv.org/abs/2606.15594}.
 
-\bibitem[Norby et~al.(2024)Norby, Tajbakhsh, Yang, and Johnson]{norby2024acmpc}
-Joseph Norby, Ardalan Tajbakhsh, Yanhao Yang, and Aaron~M. Johnson.
-\newblock Adaptive complexity model predictive control.
-\newblock \emph{IEEE Transactions on Robotics}, 40:\penalty0 4615--4634, 2024.
-\newblock \doi{10.1109/TRO.2024.3410408}.
-
 \bibitem[O'Connell et~al.(2022)O'Connell, Shi, Shi, Azizzadenesheli,
   Anandkumar, Yue, and Chung]{oconnell2022neuralfly}
 Michael O'Connell, Guanya Shi, Xichen Shi, Kamyar Azizzadenesheli, Anima
@@ -475,14 +438,6 @@ Rafael~Figueiredo Prudencio, Marcos R. O.~A. Maximo, and Esther~Luna Colombini.
   35\penalty0 (8):\penalty0 10237--10257, 2024.
 \newblock \doi{10.1109/TNNLS.2023.3250269}.
 
-\bibitem[Romano et~al.(2019)Romano, Patterson, and Cand{\`e}s]{romano2019cqr}
-Yaniv Romano, Evan Patterson, and Emmanuel~J. Cand{\`e}s.
-\newblock Conformalized quantile regression.
-\newblock In \emph{Advances in Neural Information Processing Systems},
-  volume~32, pages 3543--3553. Curran Associates, Inc., 2019.
-\newblock URL
-  \url{https://proceedings.neurips.cc/paper_files/paper/2019/file/5103c3584b063c431bd1268e9b5e76fb-Paper.pdf}.
-
 \bibitem[Salzmann et~al.(2023)Salzmann, Kaufmann, Arrizabalaga, Pavone,
   Scaramuzza, and Ryll]{salzmann2023neuralmpc}
 Tim Salzmann, Elia Kaufmann, Jon Arrizabalaga, Marco Pavone, Davide Scaramuzza,
@@ -492,13 +447,6 @@ Tim Salzmann, Elia Kaufmann, Jon Arrizabalaga, Marco Pavone, Davide Scaramuzza,
 \newblock \emph{IEEE Robotics and Automation Letters}, 8\penalty0 (4):\penalty0
   2397--2404, 2023.
 \newblock \doi{10.1109/LRA.2023.3246839}.
-
-\bibitem[Schlembach et~al.(2025)Schlembach, Smirnov, Koprinska, and
-  Winands]{schlembach2025conformal}
-Filip Schlembach, Evgueni Smirnov, Irena Koprinska, and Mark H.~M. Winands.
-\newblock Conformal multistep-ahead multivariate time-series forecasting.
-\newblock \emph{Machine Learning}, 114\penalty0 (7):\penalty0 165, 2025.
-\newblock \doi{10.1007/s10994-024-06722-9}.
 
 \bibitem[Schrittwieser et~al.(2020)Schrittwieser, Antonoglou, Hubert, Simonyan,
   Sifre, Schmitt, Guez, Lockhart, Hassabis, Graepel, Lillicrap, and
