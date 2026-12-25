@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import time
+import weakref
 from collections import deque
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -18,7 +19,7 @@ from torch import Tensor
 from calibqd.config import AgentConfig
 from calibqd.conformal import MondrianEnsembleCalibrator
 from calibqd.policy import LatentActor
-from calibqd.world_model import ValueEnsemble
+from calibqd.world_model import ValueEnsemble, cuda_graph_capture_guard
 
 _MAX_EVAL_GRAPH_CACHE_ENTRIES = 24
 
@@ -117,7 +118,7 @@ def _capture_cuda_graph(
             fn()
     torch.cuda.current_stream(device).wait_stream(capture_stream)
     graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph, stream=capture_stream):
+    with cuda_graph_capture_guard(), torch.cuda.graph(graph, stream=capture_stream):
         fn()
     return graph
 
@@ -837,12 +838,15 @@ def _rollout_warmstart_policy_fast(
     )
     if can_graph:
         assert anchor is not None
+        actor_base = None if use_base else getattr(actor, "base_policy", None)
         cache = _get_wm_graph_cache(world_model)
         key = (
             "warmstart",
             _module_graph_version(world_model),
             _module_graph_version(policy_mod),
+            _module_graph_version(actor_base),
             id(policy_mod),
+            id(actor_base),
             use_base,
             base_uses_raw,
             horizon,
@@ -851,6 +855,11 @@ def _rollout_warmstart_policy_fast(
             wm_dtype,
         )
         runner = cache.get(key)
+        if runner is not None:
+            pol_ref, base_ref = runner[8], runner[9]
+            if pol_ref() is not policy_mod or (actor_base is not None and (base_ref is None or base_ref() is not actor_base)):
+                cache.pop(key, None)
+                runner = None
         if runner is None:
             buf_s = torch.zeros((1, world_model.state_dim), device=wm_device, dtype=wm_dtype)
             buf_desc = torch.zeros((1, world_model.desc_dim), device=wm_device, dtype=wm_dtype)
@@ -879,10 +888,26 @@ def _rollout_warmstart_policy_fast(
                     cur_s = cur_s + (buf_g * nom_d + buf_b)
 
             graph = _capture_cuda_graph(wm_device, _body)
-            runner = (graph, buf_s, buf_desc, buf_g, buf_b, buf_actions, const_ones_g, const_zeros_b)
+            pol_ref = weakref.ref(policy_mod)
+            base_ref = None if actor_base is None else weakref.ref(actor_base)
+            runner = (
+                graph,
+                buf_s,
+                buf_desc,
+                buf_g,
+                buf_b,
+                buf_actions,
+                const_ones_g,
+                const_zeros_b,
+                pol_ref,
+                base_ref,
+            )
             cache[key] = runner
+            weakref.finalize(policy_mod, cache.pop, key, None)
+            if actor_base is not None and actor_base is not policy_mod:
+                weakref.finalize(actor_base, cache.pop, key, None)
 
-        graph, buf_s, buf_desc, buf_g, buf_b, buf_actions, const_ones_g, const_zeros_b = runner
+        graph, buf_s, buf_desc, buf_g, buf_b, buf_actions, const_ones_g, const_zeros_b, _, _ = runner
         buf_s[0].copy_(s)
         if not use_base and descriptor is not None:
             buf_desc[0].copy_(descriptor)
@@ -1709,6 +1734,7 @@ class DualProcessAgent:
         nominal_niche: int = 0,
         use_base_on_nominal: bool = True,
         nominal_policy: nn.Module | None = None,
+        adapted_niche_value_weight: float = 0.0,
     ) -> None:
         if archive_descriptors.ndim != 2 or archive_descriptors.shape[0] == 0:
             raise ValueError("archive_descriptors must have shape [num_niches, desc_dim].")
@@ -1741,6 +1767,18 @@ class DualProcessAgent:
                 f"uncertainty_source={uncertainty_source!r} requires world_model.state_delta_anchor to be enabled."
             )
 
+        if isinstance(adapted_niche_value_weight, bool) or not isinstance(
+            adapted_niche_value_weight, (int, float, np.integer, np.floating)
+        ):
+            raise ValueError(
+                f"adapted_niche_value_weight must be a finite float >= 0; got {adapted_niche_value_weight!r}."
+            )
+        eta = float(adapted_niche_value_weight)
+        if not math.isfinite(eta) or eta < 0.0:
+            raise ValueError(
+                f"adapted_niche_value_weight must be a finite float >= 0; got {adapted_niche_value_weight!r}."
+            )
+
         self.actor = actor
         self.world_model = world_model
         self.calibrator = calibrator
@@ -1750,6 +1788,7 @@ class DualProcessAgent:
         self.nominal_niche = int(nominal_niche)
         self.use_base_on_nominal = bool(use_base_on_nominal)
         self.nominal_policy = nominal_policy
+        self.adapted_niche_value_weight: float = eta
 
         self._allow_niche_switch = bool(self.config.allow_niche_switch)
         self._use_residual_adapter = bool(self.config.use_residual_adapter)
@@ -2194,6 +2233,12 @@ class DualProcessAgent:
                 else 0.0
             )
             gamma_f = float(self.config.gamma)
+            eta = self.adapted_niche_value_weight
+            use_state_val = (
+                self.world_model.use_state_anchored_value_spread(w)
+                if hasattr(self.world_model, "use_state_anchored_value_spread")
+                else True
+            )
             use_graph = (
                 _can_use_cuda_graph(
                     wm_device,
@@ -2219,6 +2264,8 @@ class DualProcessAgent:
                     _module_graph_version(getattr(self.actor, "base_policy", None)),
                     _module_graph_version(base_mod) if use_base_nominal else 0,
                     adapted,
+                    eta,
+                    use_state_val,
                     num_niches,
                     w,
                     gamma_f,
@@ -2254,6 +2301,12 @@ class DualProcessAgent:
                         w_head_ret: Tensor | None = None
                         w_state_sp: Tensor | None = None
                         w_z_k_cached: Tensor | None = None
+                        lat_z_k = (
+                            None
+                            if use_state_val
+                            else self.world_model.encode_k(buf_s.unsqueeze(0)).expand(k, num_niches, -1)
+                        )
+                        lat_head_ret: Tensor | None = None
                         fac = 1.0
                         for step_idx in range(sel_horizon):
                             if step_idx == w and w_z_k_cached is not None:
@@ -2279,6 +2332,11 @@ class DualProcessAgent:
                             act_k = act.unsqueeze(0).expand(k, -1, -1)
                             step_r = self.world_model.predict_rewards_k(cur_z_k, act_k) + buf_rew_off
                             head_ret = step_r if step_idx == 0 else (head_ret + fac * step_r)  # type: ignore[operator]
+                            if not use_state_val and step_idx < w:
+                                assert lat_z_k is not None
+                                lat_r = self.world_model.predict_rewards_k(lat_z_k, act_k)
+                                lat_head_ret = lat_r if step_idx == 0 else (lat_head_ret + fac * lat_r)  # type: ignore[operator]
+                                lat_z_k = lat_z_k + self.world_model.dynamics_heads(torch.cat([lat_z_k, act_k], dim=-1))
                             deltas_k = anchor.predict_deltas_per_head(cur_s_k, act_k)
                             cur_s_k = cur_s_k + (buf_g * deltas_k + buf_b)
                             if step_idx < w:
@@ -2289,13 +2347,30 @@ class DualProcessAgent:
                                 assert head_ret is not None
                                 w_head_ret = head_ret + fac * self.world_model.predict_values_k(w_z_k_cached, desc_k_w)
                                 w_state_sp = torch.stack(spreads_g, dim=0).mean(dim=0)
+                                if not use_state_val:
+                                    assert lat_z_k is not None
+                                    assert lat_head_ret is not None
+                                    lat_head_ret = lat_head_ret + fac * self.world_model.predict_values_k(
+                                        lat_z_k, desc_k_w
+                                    )
                         assert head_ret is not None
                         assert w_head_ret is not None
                         assert w_state_sp is not None
-                        head_ret = head_ret / horizon_share if adapted else w_head_ret
+                        if adapted:
+                            if eta == 0.0:
+                                head_ret = head_ret / horizon_share
+                            else:
+                                end_z_k = self.world_model.encode(cur_s_k, detach=True)
+                                head_ret = head_ret + (eta * fac) * self.world_model.predict_values_k(
+                                    end_z_k, desc_k_w
+                                )
+                        else:
+                            head_ret = w_head_ret
+                        w_cal_ret = w_head_ret if use_state_val else lat_head_ret
+                        assert w_cal_ret is not None
                         buf_out[0].copy_(head_ret.mean(dim=0))
-                        buf_out[1].copy_(w_head_ret.mean(dim=0))
-                        buf_out[2].copy_(w_head_ret.std(dim=0, unbiased=False))
+                        buf_out[1].copy_(w_cal_ret.mean(dim=0))
+                        buf_out[2].copy_(w_cal_ret.std(dim=0, unbiased=False))
                         buf_out[3].copy_(w_state_sp)
 
                     graph = _capture_cuda_graph(wm_device, _body)
@@ -2344,11 +2419,18 @@ class DualProcessAgent:
                 return q_np, u_cal
 
             cur_s_k = s.view(1, 1, -1).expand(k, num_niches, -1)
+            desc_k_w = descs.unsqueeze(0).expand(k, -1, -1)
             head_returns: Tensor | None = None
             spreads: list[Tensor] = []
             w_head_returns: Tensor | None = None
             w_state_spread: Tensor | None = None
             w_z_k_cached: Tensor | None = None
+            lat_z_k = (
+                None
+                if use_state_val
+                else self.world_model.encode_k(s.unsqueeze(0)).expand(k, num_niches, -1)
+            )
+            lat_head_returns: Tensor | None = None
             obs_std = anchor.obs_std.to(device=wm_device, dtype=wm_dtype)
             factor = 1.0
             for step_idx in range(sel_horizon):
@@ -2369,6 +2451,11 @@ class DualProcessAgent:
                 act_k = act.unsqueeze(0).expand(k, -1, -1)
                 step_r = self.world_model.predict_rewards_k(cur_z_k, act_k) + reward_offset
                 head_returns = step_r if step_idx == 0 else (head_returns + factor * step_r)  # type: ignore[operator]
+                if not use_state_val and step_idx < w:
+                    assert lat_z_k is not None
+                    lat_r = self.world_model.predict_rewards_k(lat_z_k, act_k)
+                    lat_head_returns = lat_r if step_idx == 0 else (lat_head_returns + factor * lat_r)  # type: ignore[operator]
+                    lat_z_k = lat_z_k + self.world_model.dynamics_heads(torch.cat([lat_z_k, act_k], dim=-1))
                 deltas_k = anchor.predict_deltas_per_head(cur_s_k, act_k)
                 if adapted:
                     cur_s_k = cur_s_k + self.residual_adapter.apply_dynamics_correction(
@@ -2381,26 +2468,39 @@ class DualProcessAgent:
                 factor *= gamma_f
                 if step_idx == w - 1:
                     w_z_k_cached = self.world_model.encode(cur_s_k, detach=True)
-                    desc_k_w = descs.unsqueeze(0).expand(k, -1, -1)
                     assert head_returns is not None
                     w_head_returns = head_returns + factor * self.world_model.predict_values_k(w_z_k_cached, desc_k_w)
                     w_state_spread = torch.stack(spreads, dim=0).mean(dim=0)
+                    if not use_state_val:
+                        assert lat_z_k is not None
+                        assert lat_head_returns is not None
+                        lat_head_returns = lat_head_returns + factor * self.world_model.predict_values_k(
+                            lat_z_k, desc_k_w
+                        )
 
             assert head_returns is not None
             assert w_head_returns is not None
             assert w_state_spread is not None
             if adapted:
-                # Under physics shift, nominal V_nom(s, c) reflects stale unperturbed physics and
-                # can outweigh adapted multi-step rewards by an order of magnitude. Rescale the
-                # adapted 2*w-step discounted reward sum to infinite-horizon return units
-                # (1 / (1 - gamma^{2w})) so it matches calibrated uncertainty u_cal directly.
-                horizon_share = max(1.0 - (gamma_f ** sel_horizon), 1e-3)
-                head_returns = head_returns / horizon_share
+                if eta == 0.0:
+                    # Under physics shift, nominal V_nom(s, c) reflects stale unperturbed physics and
+                    # can outweigh adapted multi-step rewards by an order of magnitude. Rescale the
+                    # adapted 2*w-step discounted reward sum to infinite-horizon return units
+                    # (1 / (1 - gamma^{2w})) so it matches calibrated uncertainty u_cal directly.
+                    horizon_share = max(1.0 - (gamma_f ** sel_horizon), 1e-3)
+                    head_returns = head_returns / horizon_share
+                else:
+                    end_z_k = self.world_model.encode(cur_s_k, detach=True)
+                    head_returns = head_returns + (eta * factor) * self.world_model.predict_values_k(
+                        end_z_k, desc_k_w
+                    )
             else:
                 head_returns = w_head_returns
 
+            w_cal_returns = w_head_returns if use_state_val else lat_head_returns
+            assert w_cal_returns is not None
             packed = torch.stack(
-                [head_returns.mean(dim=0), w_head_returns.mean(dim=0), w_head_returns.std(dim=0, unbiased=False), w_state_spread],
+                [head_returns.mean(dim=0), w_cal_returns.mean(dim=0), w_cal_returns.std(dim=0, unbiased=False), w_state_spread],
                 dim=0,
             ).cpu().numpy()
             q_np = packed[0].astype(np.float64)

@@ -1918,4 +1918,124 @@ def test_residual_adapter_ring_buffer_dirty_and_lazy_reward(monkeypatch: pytest.
     assert torch.all(torch.isfinite(pred_res))
 
 
+def test_value_spread_mode_and_adapted_niche_eta_hooks() -> None:
+    """Verify ValueEnsemble.value_spread_mode (wm+qd+agent) and Prop. 2 adapted_niche_value_weight eta hook."""
+    from calibqd.qd import PolicySpec, _rollout_candidates_in_world_model
+
+    torch.manual_seed(29)
+    state_dim, action_dim, desc_dim = 4, 2, 2
+    wm_cfg = WorldModelConfig(
+        latent_dim=6, hidden_dim=16, ensemble_size=4, horizon=5, online_window=2, gamma=0.9, use_state_delta_anchor=True
+    )
+    wm = ValueEnsemble(state_dim, action_dim, desc_dim, aux_dim=2, config=wm_cfg)
+    wm.eval()
+    assert wm.value_spread_mode == "horizon_matched"
+    assert wm.use_state_anchored_value_spread(2) is True
+    assert wm.use_state_anchored_value_spread(5) is False
+    with pytest.raises(ValueError, match="value_spread_mode"):
+        wm.value_spread_mode = "invalid_mode"
+
+    s0 = torch.randn(3, state_dim)
+    desc = torch.zeros(3, desc_dim)
+    act_w = torch.randn(3, wm_cfg.online_window, action_dim)
+    act_h = torch.randn(3, wm_cfg.horizon, action_dim)
+    spec = PolicySpec(latent_dim=6, hidden_dim=4, action_dim=2, residual_scale=0.5)
+    sols = np.random.default_rng(29).normal(0.0, 0.3, size=(2, spec.param_dim))
+
+    def _dummy_desc(traj: torch.Tensor, actions: torch.Tensor) -> torch.Tensor:
+        del actions
+        return torch.sigmoid(traj[..., 0, :desc_dim])
+
+    st_w_default = wm.rollout_return_stats(s0, act_w, desc)
+    st_h_default = wm.rollout_return_stats(s0, act_h, desc)
+    qd_h_default = _rollout_candidates_in_world_model(
+        wm, sols, s0, spec, wm_cfg.horizon, _dummy_desc, track_delta_spread=True, require_state_anchor=True
+    )
+
+    gv_before = wm._graph_version
+    wm.value_spread_mode = "latent"
+    assert wm._graph_version == gv_before + 1
+    st_w_lat = wm.rollout_return_stats(s0, act_w, desc)
+    assert torch.allclose(st_w_lat.value_spread, st_w_lat.head_returns.std(dim=0, unbiased=False), atol=1e-6)
+    assert not torch.allclose(st_w_lat.value_spread, st_w_default.value_spread, atol=1e-5)
+
+    wm.value_spread_mode = "state_anchored"
+    st_h_sa = wm.rollout_return_stats(s0, act_h, desc)
+    _, ref_h_sa_spread = wm._rollout_state_delta_and_value_spread(s0, act_h, desc, wm_cfg.gamma)
+    assert torch.allclose(st_h_sa.value_spread, ref_h_sa_spread, atol=1e-6)
+    qd_h_sa = _rollout_candidates_in_world_model(
+        wm, sols, s0, spec, wm_cfg.horizon, _dummy_desc, track_delta_spread=True, require_state_anchor=True
+    )
+    assert not np.allclose(qd_h_sa[2], qd_h_default[2], atol=1e-5)
+
+    wm.value_spread_mode = "horizon_matched"
+    st_w_restored = wm.rollout_return_stats(s0, act_w, desc)
+    st_h_restored = wm.rollout_return_stats(s0, act_h, desc)
+    assert float((st_w_restored.value_spread - st_w_default.value_spread).abs().max().item()) == 0.0
+    assert float((st_h_restored.value_spread - st_h_default.value_spread).abs().max().item()) == 0.0
+
+    # Adapted niche scoring eta hook + latent vs state-anchored niche u_cal consistency.
+    cal = MondrianEnsembleCalibrator(
+        ConformalConfig(alpha=0.10, num_strata=2, fallback_strata=2, min_stratum_episodes=2, pac_delta=None)
+    )
+    cal.fit_horizon(
+        2,
+        pred_returns=np.linspace(0.0, 10.0, 24),
+        target_returns=np.linspace(0.0, 10.0, 24) + 0.5,
+        raw_spreads=np.full(24, 0.5),
+        value_ref_scale=1.0,
+        state_delta_ref_scale=1.0,
+    )
+    actor = LatentActor(wm_cfg.latent_dim, desc_dim, action_dim, hidden_dim=16)
+    descs = torch.tensor([[0.0, 0.0], [1.0, 1.0]], dtype=torch.float32)
+    ag_cfg = AgentConfig(online_window=2, residual_min_steps=2, gamma=0.9)
+
+    for bad_eta in (-0.1, float("nan"), float("inf"), True):
+        with pytest.raises(ValueError, match="adapted_niche_value_weight"):
+            DualProcessAgent(actor, wm, cal, descs, config=ag_cfg, uncertainty_source="rms", adapted_niche_value_weight=bad_eta)
+
+    def _make_adapted_agent(eta: float | None = None) -> DualProcessAgent:
+        kwargs: dict[str, object] = {} if eta is None else {"adapted_niche_value_weight": eta}
+        ag = DualProcessAgent(actor, wm, cal, descs, config=ag_cfg, uncertainty_source="rms", **kwargs)  # type: ignore[arg-type]
+        ag.reset_episode()
+        for _ in range(3):
+            ag.observe_transition(s0[0], torch.zeros(action_dim), 1.0, s0[0] + 0.5)
+        return ag
+
+    ag_default = _make_adapted_agent(None)
+    ag_eta0 = _make_adapted_agent(0.0)
+    ag_eta25 = _make_adapted_agent(0.25)
+    ag_eta50 = _make_adapted_agent(0.50)
+
+    q_def, u_def = ag_default._evaluate_niches(s0[0])
+    q_0, u_0 = ag_eta0._evaluate_niches(s0[0])
+    assert np.all(np.isfinite(u_def))
+    assert float(np.max(np.abs(q_def - q_0))) == 0.0
+    assert float(np.max(np.abs(u_def - u_0))) == 0.0
+
+    # Under value_spread_mode='latent', _evaluate_niches uses latent w-step value spread for u_cal.
+    wm.value_spread_mode = "latent"
+    _, u_lat = ag_eta0._evaluate_niches(s0[0])
+    wm.value_spread_mode = "horizon_matched"
+    assert np.all(np.isfinite(u_lat))
+    assert not np.allclose(u_lat, u_0, atol=1e-6)
+
+    q_25_before, _ = ag_eta25._evaluate_niches(s0[0])
+    q_50_before, _ = ag_eta50._evaluate_niches(s0[0])
+    # Exact Prop. 2 linear identity: R_{2w} = q_0 * (1 - gamma^{2w}), and q(0.5) - R_{2w} = 2 * (q(0.25) - R_{2w}).
+    r_2w = q_0 * (1.0 - (ag_cfg.gamma ** (2 * ag_cfg.online_window)))
+    assert np.allclose(q_50_before - r_2w, 2.0 * (q_25_before - r_2w), atol=1e-4)
+
+    # Exact Prop. 2 analytical shift when biasing V_nom output by +20.0.
+    delta_v = 20.0
+    with torch.no_grad():
+        wm.value_heads.out_layer.bias.add_(delta_v)
+    q_0_after, _ = ag_eta0._evaluate_niches(s0[0])
+    q_50_after, _ = ag_eta50._evaluate_niches(s0[0])
+    expected_shift = 0.50 * (ag_cfg.gamma ** (2 * ag_cfg.online_window)) * delta_v * float(wm.return_std.item())
+    assert np.allclose(q_0_after, q_0, atol=1e-5)
+    assert np.allclose(q_50_after - q_50_before, expected_shift, atol=1e-4)
+
+
+
 

@@ -23,22 +23,14 @@
     {Nominal collapse: 737--1,374\\($-74.9\%$ to $-86.5\%$ vs.\ BC)};
 
 % Fast nominal-preserving controllers (nominal return > 5,200)
-\addplot[only marks, mark=*, mark size=2.6pt, color=oiBlue] coordinates {
-    (1.96, 334.8)
-    (12.33, 338.3)
-    (6.67, 306.6)
-    (5.91, 240.6)
-};
+\addplot[only marks, mark=*, mark size=2.6pt, color=oiBlue, restrict expr to domain={\thisrow{grp}}{0:0}]
+    table[x=shift_ms, y=shift_mean] {figures/plot_pareto.dat};
 % CalibQD highlighted
-\addplot[only marks, mark=star, mark size=4.2pt, color=oiTeal, line width=1pt] coordinates {
-    (6.66, 352.5)
-};
+\addplot[only marks, mark=star, mark size=4.2pt, color=oiTeal, line width=1pt, restrict expr to domain={\thisrow{grp}}{1:1}]
+    table[x=shift_ms, y=shift_mean] {figures/plot_pareto.dat};
 % Always-on MPPI controllers (nominal return < 1,400)
-\addplot[only marks, mark=triangle*, mark size=3pt, color=oiVerm] coordinates {
-    (44.91, 367.2)
-    (28.91, 380.9)
-    (31.05, 337.3)
-};
+\addplot[only marks, mark=triangle*, mark size=3pt, color=oiVerm, restrict expr to domain={\thisrow{grp}}{2:2}]
+    table[x=shift_ms, y=shift_mean] {figures/plot_pareto.dat};
 \node[font=\scriptsize, anchor=west] at (axis cs:2.9, 334.8) {BC};
 \node[font=\scriptsize\bfseries, text=oiTeal!85!black, anchor=south west] at (axis cs:7.4, 356.0) {CalibQD};
 \node[font=\scriptsize, anchor=west] at (axis cs:13.3, 338.3) {DT};

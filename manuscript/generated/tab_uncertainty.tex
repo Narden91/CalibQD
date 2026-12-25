@@ -1,0 +1,18 @@
+\begin{table}[t]
+\centering
+\caption{Short-horizon ($w{=}5$) uncertainty signals on \texttt{Walker2d-v5} under Mondrian PAC calibration ($\alpha{=}0.10$, $\delta_{\text{PAC}}{=}0.10$, $G{=}4$, $n{=}151$; pooled raw $1\sigma$ coverage $51.7\%$ [$43.4\%, 59.9\%$] against $68.3\%$ Gaussian target). Coverage brackets give exact $95\%$ Clopper--Pearson CIs; bold marks best per column.}
+\label{tab:uncertainty-ablation}
+\footnotesize
+\renewcommand{\arraystretch}{0.98}
+\setlength{\tabcolsep}{2.4pt}
+\begin{tabular}{@{}lcccccc@{}}
+\toprule
+Uncertainty Signal & Val $\rho$ & Test $\rho$ & Probe $\rho$ & Overall Cov.\ (95\% CI) & Worst Stratum (95\% CI) & Bound \\
+\midrule
+Value spread ($u_{\text{val}}$) & 0.4517 & 0.4048 & 0.6886 & 96.0\% [91.6, 98.5] & 92.5\% [79.6, 98.4] & 11.12 \\
+State-delta ($u_{\text{dyn}}$) & 0.2827 & 0.3677 & 0.7003 & \textbf{98.0\%} [94.3, 99.6] & \textbf{97.1\%} [84.7, 99.9] & 11.51 \\
+Normalized max ($L_\infty$) & 0.4389 & 0.4106 & 0.7109 & \textbf{98.0\%} [94.3, 99.6] & \textbf{97.1\%} [84.7, 99.9] & 10.96 \\
+\textbf{Norm.\ $L_2$ quad.\ ($u_{\text{quad}}$)} & \textbf{0.4601} & \textbf{0.4252} & \textbf{0.7338} & \textbf{98.0\%} [94.3, 99.6] & \textbf{97.1\%} [84.7, 99.9] & \textbf{10.15} \\
+\bottomrule
+\end{tabular}
+\end{table}

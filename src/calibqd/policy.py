@@ -15,7 +15,7 @@ from torch import Tensor
 
 from calibqd.config import TrainConfig
 from calibqd.qd import PolicySpec
-from calibqd.world_model import ValueEnsemble, _build_mlp, set_seed
+from calibqd.world_model import ValueEnsemble, _build_mlp, cuda_graph_capture_guard, set_seed
 
 
 class BaseBCPolicy(nn.Module):
@@ -412,7 +412,7 @@ def train_base_bc_policy(
                         warmup_done = True
                     elif cuda_graph is None:
                         cuda_graph = torch.cuda.CUDAGraph()
-                        with torch.cuda.graph(cuda_graph, stream=graph_stream):
+                        with cuda_graph_capture_guard(), torch.cuda.graph(cuda_graph, stream=graph_stream):
                             _bc_step(static_z, static_s, static_a, static_w)
                         cuda_graph.replay()
                     else:
@@ -764,7 +764,7 @@ def distill_archive(
                         warmup_done = True
                     elif cuda_graph is None:
                         cuda_graph = torch.cuda.CUDAGraph()
-                        with torch.cuda.graph(cuda_graph, stream=graph_stream):
+                        with cuda_graph_capture_guard(), torch.cuda.graph(cuda_graph, stream=graph_stream):
                             _distill_train_step(static_s_idx, static_e_idx)
                         cuda_graph.replay()
                     else:

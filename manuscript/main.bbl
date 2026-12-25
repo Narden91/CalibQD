@@ -1,9 +1,19 @@
-\begin{thebibliography}{76}
+\begin{thebibliography}{81}
 \providecommand{\natexlab}[1]{#1}
 \providecommand{\url}[1]{\texttt{#1}}
 \expandafter\ifx\csname urlstyle\endcsname\relax
   \providecommand{\doi}[1]{doi: #1}\else
   \providecommand{\doi}{doi: \begingroup \urlstyle{rm}\Url}\fi
+
+\bibitem[Agarwal et~al.(2021)Agarwal, Schwarzer, Castro, Courville, and
+  Bellemare]{agarwal2021precipice}
+Rishabh Agarwal, Max Schwarzer, Pablo~Samuel Castro, Aaron Courville, and
+  Marc~G. Bellemare.
+\newblock Deep reinforcement learning at the edge of the statistical precipice.
+\newblock In \emph{Advances in Neural Information Processing Systems},
+  volume~34, pages 29304--29320. Curran Associates, Inc., 2021.
+\newblock URL
+  \url{https://proceedings.neurips.cc/paper/2021/hash/f514cec81cb148559cf475e7426eed5e-Abstract.html}.
 
 \bibitem[Allard et~al.(2023)Allard, Smith, Chatzilygeroudis, Lim, and
   Cully]{allard2023hte}
@@ -46,6 +56,14 @@ Nazim Bendib, Nicolas Perrin-Gilbert, and Olivier Sigaud.
 \newblock In \emph{Advances in Neural Information Processing Systems}, 2026.
 \newblock URL \url{https://arxiv.org/abs/2609.35615}.
 \newblock Accepted at NeurIPS 2026; arXiv:2609.35615.
+
+\bibitem[Benjamini and Hochberg(1995)]{benjamini1995fdr}
+Yoav Benjamini and Yosef Hochberg.
+\newblock Controlling the false discovery rate: A practical and powerful
+  approach to multiple testing.
+\newblock \emph{Journal of the Royal Statistical Society Series B: Statistical
+  Methodology}, 57\penalty0 (1):\penalty0 289--300, 1995.
+\newblock \doi{10.1111/j.2517-6161.1995.tb02031.x}.
 
 \bibitem[Brunke et~al.(2022)Brunke, Greeff, Hall, Yuan, Zhou, Panerati, and
   Schoellig]{brunke2022safe}
@@ -104,6 +122,13 @@ Kurtland Chua, Roberto Calandra, Rowan McAllister, and Sergey Levine.
   volume~31, pages 4759--4770. Curran Associates, Inc., 2018.
 \newblock URL
   \url{https://proceedings.neurips.cc/paper_files/paper/2018/file/3de568f8597b94bda53149c7d7f5958c-Paper.pdf}.
+
+\bibitem[Clopper and Pearson(1934)]{clopper1934binomial}
+C.~J. Clopper and E.~S. Pearson.
+\newblock The use of confidence or fiducial limits illustrated in the case of
+  the binomial.
+\newblock \emph{Biometrika}, 26\penalty0 (4):\penalty0 404--413, 1934.
+\newblock \doi{10.1093/biomet/26.4.404}.
 
 \bibitem[Contreras et~al.(2025)Contreras, Shorinwa, and
   Schwager]{contreras2024sodampc}
@@ -257,6 +282,14 @@ Nikolaus Hansen and Andreas Ostermeier.
   2001.
 \newblock \doi{10.1162/106365601750190398}.
 
+\bibitem[Hedges(1981)]{hedges1981effect}
+Larry~V. Hedges.
+\newblock Distribution theory for {Glass}'s estimator of effect size and
+  related estimators.
+\newblock \emph{Journal of Educational Statistics}, 6\penalty0 (2):\penalty0
+  107--128, 1981.
+\newblock \doi{10.3102/10769986006002107}.
+
 \bibitem[Hewing et~al.(2020)Hewing, Wabersich, Menner, and
   Zeilinger]{hewing2020lmpc}
 Lukas Hewing, Kim~P. Wabersich, Marcel Menner, and Melanie~N. Zeilinger.
@@ -265,6 +298,13 @@ Lukas Hewing, Kim~P. Wabersich, Marcel Menner, and Melanie~N. Zeilinger.
 \newblock \emph{Annual Review of Control, Robotics, and Autonomous Systems},
   3\penalty0 (1):\penalty0 269--296, 2020.
 \newblock \doi{10.1146/annurev-control-090419-075625}.
+
+\bibitem[Holm(1979)]{holm1979simple}
+Sture Holm.
+\newblock A simple sequentially rejective multiple test procedure.
+\newblock \emph{Scandinavian Journal of Statistics}, 6\penalty0 (2):\penalty0
+  65--70, 1979.
+\newblock URL \url{https://www.jstor.org/stable/4615733}.
 
 \bibitem[Hu and Xu(2026)]{hu2026vpflow}
 Yunzhe Hu and Dong Xu.

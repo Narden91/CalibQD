@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import gc
 import math
 import random
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -25,6 +27,20 @@ def set_seed(seed: int) -> None:
     torch.manual_seed(seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
+
+
+@contextmanager
+def cuda_graph_capture_guard() -> Iterator[None]:
+    """Collect garbage and pause cyclic GC so CUDAGraph.__del__ never fires during capture."""
+    gc.collect()
+    was_enabled = gc.isenabled()
+    if was_enabled:
+        gc.disable()
+    try:
+        yield
+    finally:
+        if was_enabled:
+            gc.enable()
 
 
 def resolve_device(device: str = "auto") -> torch.device:
@@ -246,7 +262,31 @@ class ValueEnsemble(nn.Module):
         self.register_buffer("aux_mean", torch.zeros(aux_dim))
         self.register_buffer("aux_std", torch.ones(aux_dim))
         self._graph_version: int = 0
+        self._value_spread_mode: str = "horizon_matched"
         self._discount_cache: dict[tuple[int, float, torch.device, torch.dtype], Tensor] = {}
+
+    @property
+    def value_spread_mode(self) -> str:
+        return self._value_spread_mode
+
+    @value_spread_mode.setter
+    def value_spread_mode(self, mode: str) -> None:
+        if mode not in {"horizon_matched", "latent", "state_anchored"}:
+            raise ValueError(
+                "value_spread_mode must be 'horizon_matched', 'latent', or 'state_anchored'; "
+                f"got {mode!r}."
+            )
+        if mode != self._value_spread_mode:
+            self._value_spread_mode = mode
+            self._graph_version += 1
+
+    def use_state_anchored_value_spread(self, horizon: int) -> bool:
+        """Return True when value_spread should be computed along state-delta rollouts."""
+        if self.state_delta_anchor is None:
+            return False
+        if self._value_spread_mode == "horizon_matched":
+            return horizon <= self.config.online_window
+        return self._value_spread_mode == "state_anchored"
 
     def train(self, mode: bool = True) -> ValueEnsemble:
         if mode or self.training:
@@ -442,7 +482,7 @@ class ValueEnsemble(nn.Module):
         returns = returns + (float(discount) ** horizon) * v_end
 
         if self.state_delta_anchor is not None:
-            if horizon <= self.config.online_window:
+            if self.use_state_anchored_value_spread(horizon):
                 # Short-horizon state-anchored value spread tracks local dynamics errors cleanly
                 # without long-horizon open-loop state-space compounding.
                 dyn_spread, value_spread = self._rollout_state_delta_and_value_spread(
@@ -777,7 +817,7 @@ def train_world_model(
 
                     # Capture subsequent steps on the same side stream for zero stream-mismatch overhead.
                     train_graph = torch.cuda.CUDAGraph()
-                    with torch.cuda.graph(train_graph, stream=cap_stream):
+                    with cuda_graph_capture_guard(), torch.cuda.graph(train_graph, stream=cap_stream):
                         _run_step(static_batch)
                 elif sig == graph_sig and static_batch is not None:
                     for key, val in aligned.items():
@@ -817,7 +857,7 @@ def train_world_model(
                         val_stream = cap_stream if cap_stream is not None else torch.cuda.Stream(device=target_device)
                         val_stream.wait_stream(torch.cuda.current_stream(target_device))
                         val_graph = torch.cuda.CUDAGraph()
-                        with torch.cuda.graph(val_graph, stream=val_stream):
+                        with cuda_graph_capture_guard(), torch.cuda.graph(val_graph, stream=val_stream):
                             _run_val_step(val_static_batch)
                         torch.cuda.current_stream(target_device).wait_stream(val_stream)
                     elif vsig == val_graph_sig and val_static_batch is not None:

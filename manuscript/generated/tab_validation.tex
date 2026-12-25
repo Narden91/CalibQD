@@ -1,0 +1,23 @@
+\begin{table}[!htbp]
+\centering
+\caption{Single-initialization validation criteria (C1--C4) and end-to-end checks on \texttt{Walker2d-v5} (2,418 train, 453 calibration, 151 test episodes; \texttt{configs/walker2d\_validation.json}). T3: Tier~3 (System~2); BC: Nominal BC; DT: Direct Takeover; MSE: mean squared error.}
+\label{tab:validation-go}
+\footnotesize
+\renewcommand{\arraystretch}{0.98}
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{3.45cm}>{\raggedright\arraybackslash}p{3.65cm}>{\raggedright\arraybackslash}p{7.1cm}@{}}
+\toprule
+Check & Target & Measured Outcome (Single Initialization) \\
+\midrule
+C1a: Stratum cov.\ ($w{=}5$) & $\min_g \widehat{\mathrm{cov}}_g \ge 0.89$ & $0.971$ ($33/34$, 95\% CI $[0.847, 0.999]$); overall $0.980$; pooled raw $1\sigma$: $0.517$ ($68.3\%$ target) \\
+C1b: Error ranking & Probe Spearman $\rho \ge 0.72$ & $0.7338$ (normalized $L_2$ quadrature; exceeds max, state-delta, value) \\
+C2a: Archive fill ($H{=}25$) & Fill $\ge 0.25$ & $0.630$ ($63/100$ cells; distillation val.\ MSE $0.0106$) \\
+C2b: Elite gap cut & Gap reduction $\ge 35\%$ & $64.7\%$ ($404.0 \to 142.6$ discounted gap vs.\ unpenalized search) \\
+C3: Shifted backup cells & $\ge 3$ cells beat top-1 by $\ge 15\%$ & $4$ cells beat nominal top-1 ($293.5$) on $1.5\times$ mass, $0.7\times$ act. \\
+C4: Severe RA-MPPI ($n{=}5$) & Gain $\ge 15\%$, $\le 25$\,ms/step & $+26.0\%$ ($316.6$ vs.\ $251.3$ Unadapted DT; $8.70$\,ms; driven by ep.\ 5: $362.3$ vs.\ $42.0$) \\
+\midrule
+End-to-end nominal ($n{=}3$) & Parity with BC ($5{,}865.7$) & $5{,}856.8$ ($99.85\%$ parity; eps.\ $4{,}192.4, 6{,}705.7, 6{,}672.2$; $4.89$\,ms; $0.85\%$ T3) \\
+End-to-end shifted ($n{=}3$) & Compare vs.\ BC ($148.3$) \& DT ($243.9$) & CalibQD $319.3$ ($335.9, 305.2, 316.9$; $4.55$\,ms, $0.0\%$ T3) vs.\ DT ($7.2, 380.5, 344.0$; $9.43$\,ms, $24.0\%$ T3) \\
+\bottomrule
+\end{tabular}
+\end{table}

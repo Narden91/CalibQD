@@ -1,0 +1,32 @@
+\begin{table}[t]
+\centering
+\caption{Pre-specified primary confirmatory inference across pooled task-seed blocks ($N = \sum_t S_t$; exact $2^N$ sign-flip enumeration when $N \le 12$, otherwise $100{,}000$ paired sign-flip resamples with Phipson--Smyth $p$-values; Holm--Bonferroni adjustment across $m{=}9$ primary tests at $\alpha{=}0.05$; bottom block reports sensitivity checks on BC-normalized IQM and persistent-only shifts adjusted under a separate $m{=}6$ Holm--Bonferroni family). Positive $\Delta$ favors CalibQD on returns; negative $\Delta$ favors CalibQD on latency (ms/step); PoI reports the paired probability that CalibQD improves on the comparator (higher return or lower latency). Asterisk marks $p_{\text{Holm}} < 0.05$.}
+\label{tab:confirmatory-tests}
+\footnotesize
+\renewcommand{\arraystretch}{0.98}
+\resizebox{\textwidth}{!}{%
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{@{}llccccc@{}}
+\toprule
+Outcome & Comparison & Paired $\Delta$ [Boot 95\% CI] & Paired $t$ 95\% CI & Hedges' $g_z$ & PoI & $p$ / $p_{\text{Holm}}$ \\
+\midrule
+All-shift return (BC-norm.) & vs.\ BC ($N{=}24$) & $-0.092$ [$-0.158$, $-0.041$] & [$-0.155$, $-0.029$] & $-0.60$ & 0.21 & 0.0003 / 0.0017 \textbf{*} \\
+All-shift return (BC-norm.) & vs.\ DT ($N{=}24$) & $-0.069$ [$-0.116$, $-0.031$] & [$-0.115$, $-0.024$] & $-0.62$ & 0.17 & 0.0002 / 0.0013 \textbf{*} \\
+All-shift return (BC-norm.) & vs.\ SODA ($N{=}24$) & $-0.042$ [$-0.135$, $+0.038$] & [$-0.134$, $+0.050$] & $-0.19$ & 0.38 & 0.367 / 0.454 \\
+Nominal return (BC-norm.) & vs.\ BC ($N{=}24$) & $-0.086$ [$-0.157$, $-0.018$] & [$-0.159$, $-0.013$] & $-0.48$ & 0.40 & 0.0213 / 0.107 \\
+Nominal return (BC-norm.) & vs.\ DT ($N{=}24$) & $-0.087$ [$-0.161$, $-0.014$] & [$-0.166$, $-0.007$] & $-0.45$ & 0.40 & 0.0316 / 0.127 \\
+Nominal return (BC-norm.) & vs.\ SODA ($N{=}24$) & $+0.201$ [$-0.081$, $+0.534$] & [$-0.125$, $+0.526$] & $+0.25$ & 0.50 & 0.227 / 0.454 \\
+Shifted latency (ms/step) & vs.\ BC ($N{=}24$) & $+1.00$ [$+0.82$, $+1.21$] & [$+0.78$, $+1.22$] & $+1.86$ & 0.00 & $<0.0001$ / $<0.0001$ \textbf{*} \\
+Shifted latency (ms/step) & vs.\ DT ($N{=}24$) & $-0.19$ [$-0.39$, $-0.003$] & [$-0.41$, $+0.02$] & $-0.37$ & 0.67 & 0.072 / 0.217 \\
+Shifted latency (ms/step) & vs.\ SODA ($N{=}24$) & $-2.22$ [$-2.63$, $-1.92$] & [$-2.62$, $-1.82$] & $-2.28$ & 1.00 & $<0.0001$ / $<0.0001$ \textbf{*} \\
+\midrule
+All-shift IQM (BC-norm.) & vs.\ BC ($N{=}24$) & $-0.083$ [$-0.132$, $-0.043$] & [$-0.131$, $-0.035$] & $-0.71$ & 0.21 & 0.0002 / 0.0008 \textbf{*} \\
+All-shift IQM (BC-norm.) & vs.\ DT ($N{=}24$) & $-0.067$ [$-0.102$, $-0.038$] & [$-0.102$, $-0.032$] & $-0.79$ & 0.17 & $<0.0001$ / 0.0002 \textbf{*} \\
+All-shift IQM (BC-norm.) & vs.\ SODA ($N{=}24$) & $-0.025$ [$-0.109$, $+0.055$] & [$-0.111$, $+0.062$] & $-0.12$ & 0.33 & 0.566 / 0.566 \\
+Persistent-shift return (BC-norm.) & vs.\ BC ($N{=}24$) & $-0.108$ [$-0.184$, $-0.047$] & [$-0.182$, $-0.033$] & $-0.59$ & 0.21 & 0.0004 / 0.0012 \textbf{*} \\
+Persistent-shift return (BC-norm.) & vs.\ DT ($N{=}24$) & $-0.071$ [$-0.116$, $-0.034$] & [$-0.115$, $-0.027$] & $-0.66$ & 0.12 & 0.0003 / 0.0012 \textbf{*} \\
+Persistent-shift return (BC-norm.) & vs.\ SODA ($N{=}24$) & $-0.060$ [$-0.167$, $+0.035$] & [$-0.168$, $+0.048$] & $-0.23$ & 0.25 & 0.276 / 0.551 \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}

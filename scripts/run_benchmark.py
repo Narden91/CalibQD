@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import gc
 import inspect
 import json
 import math
@@ -763,6 +764,10 @@ def main(argv: list[str] | None = None) -> int:
             json.dumps(_sanitize_json(seed_payload), indent=2, allow_nan=False) + "\n", encoding="utf-8"
         )
         runs.append(run_result)
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+            torch.cuda.empty_cache()
     aggregated = aggregate_seed_runs(runs)
     payload = {
         "task": args.task,

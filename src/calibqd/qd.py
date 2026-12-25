@@ -18,7 +18,7 @@ from torch import Tensor
 
 from calibqd.config import QDConfig
 from calibqd.conformal import MondrianEnsembleCalibrator
-from calibqd.world_model import ValueEnsemble
+from calibqd.world_model import ValueEnsemble, cuda_graph_capture_guard
 
 FloatArray = NDArray[np.float64]
 
@@ -520,7 +520,11 @@ def _rollout_candidates_packed(
         torch.zeros((k, p_count, b_count), device=device, dtype=dtype)
         if (
             track_value_spread
-            and horizon <= world_model.config.online_window
+            and (
+                world_model.use_state_anchored_value_spread(horizon)
+                if hasattr(world_model, "use_state_anchored_value_spread")
+                else horizon <= world_model.config.online_window
+            )
             and cur_states is not None
             and anchor is not None
         )
@@ -744,7 +748,7 @@ class _RolloutGraphRunner:
             try:
                 with torch.cuda.stream(capture_stream):
                     graph = torch.cuda.CUDAGraph()
-                    with torch.cuda.graph(graph, stream=capture_stream):
+                    with cuda_graph_capture_guard(), torch.cuda.graph(graph, stream=capture_stream):
                         static_out = self._run_packed(static_params)
                 torch.cuda.current_stream(self.device).wait_stream(capture_stream)
                 self._graph = graph

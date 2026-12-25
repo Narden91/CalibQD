@@ -72,10 +72,11 @@ python -u scripts/run_benchmark.py --task walker2d --seeds 0 1 2 3 4 --output-di
 - [doc/design.md](doc/design.md) — Technical design, validation criteria, baselines, and schedule.
 - [doc/research_gaps.md](doc/research_gaps.md) — Literature gaps targeted by `CalibQD`.
 - [doc/prior_work.md](doc/prior_work.md) & [doc/design_review.md](doc/design_review.md) — Prior-work separation and closed pre-build checks.
-- `src/calibqd/` — Core package (`config.py`, `conformal.py`, `world_model.py`, `qd.py`, `policy.py`, `agent.py`, `datasets.py`, `environments.py`, `metrics.py`, `baselines.py`, `cli.py`).
+- `src/calibqd/` — Core package (`config.py`, `conformal.py`, `world_model.py`, `qd.py`, `policy.py`, `agent.py`, `checkpoints.py`, `datasets.py`, `environments.py`, `metrics.py`, `baselines.py`, `cli.py`).
 - `scripts/run_validation.py` — Single-seed validation suite on multi-policy `Minari` MuJoCo tasks.
-- `scripts/run_benchmark.py` — Multi-seed benchmark runner with bootstrapped 95% CIs and paired permutation p-values.
-- `configs/walker2d_validation.json` — Pinned settings, dataset splits, and validation thresholds.
+- `scripts/run_benchmark.py` — Multi-seed benchmark runner with 5-stage SHA-256 checkpoint caching, bootstrapped 95% CIs, and paired permutation p-values.
+- `scripts/run_ablations.py` — Controlled multi-seed ablation runner (`1.1–1.4` and post-hoc switch-gate diagnostic) reusing saved stage checkpoints.
+- `configs/walker2d_validation.json` & `configs/phase2_pilot.json` — Pinned settings, dataset splits, and validation thresholds.
 - `tests/` — MuJoCo-free unit tests (`test_core.py`) and end-to-end MuJoCo integration tests (`test_integration.py`).
 
 ## License

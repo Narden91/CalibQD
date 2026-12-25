@@ -916,3 +916,215 @@ def test_stage_checkpoints_roundtrip_invalidation_and_cuda_graph_parity(
             assert float(np.max(np.abs(arr_g - arr_e))) == 0.0
 
 
+def test_run_ablations_end_to_end_stage_reuse_and_resume(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify scripts/run_ablations.py reuses run_benchmark 5-stage checkpoints, emits valid schemas, and resumes."""
+    import calibqd.environments as env_mod
+    from calibqd.environments import RolloutSummary
+
+    run_bench = _load_script_module("calibqd_test_bench_for_ab", "scripts/run_benchmark.py")
+    run_ab = _load_script_module("calibqd_test_run_ablations", "scripts/run_ablations.py")
+
+    eps = _make_dummy_episodes(24, length=10, state_dim=17, action_dim=6)
+    small_cfg = CalibQDConfig(
+        world_model=WorldModelConfig(latent_dim=8, hidden_dim=16, ensemble_size=2, horizon=3, online_window=2),
+        conformal=ConformalConfig(alpha=0.10, num_strata=2, fallback_strata=1, min_stratum_episodes=2, pac_delta=0.10),
+        agent=AgentConfig(online_window=2, residual_min_steps=2, mppi_horizon=2, mppi_samples=4, mppi_iterations=1),
+        train=TrainConfig(
+            epochs=1, steps_per_epoch=1, val_batches=1, batch_size=4,
+            distill_epochs=1, distill_steps_per_epoch=1, distill_batch_size=4, device="cpu",
+        ),
+        qd=QDConfig(grid_dims=(4, 4), batch_size=4, num_emitters=1, iterations=1, beta_val=2.0),
+    )
+    splits_cfg = {"train_frac": 0.67, "cal_frac": 0.17, "test_frac": 0.16}
+    cfg_path = tmp_path / "tiny_config.json"
+    cfg_json = {
+        **small_cfg.to_dict(),
+        "datasets": {"walker2d": ["dummy"]},
+        "splits": splits_cfg,
+        "validation_thresholds": {"min_niche_return_gain": 0.15},
+    }
+    cfg_path.write_text(json.dumps(cfg_json), encoding="utf-8")
+
+    bench_dir = tmp_path / "benchmarks_v2"
+    ckpt_dir = bench_dir / "walker2d" / "checkpoints" / "seed_0"
+
+    class _DummyActionSpace:
+        def __init__(self, dim: int) -> None:
+            self._rng = np.random.default_rng(0)
+            self._dim = dim
+
+        def sample(self) -> np.ndarray:
+            return self._rng.uniform(-1.0, 1.0, size=self._dim).astype(np.float32)
+
+    class _DummyEnv:
+        def __init__(self, pert: DynamicsPerturbation) -> None:
+            self._pert = pert
+            self.action_space = _DummyActionSpace(6)
+            self._step = 0
+            self._state = np.zeros(17, dtype=np.float32)
+
+        def reset(self, *, seed: int | None = None) -> tuple[np.ndarray, dict[str, Any]]:
+            rng = np.random.default_rng(0 if seed is None else seed)
+            self._step = 0
+            self._state = rng.normal(0.0, 0.2, size=17).astype(np.float32)
+            return self._state.copy(), {}
+
+        def step(self, action: np.ndarray) -> tuple[np.ndarray, float, bool, bool, dict[str, Any]]:
+            self._step += 1
+            scale = float(self._pert.mass_scale)
+            self._state = self._state + 0.05 * scale + 0.02 * float(np.mean(action))
+            terminated = self._pert.name == "knee_locked_0.0x" and self._step >= 4
+            return self._state.copy(), 1.0 / scale, terminated, False, {}
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(run_bench, "load_minari_episodes", lambda **kw: (eps, "Walker2d-v5", {}))
+    monkeypatch.setattr(run_bench, "STANDARD_PERTURBATIONS", (DynamicsPerturbation("nominal"),))
+    monkeypatch.setattr(
+        run_bench,
+        "evaluate_agent_in_env",
+        lambda env_id, agent, pert, num_episodes, max_steps, seed, device, gamma=0.99, env_kwargs=None: RolloutSummary(
+            pert.name, (1.0,), 1.0, 0.0, 0.2, {"system1": 1}, 0.0, 0.0, (1.0,), 1.0, 0.0
+        ),
+    )
+    run_bench.run_single_seed(
+        "walker2d", ["dummy"], small_cfg, splits_cfg,
+        seed=0, eval_episodes=1, max_eval_steps=5, uncertainty_source="rms",
+        checkpoint_dir=ckpt_dir,
+    )
+    # Write a minimal paired locked seed_0.json to exercise posthoc_switch paired comparisons.
+    locked_perts = env_mod.get_task_perturbations("walker2d", suite="all")
+    locked_seed0 = {
+        "seed": 0,
+        "task": "walker2d",
+        "methods": {
+            m: {
+                p.name: {
+                    "mean_return": 10.0 if p.name == "nominal" else 2.0,
+                    "mean_step_ms": 0.5,
+                    "s2_rate": 0.1,
+                    "niche_switch_rate": 0.05,
+                }
+                for p in locked_perts
+            }
+            for m in ("calibqd", "bc_base", "direct_takeover", "soda_mpc_style")
+        },
+    }
+    (bench_dir / "walker2d" / "seed_0.json").write_text(json.dumps(locked_seed0), encoding="utf-8")
+
+    # Monkeypatch dataset loader & dummy MuJoCo-free env for run_ablations on CPU.
+    monkeypatch.setattr(run_ab, "load_minari_episodes", lambda **kw: (eps, "Walker2d-v5", {}))
+    monkeypatch.setattr(run_ab, "make_perturbed_env", lambda env_id, pert, seed=None, env_kwargs=None: _DummyEnv(pert))
+    monkeypatch.setattr(env_mod, "make_perturbed_env", lambda env_id, pert, seed=None, env_kwargs=None: _DummyEnv(pert))
+
+    # Strict checkpoint verification: missing world_model.pt must fail loudly (never silently retrain).
+    missing_dir = tmp_path / "missing_bench"
+    with pytest.raises(FileNotFoundError, match="Missing required checkpoint"):
+        run_ab.main([
+            "--ablations", "1.1",
+            "--benchmark-dir", str(missing_dir),
+            "--output-dir", str(tmp_path / "ablations_fail"),
+            "--config", str(cfg_path),
+            "--tasks", "walker2d",
+            "--seeds", "0",
+            "--probe-slices", "3",
+        ])
+
+    out_dir = tmp_path / "ablations"
+    rc = run_ab.main([
+        "--ablations", "1.1", "1.2", "1.3", "1.4", "posthoc_switch",
+        "--benchmark-dir", str(bench_dir),
+        "--output-dir", str(out_dir),
+        "--config", str(cfg_path),
+        "--tasks", "walker2d",
+        "--seeds", "0",
+        "--eval-episodes", "1",
+        "--max-eval-steps", "6",
+        "--top-elites-eval", "2",
+        "--probe-slices", "3",
+    ])
+    assert rc == 0
+
+    j11 = json.loads((out_dir / "calibration_4tasks.json").read_text(encoding="utf-8"))
+    rms11 = j11["tasks"]["walker2d"]["aggregated"]["rms"]
+    assert "raw_gaussian_90_cov" in rms11
+    assert "pac_simultaneous_ge_90" in rms11
+    assert "ci95" in rms11["pac_min_stratum_cov"]
+    s0_rms = j11["tasks"]["walker2d"]["per_seed"]["0"]["sources"]["rms"]
+    assert set(s0_rms["pac_conformal"]["per_stratum"]["0"]) == {"coverage", "k", "n", "ci95"}
+
+    j12 = json.loads((out_dir / "decoupled_prior.json").read_text(encoding="utf-8"))
+    assert set(j12["tasks"]["walker2d"]["variants"]) == {"coupled_narrow", "coupled_broad", "decoupled_calibqd"}
+    assert "paired_vs_decoupled_calibqd" in j12["tasks"]["walker2d"]["variants"]["coupled_narrow"]["aggregated"]
+
+    j13 = json.loads((out_dir / "horizon_and_beta.json").read_text(encoding="utf-8"))
+    assert set(j13["spread_modes"]) == {"all_latent", "all_state_anchored", "horizon_matched"}
+    assert set(j13["beta_val_sweep"]) == {"1.0", "1.5", "2.0", "2.5", "3.0"}
+    assert "h25_val_ref" in j13["spread_modes"]["all_state_anchored"]["per_seed"]["0"]
+
+    j14 = json.loads((out_dir / "adapted_niche_scoring.json").read_text(encoding="utf-8"))
+    assert set(j14["tasks"]["walker2d"]["eta_sweep"]) == {"0.0", "0.1", "0.25", "0.5", "1.0"}
+    knee_e0 = j14["tasks"]["walker2d"]["eta_sweep"]["0.0"]["per_seed"]["0"]["per_condition"]["knee_locked_0.0x"]
+    assert knee_e0["mean_episode_length"] == 4.0
+    assert knee_e0["crash_rate"] == 1.0
+    assert (knee_e0["switched_crash_rate"] is None) if knee_e0["switched_episodes"] == 0 else (knee_e0["switched_crash_rate"] is not None)
+
+    jph = json.loads((out_dir / "posthoc_switch_gate.json").read_text(encoding="utf-8"))
+    assert jph["posthoc_diagnostic"] is True
+    assert jph["switch_margin"] == pytest.approx(1e-6)
+    w2d_ph = jph["tasks"]["walker2d"]["aggregated"]
+    assert len(w2d_ph["per_condition"]) == len(locked_perts)
+    assert "paired_vs_locked_calibqd" in w2d_ph
+    assert "all_shift_mean_norm" in jph["pooled_cross_task"]
+
+    # Direct non-empty elites regression check for _evaluate_distill_val_mse (both raw-state and latent priors).
+    ctx0 = run_ab.load_seed_context(
+        task="walker2d",
+        dataset_ids=["dummy"],
+        cfg=small_cfg,
+        splits_cfg=splits_cfg,
+        seed=0,
+        benchmark_dir=bench_dir,
+        dataset_cache_dir=None,
+    )
+    wm0 = run_ab.require_stage2_world_model(ctx0, torch.device("cpu"))
+    nom_bp, prior_bp = run_ab.require_stage3b_priors(ctx0, torch.device("cpu"))
+    fake_sols = np.zeros((2, ctx0.policy_spec.param_dim), dtype=np.float64)
+    fake_descs = np.array([[0.2, 0.3], [0.7, 0.8]], dtype=np.float64)
+    fake_states = torch.zeros((20, ctx0.state_dim), dtype=torch.float32)
+    for bp in (nom_bp, prior_bp):
+        test_actor = LatentActor(
+            small_cfg.world_model.latent_dim, ctx0.desc_dim, ctx0.action_dim, 16, base_policy=bp
+        )
+        mse = run_ab._evaluate_distill_val_mse(
+            test_actor, wm0, fake_sols, fake_descs, fake_states, ctx0.policy_spec, seed=0, base_policy=bp
+        )
+        assert mse is not None
+        assert np.isfinite(mse)
+        assert mse >= 0.0
+
+    # Warm --resume must skip all work (0 evolve_repertoire / distill_archive calls).
+    calls = {"qd": 0, "dist": 0}
+    monkeypatch.setattr(run_ab, "evolve_repertoire", lambda *a, **kw: calls.__setitem__("qd", calls["qd"] + 1))
+    monkeypatch.setattr(run_ab, "distill_archive", lambda *a, **kw: calls.__setitem__("dist", calls["dist"] + 1))
+    rc_resume = run_ab.main([
+        "--ablations", "1.1", "1.2", "1.3", "1.4", "posthoc_switch",
+        "--benchmark-dir", str(bench_dir),
+        "--output-dir", str(out_dir),
+        "--config", str(cfg_path),
+        "--tasks", "walker2d",
+        "--seeds", "0",
+        "--eval-episodes", "1",
+        "--max-eval-steps", "6",
+        "--top-elites-eval", "2",
+        "--probe-slices", "3",
+        "--resume",
+    ])
+    assert rc_resume == 0
+    assert calls == {"qd": 0, "dist": 0}
+
+
+

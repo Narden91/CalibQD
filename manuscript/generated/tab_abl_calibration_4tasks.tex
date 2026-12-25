@@ -1,0 +1,34 @@
+\begin{table}[t]
+\centering
+\caption{Cross-task offline calibration at $w{=}5$ across four environments ($S{=}5$ seeds; Proposition~1 verification). Raw $1\sigma$ targets $68.3\%$; Raw G90 ($1.645\sigma$), Split ($\alpha{=}0.10$), and PAC ($\alpha{=}0.10, \delta{=}0.10$) target $90\%$. Column $\min_g{\ge}0.90$ shows the fraction of seeds achieving simultaneous per-stratum coverage (Split / PAC); Bound gives the mean PAC half-width (bold marks tightest per task).}
+\label{tab:abl-calibration-4tasks}
+\footnotesize
+\resizebox{\textwidth}{!}{%
+\setlength{\tabcolsep}{3.0pt}
+\begin{tabular}{@{}llccccccccc@{}}
+\toprule
+Task & Signal & $G$ & Raw $1\sigma$ & Raw G90 & Split Min & PAC Ov. & PAC Min & $\min_g{\ge}0.90$ (Sp/PAC) & Bound & Probe $\rho$ \\
+\midrule
+Walker2d & value & 4 & 53.4\% & 75.2\% & 85.7\% & 95.5\% & 91.8\% & 20\% / 60\% & 12.05 & 0.694 \\
+Walker2d & state\_delta & 4 & 53.4\% & 75.2\% & 85.3\% & 95.2\% & 91.7\% & 0\% / 100\% & 12.61 & 0.673 \\
+Walker2d & max & 4 & 53.4\% & 75.2\% & 84.5\% & 95.1\% & 91.6\% & 0\% / 60\% & 10.99 & 0.693 \\
+Walker2d & \textbf{rms} & 4 & 53.4\% & 75.2\% & 85.7\% & 95.6\% & 92.1\% & 20\% / 80\% & \textbf{10.93} & 0.707 \\
+\midrule
+Hopper & value & 4 & 44.8\% & 60.0\% & 87.0\% & 95.0\% & 91.8\% & 0\% / 80\% & 11.56 & 0.613 \\
+Hopper & state\_delta & 4 & 44.8\% & 60.0\% & 88.6\% & 95.0\% & 92.6\% & 20\% / 100\% & 11.75 & 0.513 \\
+Hopper & max & 4 & 44.8\% & 60.0\% & 86.4\% & 95.6\% & 93.2\% & 0\% / 100\% & 11.27 & 0.601 \\
+Hopper & \textbf{rms} & 4 & 44.8\% & 60.0\% & 86.6\% & 95.5\% & 94.0\% & 0\% / 100\% & \textbf{11.01} & 0.606 \\
+\midrule
+HalfCheetah & value & 4 & 46.4\% & 68.1\% & 85.5\% & 96.5\% & 92.5\% & 20\% / 80\% & 66.03 & 0.705 \\
+HalfCheetah & state\_delta & 4 & 46.4\% & 68.1\% & 89.5\% & 96.5\% & 92.4\% & 40\% / 60\% & 80.48 & 0.627 \\
+HalfCheetah & max & 4 & 46.4\% & 68.1\% & 83.6\% & 97.3\% & 93.0\% & 0\% / 80\% & 65.17 & 0.693 \\
+HalfCheetah & \textbf{rms} & 4 & 46.4\% & 68.1\% & 84.6\% & 97.1\% & 93.7\% & 0\% / 80\% & \textbf{63.60} & 0.698 \\
+\midrule
+Pen & value & 4 & 52.7\% & 69.8\% & 85.2\% & 95.1\% & 90.9\% & 40\% / 60\% & 783.1 & 0.643 \\
+Pen & state\_delta & 4 & 52.7\% & 69.8\% & 82.1\% & 93.8\% & 89.3\% & 0\% / 40\% & 844.6 & 0.368 \\
+Pen & max & 4 & 52.7\% & 69.8\% & 82.5\% & 94.4\% & 90.3\% & 0\% / 60\% & 739.8 & 0.458 \\
+Pen & \textbf{rms} & 4 & 52.7\% & 69.8\% & 84.3\% & 94.2\% & 89.7\% & 0\% / 40\% & \textbf{720.5} & 0.496 \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}

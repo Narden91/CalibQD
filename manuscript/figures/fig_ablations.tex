@@ -1,0 +1,90 @@
+\begin{figure}[t]
+\centering
+\begin{subfigure}[t]{0.48\textwidth}
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+    width=0.95\linewidth,
+    height=4.8cm,
+    xlabel={Stale nominal terminal-value weight $\eta$},
+    ylabel={Mean severe-fault return},
+    xmin=-0.05, xmax=1.05,
+    ymin=0, ymax=260,
+    xtick={0.0, 0.25, 0.5, 1.0},
+    ymajorgrids=true,
+    grid style={dashed, gray!35},
+    tick label style={font=\scriptsize},
+    label style={font=\footnotesize},
+    legend style={at={(0.5,1.03)}, anchor=south, legend columns=2, column sep=6pt, draw=none, font=\scriptsize},
+]
+\addplot[
+    color=oiBlue, thick, mark=*, mark size=2.3pt,
+    restrict expr to domain={\thisrow{task_id}}{0:0},
+    error bars/.cd, y dir=both, y explicit,
+    error bar style={line width=0.7pt, color=oiBlue!80}
+] table[x=eta, y=mean_return, y error=sd_return] {figures/plot_abl_eta.dat};
+
+\addplot[
+    color=oiTeal, thick, dashed, mark=square*, mark size=2.2pt,
+    restrict expr to domain={\thisrow{task_id}}{1:1},
+    error bars/.cd, y dir=both, y explicit,
+    error bar style={line width=0.7pt, color=oiTeal!80}
+] table[x=eta, y=mean_return, y error=sd_return] {figures/plot_abl_eta.dat};
+
+\legend{\texttt{Walker2d-v5}, \texttt{Hopper-v5}}
+\end{axis}
+\end{tikzpicture}
+\caption{Proposition~2: stale $V_{\text{nom}}$ collapse vs.\ $\eta$.}
+\label{fig:abl-eta}
+\end{subfigure}
+\hfill
+\begin{subfigure}[t]{0.48\textwidth}
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+    width=0.84\linewidth,
+    height=4.8cm,
+    xlabel={LCB penalty weight $\beta_v$},
+    ylabel={Elite gap cut (\%)},
+    xmin=0.85, xmax=3.15,
+    ymin=0, ymax=48,
+    xtick={1.0, 1.5, 2.0, 2.5, 3.0},
+    ymajorgrids=true,
+    grid style={dashed, gray!35},
+    tick label style={font=\scriptsize},
+    label style={font=\footnotesize},
+    axis y line*=left,
+    legend style={at={(0.5,1.03)}, anchor=south, legend columns=2, column sep=5pt, draw=none, font=\scriptsize},
+]
+\addplot[
+    color=oiBlue, thick, mark=*, mark size=2.3pt,
+    error bars/.cd, y dir=both, y explicit,
+    error bar style={line width=0.7pt, color=oiBlue!80}
+] table[x=beta, y=gap_red_mean, y error=gap_red_sd] {figures/plot_abl_beta.dat};
+\label{plot:beta-gap}
+\end{axis}
+\begin{axis}[
+    width=0.84\linewidth,
+    height=4.8cm,
+    xmin=0.85, xmax=3.15,
+    ymin=0, ymax=12,
+    axis y line*=right,
+    axis x line=none,
+    ylabel={Shifted winning cells},
+    ylabel style={color=oiVerm, font=\footnotesize},
+    tick label style={font=\scriptsize, color=oiVerm},
+    legend style={at={(0.5,1.03)}, anchor=south, legend columns=2, column sep=5pt, draw=none, font=\scriptsize},
+]
+\addlegendimage{/pgfplots/refstyle=plot:beta-gap}\addlegendentry{Gap cut (\%)}
+\addplot[
+    color=oiVerm, thick, dashed, mark=triangle*, mark size=2.6pt,
+] table[x=beta, y=win_niches_mean] {figures/plot_abl_beta.dat};
+\addlegendentry{Winning cells}
+\end{axis}
+\end{tikzpicture}
+\caption{$\beta_v$ sensitivity on \texttt{Walker2d-v5} ($S{=}3$).}
+\label{fig:abl-beta}
+\end{subfigure}
+\caption{Controlled three-seed ($S{=}3$) component ablations reusing locked checkpoints. \textbf{(a)}~Adding any positive weight $\eta > 0$ on stale nominal $V_{\text{nom}}$ during adapted Tier~2 scoring collapses severe-fault return monotonically on both \texttt{Walker2d-v5} and \texttt{Hopper-v5} (error bars show $\pm 1$\,SD across seeds), confirming \Cref{prop:stale-v}. \textbf{(b)}~Sweeping $\beta_v \in \{1.0, \dots, 3.0\}$ monotonically strengthens elite hallucination gap reduction while peaking shifted winning backup cells near $\beta_v \in \{1.5, 2.0\}$.}
+\label{fig:ablations}
+\end{figure}
