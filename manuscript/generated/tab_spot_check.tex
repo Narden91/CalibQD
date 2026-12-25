@@ -16,10 +16,10 @@ Direct Takeover & 5,454.1 & 5.6 & 338.3 & 377.3 & 3/4/2 & 12.3 & 35.9\% \\
 Unadapted 3-Tier$^\dagger$ & 5,448.5 & 5.8 & 306.6 & 344.5 & 2/2/5 & 6.7 & 9.0\% \\
 Multi-Policy Router$^\ddagger$ & 5,299.9 & 5.4 & 240.6 & 267.4 & 0/3/6 & 5.9 & 13.6\% \\
 Always-On MPC & 1,373.7 & 34.8 & 367.2 & 409.7 & \textbf{6/1/2} & 44.9 & 100.0\% \\
-SODA-MPC Style$^\S$ & 1,160.7 & 28.4 & \textbf{380.9} & \textbf{425.1} & \textbf{6/1/2} & 28.9 & 100.0\% \\
+Spread-Penalized MPPI$^\S$ & 1,160.7 & 28.4 & \textbf{380.9} & \textbf{425.1} & \textbf{6/1/2} & 28.9 & 100.0\% \\
 Always-On RA-MPPI$^\parallel$ & 736.9 & 31.0 & 337.3 & 376.1 & 4/2/3 & 31.1 & 100.0\% \\
 \bottomrule
 \end{tabular}
 \vspace{3pt}
-\parbox{\textwidth}{\scriptsize Baseline notes (\Cref{sec:methods-eval}): $^\dagger$Retains backup switching with adaptation off (conflating stale $V_{\text{nom}}$ and unadapted MPPI). $^\ddagger$Omits \Cref{eq:horizon-norm} and $\delta_r$ in Tier~2 elite selection, fast-surprise, single-window severe-dynamics/extreme-TD triggers, adapted post-switch TD checks, and reactive Tier~3 initialization. $^\S$Raw-spread penalty proxy (no conformal ellipsoids or reachability fallback). $^\parallel$Updates residual adapter on $97.2\%$ of nominal steps. 8-Shift ex.\ $2\times$M excludes $2.0\times$ mass; W/T/L vs.\ BC counts wins/ties/losses across the nine perturbations (tie: $|\Delta| \le 1.0$).}
+\parbox{\textwidth}{\scriptsize Baseline notes (\Cref{sec:methods-eval}): $^\dagger$Retains backup switching with adaptation off (conflating stale $V_{\text{nom}}$ and unadapted MPPI). $^\ddagger$Omits \Cref{eq:horizon-norm}, cell-$0$ $\pi_{\text{nom}}$ parity, fast-surprise, single-window severe-dynamics/extreme-TD triggers, adapted post-switch TD checks, and reactive Tier~3 initialization. $^\S$Raw-spread-penalized MPPI (ensemble-spread penalty, without SODA-MPC's conformal ellipsoids or reachability fallback). $^\parallel$Updates residual adapter on $97.2\%$ of nominal steps. 8-Shift ex.\ $2\times$M excludes $2.0\times$ mass; W/T/L vs.\ BC counts wins/ties/losses across the nine perturbations (tie: $|\Delta| \le 1.0$).}
 \end{table}

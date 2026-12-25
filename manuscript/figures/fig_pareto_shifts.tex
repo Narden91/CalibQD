@@ -50,7 +50,7 @@
 \node[font=\scriptsize\sffamily, text=palMuted, anchor=north east] at (axis cs:6.4, 299.0) {U-MPPI};
 \node[font=\scriptsize\sffamily, text=palMuted, anchor=west] at (axis cs:6.7, 240.6) {MPR};
 \node[font=\scriptsize\sffamily, text=palCoralDark, anchor=south] at (axis cs:46.5, 372.5) {AO-MPC};
-\node[font=\scriptsize\sffamily, text=palCoralDark, anchor=south east] at (axis cs:30.5, 385.5) {SODA};
+\node[font=\scriptsize\sffamily, text=palCoralDark, anchor=south east] at (axis cs:30.5, 385.5) {SP-MPPI};
 \node[font=\scriptsize\sffamily, text=palCoralDark, anchor=west] at (axis cs:34.0, 336.5) {AO-RA};
 
 \legend{Fast, \textbf{CalibQD}, Always-on}
@@ -91,7 +91,7 @@
 \addplot[fill=palSky!90, draw=palTeal, line width=0.4pt, postaction={pattern=north east lines, pattern color=white}] table[x=idx, y=dt] {figures/plot_shifts.dat};
 \addplot[fill=palSand, draw=palSandDark, line width=0.4pt] table[x=idx, y=mpr] {figures/plot_shifts.dat};
 \addplot[fill=palCoral!85, draw=palCoralDark, line width=0.4pt, postaction={pattern=north west lines, pattern color=white}] table[x=idx, y=soda] {figures/plot_shifts.dat};
-\legend{BC, \textbf{CalibQD}, DT, MPR, SODA}
+\legend{BC, \textbf{CalibQD}, DT, MPR, SP-MPPI}
 \end{axis}
 \end{tikzpicture}
 \caption{Persistent-shift returns ($n{=}2$).}

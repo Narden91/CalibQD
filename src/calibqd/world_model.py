@@ -175,6 +175,7 @@ class StateDeltaEnsemble(nn.Module):
         self.register_buffer("obs_mean", torch.zeros(state_dim))
         self.register_buffer("obs_std", torch.ones(state_dim))
         self.register_buffer("delta_std", torch.ones(state_dim))
+        self.register_buffer("spread_weights", torch.full((state_dim,), 1.0 / float(state_dim)))
 
     def set_normalizers(self, obs_mean: Tensor, obs_std: Tensor, delta_std: Tensor) -> None:
         self.obs_mean.copy_(obs_mean.to(device=self.obs_mean.device, dtype=self.obs_mean.dtype))
@@ -182,6 +183,17 @@ class StateDeltaEnsemble(nn.Module):
         self.delta_std.copy_(
             torch.clamp(delta_std.to(device=self.delta_std.device, dtype=self.delta_std.dtype), min=1e-3)
         )
+
+    def set_spread_weights(self, weights: Tensor) -> None:
+        w = weights.detach().to(device=self.spread_weights.device, dtype=self.spread_weights.dtype).reshape(-1)
+        if w.shape[0] != self.state_dim:
+            raise ValueError(f"spread_weights length {w.shape[0]} != state_dim={self.state_dim}.")
+        if not bool(torch.all(torch.isfinite(w)).item()) or bool(torch.any(w < 0.0).item()):
+            raise ValueError("spread_weights must be finite and non-negative.")
+        w_sum = float(w.sum().item())
+        if w_sum <= 0.0:
+            raise ValueError("spread_weights must have a positive sum.")
+        self.spread_weights.copy_(w / w_sum)
 
     def _norm_state(self, state: Tensor) -> Tensor:
         return (state - self.obs_mean) / self.obs_std
@@ -202,7 +214,7 @@ class StateDeltaEnsemble(nn.Module):
         mean_norm = self.heads.forward_shared(inputs)
         mean_delta = (mean_norm * self.delta_std).mean(dim=0)
         # Pure epistemic disagreement in dimensionless delta_std units ([C57] RWM-U style).
-        spread = mean_norm.std(dim=0, unbiased=False).mean(dim=-1)
+        spread = (mean_norm.std(dim=0, unbiased=False) * self.spread_weights).sum(dim=-1)
         return mean_delta, spread
 
     def compute_loss(self, state: Tensor, action: Tensor, next_state: Tensor) -> Tensor:
@@ -299,7 +311,19 @@ class ValueEnsemble(nn.Module):
         strict: bool = True,
         assign: bool = False,
     ) -> Any:
-        result = super().load_state_dict(state_dict, strict=strict, assign=assign)
+        sd = state_dict
+        if (
+            self.state_delta_anchor is not None
+            and "state_delta_anchor.spread_weights" not in state_dict
+        ):
+            # Backward-compatible load of checkpoints saved before spread_weights existed.
+            sd = dict(state_dict)
+            sd["state_delta_anchor.spread_weights"] = torch.full(
+                (self.state_dim,),
+                1.0 / float(self.state_dim),
+                dtype=self.state_delta_anchor.spread_weights.dtype,
+            )
+        result = super().load_state_dict(sd, strict=strict, assign=assign)
         self._graph_version += 1
         return result
 
@@ -513,6 +537,7 @@ class ValueEnsemble(nn.Module):
         k = self.config.ensemble_size
         cur_k = state.detach().unsqueeze(0).expand(k, -1, -1)
         obs_std = self.state_delta_anchor.obs_std
+        spread_w = self.state_delta_anchor.spread_weights
         ret_k = torch.zeros((k, state.shape[0]), device=state.device, dtype=state.dtype)
         spreads: list[Tensor] = []
         factor = 1.0
@@ -522,7 +547,7 @@ class ValueEnsemble(nn.Module):
             ret_k = ret_k + factor * self.predict_rewards_k(z_k, act_k)
             cur_k = cur_k + self.state_delta_anchor.predict_deltas_per_head(cur_k, act_k)
             # Multi-step compounding trajectory divergence across K independent state rollouts ([C57]).
-            spreads.append((cur_k / obs_std).std(dim=0, unbiased=False).mean(dim=-1))
+            spreads.append(((cur_k / obs_std).std(dim=0, unbiased=False) * spread_w).sum(dim=-1))
             factor *= float(discount)
         z_end = self.encode(cur_k, detach=True)
         desc_k = descriptor.unsqueeze(0).expand(k, -1, -1)
@@ -535,12 +560,13 @@ class ValueEnsemble(nn.Module):
         k = self.config.ensemble_size
         cur_k = state.detach().unsqueeze(0).expand(k, -1, -1)
         obs_std = self.state_delta_anchor.obs_std
+        spread_w = self.state_delta_anchor.spread_weights
         spreads: list[Tensor] = []
         for step in range(actions.shape[1]):
             act_k = actions[:, step, :].detach().unsqueeze(0).expand(k, -1, -1)
             cur_k = cur_k + self.state_delta_anchor.predict_deltas_per_head(cur_k, act_k)
             # Multi-step compounding trajectory divergence across K independent state rollouts ([C57]).
-            spreads.append((cur_k / obs_std).std(dim=0, unbiased=False).mean(dim=-1))
+            spreads.append(((cur_k / obs_std).std(dim=0, unbiased=False) * spread_w).sum(dim=-1))
         return torch.stack(spreads, dim=0).mean(dim=0)
 
     def compute_loss(
@@ -901,6 +927,68 @@ def train_world_model(
 
     world_model.eval()
     return history
+
+
+def fit_value_sensitivity_weights(
+    world_model: ValueEnsemble,
+    states: Tensor,
+    descriptors: Tensor,
+    *,
+    min_weight_frac: float = 0.10,
+    max_samples: int = 4096,
+    seed: int = 42,
+) -> Tensor:
+    """Compute train-only value-gradient state weights E[|dV/ds_j| * obs_std_j] for StateDeltaEnsemble."""
+    anchor = world_model.state_delta_anchor
+    if anchor is None:
+        raise ValueError("fit_value_sensitivity_weights requires world_model.state_delta_anchor.")
+    if states.ndim != 2 or states.shape[0] < 1 or states.shape[1] != world_model.state_dim:
+        raise ValueError(f"states must have shape [N, {world_model.state_dim}]; got {tuple(states.shape)}.")
+    if descriptors.ndim != 2 or descriptors.shape[0] != states.shape[0] or descriptors.shape[1] != world_model.desc_dim:
+        raise ValueError(
+            f"descriptors must have shape [{states.shape[0]}, {world_model.desc_dim}]; got {tuple(descriptors.shape)}."
+        )
+    if not (0.0 <= min_weight_frac <= 1.0):
+        raise ValueError(f"min_weight_frac must lie in [0, 1]; got {min_weight_frac}.")
+
+    param = next(world_model.parameters())
+    device, dtype = param.device, param.dtype
+    n_total = int(states.shape[0])
+    if n_total > max_samples:
+        gen = torch.Generator(device="cpu").manual_seed(int(seed))
+        idx = torch.randperm(n_total, generator=gen)[:max_samples]
+        s_sub = states[idx]
+        c_sub = descriptors[idx]
+    else:
+        s_sub = states
+        c_sub = descriptors
+
+    was_training = world_model.training
+    world_model.eval()
+    with torch.enable_grad():
+        s_req = s_sub.detach().to(device=device, dtype=dtype).requires_grad_(True)
+        c_t = c_sub.detach().to(device=device, dtype=dtype)
+        z_t = world_model.encode(s_req, detach=False)
+        k = world_model.config.ensemble_size
+        v_mean = world_model.predict_values_k(
+            z_t.unsqueeze(0).expand(k, -1, -1),
+            c_t.unsqueeze(0).expand(k, -1, -1),
+        ).mean(dim=0)
+        grad_s = torch.autograd.grad(v_mean.sum(), s_req)[0].detach()
+    world_model.train(was_training)
+
+    obs_std = anchor.obs_std.to(device=device, dtype=dtype)
+    raw_w = (grad_s.abs() * obs_std.unsqueeze(0)).mean(dim=0)
+    raw_sum = float(raw_w.sum().item())
+    unif = torch.full((world_model.state_dim,), 1.0 / float(world_model.state_dim), device=device, dtype=dtype)
+    if not math.isfinite(raw_sum) or raw_sum <= 1e-12:
+        weights = unif
+    else:
+        weights = (1.0 - float(min_weight_frac)) * (raw_w / raw_sum) + float(min_weight_frac) * unif
+        weights = weights / weights.sum()
+    anchor.set_spread_weights(weights)
+    world_model._graph_version += 1
+    return anchor.spread_weights.detach().clone()
 
 
 def save_checkpoint(world_model: ValueEnsemble, path: str | Path) -> Path:

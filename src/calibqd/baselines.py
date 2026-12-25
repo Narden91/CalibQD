@@ -57,7 +57,7 @@ def _as_1d_descriptor(descriptor: ArrayLike | Tensor, expected_dim: int) -> Tens
 
 
 class AlwaysOnMPCBaseline:
-    """Runs MPPI on every step (TD-MPC2-style if beta_uncertainty=0, SODA-MPC-style if >0)."""
+    """Runs MPPI continuously (unpenalized if beta_uncertainty=0, spread-penalized if >0)."""
 
     def __init__(
         self,
@@ -76,6 +76,7 @@ class AlwaysOnMPCBaseline:
         mppi_noise_sigma: float | None = None,
         mppi_action_prior_weight: float | None = None,
         receding_blend: float | None = None,
+        replan_stride: int | None = None,
     ) -> None:
         self.world_model = world_model
         self.descriptor = _as_1d_descriptor(descriptor, world_model.desc_dim)
@@ -139,6 +140,13 @@ class AlwaysOnMPCBaseline:
             self.receding_blend: float | None = blend_f
         else:
             self.receding_blend = None
+        if replan_stride is not None:
+            stride_int = int(replan_stride)
+            if isinstance(replan_stride, bool) or stride_int < 1:
+                raise ValueError(f"replan_stride must be an integer >= 1; got {replan_stride}.")
+            self.replan_stride = stride_int
+        else:
+            self.replan_stride = 1
 
         delta_std = (
             world_model.state_delta_anchor.delta_std
@@ -160,6 +168,8 @@ class AlwaysOnMPCBaseline:
         self._active_niche = 0
         self._step = 0
         self._prev_mean: Tensor | None = None
+        self._action_queue: deque[Tensor] = deque()
+        self._last_adapted: bool = False
         eff_h = self.config.mppi_horizon if self.mppi_horizon is None else self.mppi_horizon
         eff_n = self.config.mppi_samples if self.mppi_samples is None else self.mppi_samples
         eff_it = self.config.mppi_iterations if self.mppi_iterations is None else self.mppi_iterations
@@ -190,6 +200,8 @@ class AlwaysOnMPCBaseline:
         self._active_niche = int(initial_niche)
         self._step = 0
         self._prev_mean = None
+        self._action_queue.clear()
+        self._last_adapted = False
 
     def observe_transition(
         self,
@@ -277,6 +289,17 @@ class AlwaysOnMPCBaseline:
         wm_device, wm_dtype = _world_model_device_dtype(self.world_model)
         s = _align_flat_tensor(state, self.world_model.state_dim, "state", wm_device, wm_dtype, require_finite=True)
         self._step += 1
+        if self._action_queue:
+            queued = self._action_queue.popleft()
+            if queued.device != wm_device or queued.dtype != wm_dtype:
+                queued = queued.to(device=wm_device, dtype=wm_dtype)
+            if self._prev_mean is not None and self._prev_mean.shape[0] > 1:
+                shifted = self._prev_mean[1:]
+                shifted._calibqd_finite = True  # type: ignore[attr-defined]
+                self._prev_mean = shifted
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            mode = "system2_ra_mppi" if self._last_adapted else "system2_mpc"
+            return queued, StepInfo(mode, self._active_niche, None, None, None, self._last_adapted, elapsed_ms)
         effective_cfg = self._effective_config
         horizon = effective_cfg.mppi_horizon
         act_dim = self.world_model.action_dim
@@ -354,6 +377,10 @@ class AlwaysOnMPCBaseline:
         prev_det = mean_plan.detach()
         prev_det._calibqd_finite = True  # type: ignore[attr-defined]
         self._prev_mean = prev_det
+        self._action_queue.clear()
+        for step_idx in range(1, min(self.replan_stride, int(prev_det.shape[0]))):
+            self._action_queue.append(prev_det[step_idx])
+        self._last_adapted = bool(adapted)
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         mode = "system2_ra_mppi" if adapted else "system2_mpc"
         return action, StepInfo(mode, self._active_niche, None, None, None, adapted, elapsed_ms)
@@ -777,9 +804,10 @@ class MultiPolicyRouterBaseline:
         mean_dyn_rmse: float | None = None
         if self.world_model.state_delta_anchor is not None and len(self._dyn_rmse_window) == w:
             mean_dyn_rmse = sum(self._dyn_rmse_window) / len(self._dyn_rmse_window)
-            dyn_thr = table.dyn_rmse_threshold_for_pred(pred_return)
-            if dyn_thr is not None and mean_dyn_rmse > dyn_thr:
-                td_residual = max(td_residual, threshold * (mean_dyn_rmse / dyn_thr))
+            if self._active_niche == self.nominal_niche:
+                dyn_thr = table.dyn_rmse_threshold_for_pred(pred_return)
+                if dyn_thr is not None and mean_dyn_rmse > dyn_thr:
+                    td_residual = max(td_residual, threshold * (mean_dyn_rmse / dyn_thr))
         return td_residual, threshold, pred_return, raw_td_residual, raw_spread_scalar, mean_dyn_rmse
 
     @torch.no_grad()
@@ -801,6 +829,21 @@ class MultiPolicyRouterBaseline:
         elites = self._elites_for(wm_device, wm_dtype)
         descs = self._descs_for(wm_device, wm_dtype)
         anchor = self.world_model.state_delta_anchor
+        nom_pol = self.nominal_policy
+        use_nom_policy = nom_pol is not None
+        nom_uses_raw = bool(use_nom_policy and getattr(nom_pol, "uses_raw_state", False))
+        act_scale = self.policy_spec.action_scale
+
+        def _nominal_row_action(z_row: Tensor, s_row: Tensor | None) -> Tensor:
+            assert nom_pol is not None
+            np_dev, np_dt = _module_device_dtype(nom_pol)
+            if nom_uses_raw and s_row is not None:
+                s_in = s_row if (np_dev is None or (s_row.device == np_dev and s_row.dtype == np_dt)) else s_row.to(device=np_dev, dtype=np_dt)
+                out = torch.clamp(nom_pol(s_in, state=s_in), -act_scale, act_scale)
+            else:
+                z_in = z_row if (np_dev is None or (z_row.device == np_dev and z_row.dtype == np_dt)) else z_row.to(device=np_dev, dtype=np_dt)
+                out = torch.clamp(nom_pol(z_in), -act_scale, act_scale)
+            return out if (out.device == wm_device and out.dtype == wm_dtype) else out.to(device=wm_device, dtype=wm_dtype)
 
         if anchor is not None:
             k = self.world_model.config.ensemble_size
@@ -812,7 +855,7 @@ class MultiPolicyRouterBaseline:
             )
             gamma_f = float(self.config.gamma)
             use_graph = (
-                _can_use_cuda_graph(wm_device, wm_dtype, self.world_model, anchor, self.base_policy)
+                _can_use_cuda_graph(wm_device, wm_dtype, self.world_model, anchor, self.base_policy, nom_pol)
                 and (
                     not adapted
                     or (
@@ -826,6 +869,7 @@ class MultiPolicyRouterBaseline:
                 key = (
                     _module_graph_version(self.world_model),
                     _module_graph_version(self.base_policy),
+                    _module_graph_version(nom_pol) if use_nom_policy else 0,
                     num_elites,
                     w,
                     gamma_f,
@@ -860,6 +904,16 @@ class MultiPolicyRouterBaseline:
                                 base_policy=self.base_policy,
                                 states=cur_s_mean,
                             )
+                            if use_nom_policy:
+                                assert nom_pol is not None
+                                if nom_uses_raw:
+                                    s_nom = cur_s_mean[self.nominal_niche : self.nominal_niche + 1]
+                                    nom_act = torch.clamp(nom_pol(s_nom, state=s_nom), -act_scale, act_scale)
+                                else:
+                                    z_nom = cur_z_mean[self.nominal_niche : self.nominal_niche + 1]
+                                    nom_act = torch.clamp(nom_pol(z_nom), -act_scale, act_scale)
+                                act = act.clone()
+                                act[self.nominal_niche] = nom_act.squeeze(0)
                             act_k = act.unsqueeze(0).expand(k, -1, -1)
                             step_r = self.world_model.predict_rewards_k(cur_z_k, act_k)
                             head_ret = step_r if step_i == 0 else (head_ret + fac * step_r)  # type: ignore[operator]
@@ -940,6 +994,13 @@ class MultiPolicyRouterBaseline:
                     base_policy=self.base_policy,
                     states=cur_s_mean,
                 )
+                if use_nom_policy:
+                    nom_act = _nominal_row_action(
+                        cur_z_mean[self.nominal_niche : self.nominal_niche + 1],
+                        cur_s_mean[self.nominal_niche : self.nominal_niche + 1],
+                    )
+                    act = act.clone()
+                    act[self.nominal_niche] = nom_act.squeeze(0)
                 act_k = act.unsqueeze(0).expand(k, -1, -1)
                 step_r = self.world_model.predict_rewards_k(cur_z_k, act_k)
                 head_returns = step_r if step_i == 0 else (head_returns + factor * step_r)  # type: ignore[operator]
@@ -982,6 +1043,14 @@ class MultiPolicyRouterBaseline:
                 base_policy=self.base_policy,
                 states=step_s,
             )
+            if use_nom_policy:
+                nom_s = None if step_s is None else step_s[self.nominal_niche : self.nominal_niche + 1]
+                nom_act = _nominal_row_action(
+                    cur_z[self.nominal_niche : self.nominal_niche + 1],
+                    nom_s,
+                )
+                act = act.clone()
+                act[self.nominal_niche] = nom_act.squeeze(0)
             actions_list.append(act)
             cur_z = self.world_model.step_canonical_latent(cur_z, act)
 
@@ -1000,6 +1069,8 @@ class MultiPolicyRouterBaseline:
         state: Tensor,
         tau_oos: float | None = None,
         exclude_niche: int | None = None,
+        *,
+        update_counts: bool = False,
     ) -> tuple[int, float, float, float]:
         """Single-pass UCB elite selection returning (best_idx, min_u, best_ucb, current_ucb)."""
         q_np, u_score = self._evaluate_elites(state)
@@ -1011,6 +1082,7 @@ class MultiPolicyRouterBaseline:
             self.config,
             tau_oos=tau_oos,
             exclude_niche=exclude_niche,
+            update_counts=update_counts,
         )
         return best_idx, min_u, float(safe_scores[best_idx]), float(safe_scores[self._active_niche])
 
@@ -1023,7 +1095,7 @@ class MultiPolicyRouterBaseline:
     ) -> tuple[int, float]:
         """Score all K archive elite policies via parallel w-step rollouts and UCB."""
         best_idx, min_u, _, _ = self._select_elite_ucb_with_scores(
-            state, tau_oos=tau_oos, exclude_niche=exclude_niche
+            state, tau_oos=tau_oos, exclude_niche=exclude_niche, update_counts=True
         )
         return best_idx, min_u
 
@@ -1107,7 +1179,64 @@ class MultiPolicyRouterBaseline:
         ).reshape(self.policy_spec.action_dim)
 
     def _plan_s2(self, s: Tensor, niche_idx: int) -> tuple[Tensor, bool]:
-        desc = self._descs_for(s.device, s.dtype)[niche_idx]
+        wm_device, wm_dtype = _world_model_device_dtype(self.world_model)
+        desc = self._descs_for(wm_device, wm_dtype)[niche_idx]
+        horizon = self.config.mppi_horizon
+        apply_res = bool(
+            self.config.use_residual_adapter
+            and self.residual_adapter is not None
+            and self.residual_adapter.is_ready
+            and self.residual_adapter.fit()
+        )
+        warm_prior: Tensor | None = None
+        if niche_idx == self.nominal_niche and self.nominal_policy is not None:
+            nom_pol = self.nominal_policy
+            scale = self.policy_spec.action_scale
+
+            def _call_nom(z: Tensor, state: Tensor | None = None) -> Tensor:
+                np_dev, np_dt = _module_device_dtype(nom_pol)
+                use_raw = state is not None and getattr(nom_pol, "uses_raw_state", False)
+                if use_raw:
+                    assert state is not None
+                    s_in = state if (np_dev is None or (state.device == np_dev and state.dtype == np_dt)) else state.to(device=np_dev, dtype=np_dt)
+                    act = nom_pol(s_in, state=s_in)
+                else:
+                    z_in = z if (np_dev is None or (z.device == np_dev and z.dtype == np_dt)) else z.to(device=np_dev, dtype=np_dt)
+                    act = nom_pol(z_in)
+                act = torch.clamp(act, -scale, scale)
+                return act if (act.device == wm_device and act.dtype == wm_dtype) else act.to(device=wm_device, dtype=wm_dtype)
+
+            warm_prior = _rollout_warmstart_policy_fast(
+                self.world_model,
+                s,
+                horizon,
+                base_policy=nom_pol,
+                actor=None,
+                descriptor=None,
+                use_base=True,
+                action_scale=scale,
+                residual_adapter=self.residual_adapter,
+                apply_res=apply_res,
+                call_base_fn=_call_nom,
+            )
+        else:
+            # Roll out the selected elite policy over the MPPI horizon as a matched warm-start prior.
+            anchor = self.world_model.state_delta_anchor
+            warm_actions: list[Tensor] = []
+            cur_s = s
+            for _ in range(horizon):
+                act_t = self._elite_action(cur_s, niche_idx)
+                warm_actions.append(act_t)
+                if anchor is not None:
+                    delta_t, _ = anchor.predict_stats(cur_s.unsqueeze(0), act_t.unsqueeze(0))
+                    delta_t = delta_t.squeeze(0)
+                    if apply_res and self.residual_adapter is not None:
+                        delta_t = self.residual_adapter.apply_dynamics_correction(
+                            delta_t.unsqueeze(0), cur_s.unsqueeze(0), act_t.unsqueeze(0)
+                        ).squeeze(0)
+                    cur_s = cur_s + delta_t
+            warm_prior = torch.stack(warm_actions, dim=0)
+
         action, adapted, mean_plan = run_mppi_plan_with_mean(
             world_model=self.world_model,
             state=s,
@@ -1117,6 +1246,10 @@ class MultiPolicyRouterBaseline:
             adapt_residual=self.config.use_residual_adapter,
             beta_uncertainty=self.config.mppi_beta_uncertainty,
             action_scale=self.policy_spec.action_scale,
+            init_mean=warm_prior,
+            action_prior=warm_prior,
+            action_prior_weight=self.config.mppi_action_prior_weight,
+            noise_sigma=self.config.mppi_noise_sigma,
         )
         self._s2_action_queue.clear()
         stride = max(1, int(getattr(self.config, "s2_replan_stride", 1)))
@@ -1171,10 +1304,6 @@ class MultiPolicyRouterBaseline:
             (mean_dyn_rmse is not None)
             and on_nominal
             and (table.cal_scores is None or self._step > 2 * w)
-            and (
-                table.dyn_rmse_threshold is None
-                or mean_dyn_rmse > self.config.cusum_dyn_rmse_gate_ratio * table.dyn_rmse_threshold
-            )
         )
         cusum_dyn_rmse = mean_dyn_rmse if use_dyn_for_cusum else None
         p_val = self.calibrator.conformal_p_value(
@@ -1244,7 +1373,7 @@ class MultiPolicyRouterBaseline:
                         cur_score = safe_scores[self._active_niche]
                         nom_beats = (
                             (nom_score >= cur_score + self.config.switch_margin)
-                            if self.config.switch_margin > 0.0
+                            if (self.config.switch_margin is not None and self.config.switch_margin > 0.0)
                             else (nom_score > cur_score)
                         )
                         if nom_ok and nom_beats:
@@ -1294,20 +1423,25 @@ class MultiPolicyRouterBaseline:
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             return action, StepInfo("system2_ra_mppi", self._active_niche, td_res, thresh, None, adapted, elapsed_ms)
 
+        if not self._in_alert and self.residual_adapter is not None:
+            self.residual_adapter.flush_stale_nominal(dyn_med, min_keep=min(len(self._window), w))
+
         tau_oos = self.config.tau_oos_multiplier * self.calibrator.u_max(w)
         exclude_niche = self._active_niche if self.elite_solutions.shape[0] > 1 else None
         best_idx, min_u_cal, best_ucb, current_ucb = self._select_elite_ucb_with_scores(
             s, tau_oos=tau_oos, exclude_niche=exclude_niche
         )
 
+        margin_rejected = (
+            self.config.switch_margin is not None
+            and best_ucb < current_ucb + self.config.switch_margin
+        )
         if self.allow_system2 and (
             self.elite_solutions.shape[0] <= 1
             or best_idx == self._active_niche
             or min_u_cal > tau_oos
-            or best_ucb < current_ucb + self.config.switch_margin
+            or margin_rejected
         ):
-            if not self._in_alert and self.residual_adapter is not None:
-                self.residual_adapter.flush_stale_nominal(dyn_med, min_keep=min(len(self._window), w))
             self._in_alert = True
             warm_niche = best_idx if (min_u_cal <= tau_oos and best_ucb > current_ucb) else self._active_niche
             if self._s2_action_queue:
@@ -1318,8 +1452,8 @@ class MultiPolicyRouterBaseline:
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             return action, StepInfo("system2_ra_mppi", self._active_niche, td_res, thresh, min_u_cal, adapted, elapsed_ms)
 
-        if not self._in_alert and self.residual_adapter is not None:
-            self.residual_adapter.flush_stale_nominal(dyn_med, min_keep=min(len(self._window), w))
+        self._ucb_counts *= self.config.ucb_discount
+        self._ucb_counts[best_idx] += 1.0
         self._active_niche = best_idx
         self._switched_from_nominal = (self._active_niche != self.nominal_niche)
         self._post_switch_clean_windows = 0
@@ -1334,3 +1468,342 @@ class MultiPolicyRouterBaseline:
         action = self._elite_action(s, self._active_niche)
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         return action, StepInfo("niche_switch", self._active_niche, td_res, thresh, min_u_cal, False, elapsed_ms)
+
+
+class OnlineSGDDynamicsAdapter(ResidualDynamicsAdapter):
+    """Online residual-MLP dynamics adapter trained via multi-step AdamW on the rolling buffer.
+
+    Benchmarks diagonal-affine ridge adaptation against a richer nonlinear online dynamics adapter
+    sharing the exact same rolling transition buffer and bounded-rollout safety clamp.
+    """
+
+    def __init__(
+        self,
+        state_dim: int,
+        action_dim: int,
+        buffer_size: int = 48,
+        min_steps: int = 10,
+        ridge_lambda: float = 1e-2,
+        delta_std: Tensor | None = None,
+        *,
+        hidden_dim: int = 32,
+        lr: float = 3e-3,
+        steps_per_fit: int = 4,
+        weight_decay: float = 1e-3,
+        grad_clip: float = 5.0,
+        seed: int = 42,
+    ) -> None:
+        if hidden_dim < 4:
+            raise ValueError(f"hidden_dim must be >= 4; got {hidden_dim}.")
+        if lr <= 0.0 or not math.isfinite(lr):
+            raise ValueError(f"lr must be finite and > 0; got {lr}.")
+        if steps_per_fit < 1:
+            raise ValueError(f"steps_per_fit must be >= 1; got {steps_per_fit}.")
+        super().__init__(
+            state_dim=state_dim,
+            action_dim=action_dim,
+            buffer_size=buffer_size,
+            min_steps=min_steps,
+            ridge_lambda=ridge_lambda,
+            delta_std=delta_std,
+        )
+        self.hidden_dim = int(hidden_dim)
+        self.lr = float(lr)
+        self.steps_per_fit = int(steps_per_fit)
+        self.weight_decay = float(weight_decay)
+        self.grad_clip = float(grad_clip)
+        self.seed = int(seed)
+        self._net: nn.Sequential | None = None
+        self._opt: torch.optim.Optimizer | None = None
+        self._in_mean: Tensor | None = None
+        self._in_std: Tensor | None = None
+        self._out_scale: Tensor | None = None
+        self._clip_half: Tensor | None = None
+        self._fit_ready: bool = False
+
+    def _build_net(self, device: torch.device, dtype: torch.dtype) -> nn.Sequential:
+        gen = torch.Generator(device="cpu").manual_seed(self.seed)
+        in_dim = self.state_dim + self.action_dim
+        l1 = nn.Linear(in_dim, self.hidden_dim)
+        l2 = nn.Linear(self.hidden_dim, self.state_dim)
+        with torch.no_grad():
+            bound = 1.0 / math.sqrt(in_dim)
+            l1.weight.uniform_(-bound, bound, generator=gen)
+            l1.bias.zero_()
+            l2.weight.zero_()
+            l2.bias.zero_()
+        return nn.Sequential(l1, nn.SiLU(), l2).to(device=device, dtype=dtype)
+
+    def _invalidate_fit(self) -> None:
+        super()._invalidate_fit()
+        self._fit_ready = False
+
+    def reset(self) -> None:
+        super().reset()
+        self._net = None
+        self._opt = None
+        self._in_mean = None
+        self._in_std = None
+        self._out_scale = None
+        self._clip_half = None
+        self._fit_ready = False
+
+    def fit(self) -> bool:
+        """Update the residual MLP on the active chronological rolling buffer via online AdamW."""
+        if not self.is_ready:
+            self._invalidate_fit()
+            self._dirty = False
+            return False
+        if not self._dirty and self._fit_ready and self._net is not None:
+            return True
+
+        active_slots = self._active_slots()
+        if all(self._rew_valid[slot] for slot in active_slots):
+            if any(self._rew_pending[slot] for slot in active_slots):
+                self._resolve_pending_rewards(active_slots)
+            n_rew = len(active_slots)
+            mean_rr = float(sum(float(self._rew_res_buf[slot]) for slot in active_slots) / n_rew)
+            shrink = n_rew / (n_rew + float(self.ridge_lambda))
+            self._reward_offset = float(max(min(shrink * mean_rr, 20.0), -20.0))
+        else:
+            self._reward_offset = 0.0
+
+        assert self._s_buf is not None
+        assert self._a_buf is not None
+        assert self._r_buf is not None
+        # Disable diagonal-affine fast paths so rollout callers invoke apply_dynamics_correction().
+        self._affine_gain = None
+        self._affine_bias = None
+        self._weights = None
+        self._clip_min = None
+        self._clip_max = None
+
+        states = self._chrono_slice(self._s_buf).detach()
+        actions = self._chrono_slice(self._a_buf).detach()
+        targets = self._chrono_slice(self._r_buf).detach()
+        device, dtype = states.device, states.dtype
+
+        x_raw = torch.cat([states, actions], dim=-1)
+        in_mean = x_raw.mean(dim=0)
+        in_std = torch.clamp(x_raw.std(dim=0, unbiased=False), min=1e-2)
+        x_norm = torch.clamp((x_raw - in_mean) / in_std, -10.0, 10.0)
+
+        if self._delta_std is not None:
+            out_scale = torch.clamp(
+                self._delta_std.detach().to(device=device, dtype=dtype).reshape(self.state_dim),
+                min=1e-4,
+            )
+            clip_half = 2.5 * out_scale
+        else:
+            out_scale = torch.clamp(targets.std(dim=0, unbiased=False), min=1e-3)
+            clip_half = torch.clamp(2.5 * targets.abs().max(dim=0).values, min=1e-2)
+        y_norm = torch.clamp(targets / out_scale, -5.0, 5.0)
+
+        if self._net is None:
+            self._net = self._build_net(device, dtype)
+            self._opt = torch.optim.AdamW(
+                self._net.parameters(), lr=self.lr, weight_decay=self.weight_decay
+            )
+        else:
+            first_p = next(self._net.parameters())
+            if first_p.device != device or first_p.dtype != dtype:
+                self._net = self._net.to(device=device, dtype=dtype)
+                self._opt = torch.optim.AdamW(
+                    self._net.parameters(), lr=self.lr, weight_decay=self.weight_decay
+                )
+
+        assert self._opt is not None
+        with torch.enable_grad():
+            for _ in range(self.steps_per_fit):
+                self._opt.zero_grad(set_to_none=True)
+                pred = self._net(x_norm)
+                loss = torch.mean((pred - y_norm) ** 2)
+                loss.backward()
+                nn.utils.clip_grad_norm_(self._net.parameters(), self.grad_clip)
+                self._opt.step()
+
+        self._in_mean = in_mean.detach()
+        self._in_std = in_std.detach()
+        self._out_scale = out_scale.detach()
+        self._clip_half = clip_half.detach()
+        self._fit_ready = True
+        self._dirty = False
+        return True
+
+    def predict_correction(self, state: Tensor, action: Tensor) -> Tensor:
+        if state.ndim < 1 or state.shape[-1] != self.state_dim:
+            raise ValueError(
+                f"state must have trailing dim {self.state_dim}; got shape {tuple(state.shape)}."
+            )
+        if action.ndim < 1 or action.shape[-1] != self.action_dim:
+            raise ValueError(
+                f"action must have trailing dim {self.action_dim}; got shape {tuple(action.shape)}."
+            )
+        if state.shape[:-1] != action.shape[:-1]:
+            raise ValueError(
+                f"state leading shape {tuple(state.shape[:-1])} != action leading shape {tuple(action.shape[:-1])}."
+            )
+        if self._dirty:
+            self.fit()
+        if (
+            not self._fit_ready
+            or self._net is None
+            or self._in_mean is None
+            or self._in_std is None
+            or self._out_scale is None
+            or self._clip_half is None
+        ):
+            return torch.zeros_like(state)
+
+        p = next(self._net.parameters())
+        dev, dt = p.device, p.dtype
+        s_in = state if (state.device == dev and state.dtype == dt) else state.to(device=dev, dtype=dt)
+        a_in = action if (action.device == dev and action.dtype == dt) else action.to(device=dev, dtype=dt)
+        with torch.no_grad():
+            x_raw = torch.cat([s_in, a_in], dim=-1)
+            x_norm = torch.clamp((x_raw - self._in_mean) / self._in_std, -10.0, 10.0)
+            delta = self._net(x_norm) * self._out_scale
+            delta = torch.clamp(delta, -self._clip_half, self._clip_half)
+        if delta.device != state.device or delta.dtype != state.dtype:
+            delta = delta.to(device=state.device, dtype=state.dtype)
+        return delta
+
+
+class _EliteBankActor(nn.Module):
+    """Explicit elite parameter bank exposing the LatentActor interface for single-factor MPR ablation."""
+
+    def __init__(
+        self,
+        elite_solutions: Tensor,
+        elite_descriptors: Tensor,
+        policy_spec: PolicySpec,
+        base_policy: nn.Module | None = None,
+    ) -> None:
+        from calibqd.qd import batched_policy_actions, single_policy_action
+
+        super().__init__()
+        self.register_buffer("elites", elite_solutions.detach().clone())
+        self.register_buffer("elite_descs", elite_descriptors.detach().clone())
+        self.policy_spec = policy_spec
+        self.base_policy = base_policy
+        self.latent_dim = int(policy_spec.latent_dim)
+        self.action_dim = int(policy_spec.action_dim)
+        self.desc_dim = int(elite_descriptors.shape[1])
+        self.action_scale = float(policy_spec.action_scale)
+        self._batched_policy_actions = batched_policy_actions
+        self._single_policy_action = single_policy_action
+
+    def forward(self, latent: Tensor, descriptor: Tensor, state: Tensor | None = None) -> Tensor:
+        elites = self.elites
+        if elites.device != latent.device or elites.dtype != latent.dtype:
+            elites = elites.to(device=latent.device, dtype=latent.dtype)
+        if latent.shape[0] == elites.shape[0] and descriptor.shape[0] == elites.shape[0]:
+            return self._batched_policy_actions(
+                elites,
+                latent,
+                self.policy_spec,
+                base_policy=self.base_policy,
+                states=state,
+            )
+        descs = self.elite_descs
+        if descs.device != descriptor.device or descs.dtype != descriptor.dtype:
+            descs = descs.to(device=descriptor.device, dtype=descriptor.dtype)
+        if latent.shape[0] == 1:
+            dists = ((descs - descriptor) ** 2).sum(dim=-1)
+            idx = dists.argmin().view(1)
+            param = elites.index_select(0, idx).squeeze(0)
+            return self._single_policy_action(
+                param,
+                latent,
+                self.policy_spec,
+                base_policy=self.base_policy,
+                state=state,
+            )
+        # General batch size: match each row's descriptor to its closest archive elite.
+        dists = ((descriptor.unsqueeze(1) - descs.unsqueeze(0)) ** 2).sum(dim=-1)
+        idx = dists.argmin(dim=-1)
+        params = elites.index_select(0, idx)
+        return self._batched_policy_actions(
+            params,
+            latent,
+            self.policy_spec,
+            base_policy=self.base_policy,
+            states=state,
+        )
+
+
+class MatchedMultiPolicyRouterBaseline(DualProcessAgent):
+    """Single-factor distillation ablation: identical to DualProcessAgent except explicit elites replace LatentActor.
+
+    Shares the exact ShiftDetector, Tier2Selector, Eq. 13 horizon-normalized adapted niche scoring,
+    ResidualDynamicsAdapter, cell-0 nominal_policy, rollback/probing, and Tier 3 RA-MPPI solver.
+    """
+
+    def __init__(
+        self,
+        world_model: ValueEnsemble,
+        elite_solutions: ArrayLike | Tensor,
+        elite_descriptors: ArrayLike | Tensor,
+        policy_spec: PolicySpec,
+        calibrator: MondrianEnsembleCalibrator,
+        config: AgentConfig | None = None,
+        uncertainty_source: str = "value",
+        nominal_niche: int = 0,
+        use_base_on_nominal: bool = True,
+        base_policy: nn.Module | None = None,
+        nominal_policy: nn.Module | None = None,
+        adapted_niche_value_weight: float = 0.0,
+        residual_adapter: ResidualDynamicsAdapter | None = None,
+    ) -> None:
+        solutions = torch.as_tensor(elite_solutions, dtype=torch.float32).detach()
+        descriptors = torch.as_tensor(elite_descriptors, dtype=torch.float32).detach()
+        if solutions.ndim != 2 or solutions.shape[0] == 0:
+            raise ValueError("elite_solutions must have shape [num_elites, param_dim].")
+        if solutions.shape[1] != policy_spec.param_dim:
+            raise ValueError(
+                f"elite_solutions width {solutions.shape[1]} != policy_spec.param_dim={policy_spec.param_dim}."
+            )
+        if not torch.all(torch.isfinite(solutions)):
+            raise ValueError("elite_solutions must contain only finite values.")
+        if descriptors.ndim != 2 or descriptors.shape[0] != solutions.shape[0]:
+            raise ValueError("elite_descriptors must have shape [num_elites, desc_dim] matching elite_solutions.")
+        wm_device, wm_dtype = _world_model_device_dtype(world_model)
+        elite_actor = _EliteBankActor(
+            solutions.to(device=wm_device, dtype=wm_dtype),
+            descriptors.to(device=wm_device, dtype=wm_dtype),
+            policy_spec,
+            base_policy=base_policy,
+        ).to(device=wm_device, dtype=wm_dtype)
+        super().__init__(
+            actor=elite_actor,  # type: ignore[arg-type]
+            world_model=world_model,
+            calibrator=calibrator,
+            archive_descriptors=descriptors,
+            config=config,
+            uncertainty_source=uncertainty_source,
+            nominal_niche=nominal_niche,
+            use_base_on_nominal=use_base_on_nominal,
+            nominal_policy=nominal_policy,
+            adapted_niche_value_weight=adapted_niche_value_weight,
+            residual_adapter=residual_adapter,
+        )
+        self._elite_actor = elite_actor
+        self.policy_spec = policy_spec
+        self.base_policy = base_policy
+
+    def _system1_action(self, state: Tensor, niche_idx: int) -> Tensor:
+        if niche_idx == self.nominal_niche and self.use_base_on_nominal and self._nominal_policy_module() is not None:
+            return super()._system1_action(state, niche_idx)
+        wm_device, wm_dtype = _world_model_device_dtype(self.world_model)
+        s_in = state.unsqueeze(0)
+        z = self.world_model.encode(s_in, detach=True)
+        elites = self._elite_actor.elites
+        if elites.device != wm_device or elites.dtype != wm_dtype:
+            elites = elites.to(device=wm_device, dtype=wm_dtype)
+        return self._elite_actor._single_policy_action(
+            elites[niche_idx],
+            z,
+            self.policy_spec,
+            base_policy=self.base_policy,
+            state=s_in,
+        ).squeeze(0)

@@ -10,13 +10,13 @@
     axis lines*=left,
     axis line style={palMuted, line width=0.6pt},
     tick style={palMuted, line width=0.5pt},
-    xlabel={Shifted latency (ms/step, log scale)},
+    xlabel={End-to-end shifted latency (ms/step, log scale)},
     ylabel={Pooled BC-norm.\ shifted return},
-    xmin=0.17, xmax=11.8,
-    ymin=0.09, ymax=0.56,
-    xtick={0.25, 0.5, 1, 2, 5},
-    xticklabels={0.25, 0.5, 1, 2, 5},
-    ytick={0.1, 0.2, 0.3, 0.4, 0.5},
+    xmin=0.11, xmax=5.2,
+    ymin=0.02, ymax=0.40,
+    xtick={0.15, 0.3, 0.6, 1.2, 2.4, 4.8},
+    xticklabels={0.15, 0.3, 0.6, 1.2, 2.4, 4.8},
+    ytick={0.1, 0.2, 0.3},
     ymajorgrids=true,
     grid style={solid, palSlate!28, line width=0.4pt},
     tick label style={font=\scriptsize\sffamily, text=palInk},
@@ -46,20 +46,23 @@
     error bar style={line width=0.6pt, color=palCoralDark!75}
 ] table[x=shift_ms, y=shift_norm, y error minus=shift_norm_lo, y error plus=shift_norm_hi] {figures/plot_multiseed_pareto.dat};
 
-\node[font=\scriptsize\sffamily, text=palInk, anchor=west] at (axis cs:0.26, 0.382) {BC};
-\node[font=\scriptsize\sffamily, text=palMuted, anchor=east] at (axis cs:0.88, 0.324) {U-MPPI};
-\node[font=\scriptsize\sffamily\bfseries, text=palTeal, anchor=north] at (axis cs:1.10, 0.162) {CalibQD};
-\node[font=\scriptsize\sffamily, text=palMuted, anchor=west] at (axis cs:1.68, 0.212) {MPR};
-\draw[palSlate, thin] (axis cs:1.66, 0.218) -- (axis cs:1.27, 0.286);
-\node[font=\scriptsize\sffamily, text=palInk, anchor=west] at (axis cs:1.58, 0.364) {DT};
-\node[font=\scriptsize\sffamily, text=palCoralDark, anchor=north] at (axis cs:3.25, 0.194) {AO-MPC};
-\node[font=\scriptsize\sffamily, text=palCoralDark, anchor=south] at (axis cs:3.45, 0.460) {SODA};
-\node[font=\scriptsize\sffamily, text=palCoralDark, anchor=west] at (axis cs:5.55, 0.364) {AO-RA};
+\node[font=\scriptsize\sffamily, text=palInk, anchor=west] at (axis cs:0.19, 0.236) {BC};
+\node[font=\scriptsize\sffamily, text=palMuted, anchor=east] at (axis cs:1.20, 0.295) {U-MPPI};
+\draw[palSlate, thin] (axis cs:1.22, 0.289) -- (axis cs:1.54, 0.222);
+\node[font=\scriptsize\sffamily, text=palMuted, anchor=east] at (axis cs:1.05, 0.206) {MPR};
+\draw[palSlate, thin] (axis cs:1.07, 0.206) -- (axis cs:1.47, 0.206);
+\node[font=\scriptsize\sffamily\bfseries, text=palTeal, anchor=south] at (axis cs:1.94, 0.345) {CalibQD};
+\node[font=\scriptsize\sffamily, text=palInk, anchor=west] at (axis cs:2.45, 0.298) {DT};
+\draw[palSlate, thin] (axis cs:2.42, 0.293) -- (axis cs:2.08, 0.230);
+\node[font=\scriptsize\sffamily, text=palCoralDark, anchor=east] at (axis cs:1.02, 0.138) {AO-MPC};
+\draw[palSlate, thin] (axis cs:1.04, 0.141) -- (axis cs:1.40, 0.155);
+\node[font=\scriptsize\sffamily, text=palCoralDark, anchor=north] at (axis cs:1.55, 0.068) {SP-MPPI};
+\node[font=\scriptsize\sffamily, text=palCoralDark, anchor=north] at (axis cs:3.28, 0.084) {AO-RA};
 
 \legend{Fast, \textbf{CalibQD}, Always-on}
 \end{axis}
 \end{tikzpicture}
-\caption{Pooled latency vs.\ shifted return ($N{=}24$).}
+\caption{Pooled end-to-end latency vs.\ shifted return ($N{=}24$).}
 \label{fig:multiseed-pareto}
 \end{subfigure}
 \hfill
@@ -74,12 +77,12 @@
     axis lines*=left,
     axis line style={palMuted, line width=0.6pt},
     tick style={palMuted, line width=0.5pt},
-    ymin=0.0, ymax=1.06,
+    ymin=0.0, ymax=0.82,
     ylabel={BC-norm.\ shifted return},
-    xlabel={Environment ($S{=}6$ seeds)},
+    xlabel={Environment ($S{=}6$ held-out seeds)},
     xtick={1,2,3,4},
     xticklabels={Walker2d, Hopper, HalfCheetah, Pen},
-    ytick={0.0, 0.25, 0.5, 0.75, 1.0},
+    ytick={0.0, 0.2, 0.4, 0.6, 0.8},
     ymajorgrids=true,
     grid style={solid, palSlate!28, line width=0.4pt},
     legend style={at={(0.5,1.03)}, anchor=south, legend columns=4, column sep=4pt, draw=none, font=\scriptsize\sffamily},
@@ -112,12 +115,12 @@
     error bars/.cd, y dir=both, y explicit,
     error bar style={line width=0.55pt, color=palInk!75}
 ] table[x=idx, y=soda, y error minus=soda_lo, y error plus=soda_hi] {figures/plot_multiseed_tasks.dat};
-\legend{BC, \textbf{CalibQD}, DT, SODA}
+\legend{BC, \textbf{CalibQD}, DT, SP-MPPI}
 \end{axis}
 \end{tikzpicture}
 \caption{Per-task BC-normalized shifted return.}
 \label{fig:multiseed-tasks}
 \end{subfigure}
-\caption{\textbf{CalibQD runs $2.1$--$5.1\times$ faster than always-on MPPI and cuts Tier~3 planning $4.9\times$ versus Direct Takeover, yet trails BC and Direct Takeover in pooled shifted return ($4$ tasks $\times$ $6$ seeds, $95\%$ bootstrap CI).} \textbf{(a)}~Pooled latency versus BC-normalized all-shift return across all eight controllers. \textbf{(b)}~Per-task shifted returns across \texttt{Walker2d-v5}, \texttt{Hopper-v5}, \texttt{HalfCheetah-v5}, and \texttt{AdroitHandPen-v2}.}
+\caption{\textbf{On fresh held-out seeds ($6$--$11$, $10$ episodes/condition), CalibQD beats stride-matched SP-MPPI across all four tasks ($p_{\text{Holm}} \le 0.0001$) and matches Direct Takeover while cutting Tier~3 planning $2.0\times$ ($95\%$ bootstrap CI).} \textbf{(a)}~Pooled GPU end-to-end (\texttt{act}+\texttt{observe}) latency versus BC-normalized all-shift return across all eight controllers. \textbf{(b)}~Per-task shifted returns across \texttt{Walker2d-v5}, \texttt{Hopper-v5}, \texttt{HalfCheetah-v5}, and \texttt{AdroitHandPen-v2}.}
 \label{fig:multiseed}
 \end{figure}

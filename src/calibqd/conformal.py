@@ -321,6 +321,8 @@ class MondrianEnsembleCalibrator:
         dyn_rmse_threshold: float | None = None,
         cal_dyn_errs: ArrayLike | None = None,
         step_dyn_rmse_threshold: float | None = None,
+        spread_floor: float | None = None,
+        bin_edges: ArrayLike | None = None,
     ) -> MondrianTable:
         """Fit one Mondrian scale table using one independent slice per calibration episode."""
         if horizon < 1:
@@ -364,14 +366,32 @@ class MondrianEnsembleCalibrator:
         if np.any(spreads < 0.0):
             raise ValueError("raw_spreads must be non-negative.")
 
-        num_strata = _select_stratum_count(preds.size, self.config)
-        spread_floor = max(float(np.quantile(spreads, self.config.floor_quantile)), 1e-6)
-        residuals = np.abs(preds - targets) / np.maximum(spreads, spread_floor)
+        if spread_floor is not None:
+            floor_val = float(spread_floor)
+            if not math.isfinite(floor_val) or floor_val < 0.0:
+                raise ValueError(f"spread_floor must be None or finite and non-negative; got {spread_floor}.")
+            resolved_spread_floor = max(floor_val, 1e-6)
+        else:
+            resolved_spread_floor = max(float(np.quantile(spreads, self.config.floor_quantile)), 1e-6)
+        residuals = np.abs(preds - targets) / np.maximum(spreads, resolved_spread_floor)
 
-        # Rank-split sorted predictions so every stratum keeps >= min_stratum_episodes even with ties.
-        order = np.argsort(preds, kind="mergesort")
-        groups = np.array_split(order, num_strata)
-        bin_edges = np.array([preds[g[-1]] for g in groups[:-1]], dtype=np.float64)
+        if bin_edges is not None:
+            edges_arr = np.asarray(bin_edges, dtype=np.float64).reshape(-1)
+            if edges_arr.size > 0 and not np.all(np.isfinite(edges_arr)):
+                raise ValueError("bin_edges must be finite.")
+            if edges_arr.size > 1 and np.any(np.diff(edges_arr) < 0.0):
+                raise ValueError("bin_edges must be sorted in non-decreasing order.")
+            num_strata = int(edges_arr.size + 1)
+            stratum_ids = np.searchsorted(edges_arr, preds, side="left")
+            groups = [np.flatnonzero(stratum_ids == g_idx) for g_idx in range(num_strata)]
+            resolved_bin_edges = edges_arr.astype(np.float64, copy=True)
+        else:
+            num_strata = _select_stratum_count(preds.size, self.config)
+            # Rank-split sorted predictions so every stratum keeps >= min_stratum_episodes even with ties.
+            order = np.argsort(preds, kind="mergesort")
+            groups = list(np.array_split(order, num_strata))
+            resolved_bin_edges = np.array([preds[g[-1]] for g in groups[:-1]], dtype=np.float64)
+
         if apply_pac:
             assert self.config.pac_delta is not None
             delta_stratum = self.config.pac_delta / len(groups)
@@ -387,7 +407,7 @@ class MondrianEnsembleCalibrator:
                 [_exact_split_conformal_quantile(residuals[g], self.config.alpha) for g in groups],
                 dtype=np.float64,
             )
-        bin_edges.setflags(write=False)
+        resolved_bin_edges.setflags(write=False)
         scales.setflags(write=False)
         counts = tuple(int(g.size) for g in groups)
         cal_scores_list: list[FloatArray] = []
@@ -413,10 +433,12 @@ class MondrianEnsembleCalibrator:
                 sorted_dg = np.sort(raw_dyn_arr[g]).astype(np.float64, copy=False)
                 sorted_dg.setflags(write=False)
                 dyn_g_list.append(sorted_dg)
-                dyn_thr_list.append(max(float(np.quantile(sorted_dg, 0.95)) * 1.75, 1e-6))
                 if sorted_dg.size > 0:
+                    dyn_thr_list.append(max(float(np.quantile(sorted_dg, 0.95)) * 1.75, 1e-6))
                     stratum_dyn_medians[g_idx] = float(np.median(sorted_dg))
                     stratum_dyn_q80s[g_idx] = float(np.quantile(sorted_dg, 0.80))
+                else:
+                    dyn_thr_list.append(dyn_thresh if dyn_thresh is not None else math.inf)
             cal_dyn_errs_by_stratum = tuple(dyn_g_list)
             if dyn_thresh is not None:
                 dyn_rmse_thresholds_by_stratum = np.array(dyn_thr_list, dtype=np.float64)
@@ -425,7 +447,7 @@ class MondrianEnsembleCalibrator:
         # Evaluate calibrated spread on calibration slices to lock the 95th-percentile u_max filter.
         cal_spreads = np.empty_like(spreads)
         for g_idx, group in enumerate(groups):
-            cal_spreads[group] = scales[g_idx] * np.maximum(spreads[group], spread_floor)
+            cal_spreads[group] = scales[g_idx] * np.maximum(spreads[group], resolved_spread_floor)
         finite_cal = cal_spreads[np.isfinite(cal_spreads)]
         u_max = float(np.quantile(finite_cal, self.config.u_max_quantile)) if finite_cal.size else math.inf
 
@@ -433,10 +455,10 @@ class MondrianEnsembleCalibrator:
             horizon=horizon,
             alpha=self.config.alpha,
             num_strata=num_strata,
-            bin_edges=bin_edges,
+            bin_edges=resolved_bin_edges,
             scales=scales,
             stratum_counts=counts,
-            spread_floor=spread_floor,
+            spread_floor=resolved_spread_floor,
             u_max=u_max,
             value_ref_scale=max(val_ref, 1e-8),
             state_delta_ref_scale=max(dyn_ref, 1e-8),

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import gc
+import hashlib
 import inspect
 import json
 import math
@@ -23,15 +24,19 @@ from calibqd import (
     DualProcessAgent,
     FastHorizonSampler,
     LatentActor,
+    MatchedMultiPolicyRouterBaseline,
     MultiPolicyRouterBaseline,
+    OnlineSGDDynamicsAdapter,
     PolicySpec,
     SingleElitePolicyAgent,
     UnadaptedOOSMPPIBaseline,
     ValueEnsemble,
     bootstrap_ci,
     compute_bc_descriptor,
+    compute_bootstrapped_td_targets,
     distill_archive,
     evaluate_agent_in_env,
+    evaluate_uncertainty_ranking,
     evolve_repertoire,
     fit_calibrators,
     get_task_hooks,
@@ -39,6 +44,7 @@ from calibqd import (
     load_minari_episodes,
     paired_permutation_pvalue,
     resolve_device,
+    sample_calibration_slices,
     sample_initial_states,
     sample_uniform_state_actions,
     sample_uniform_states,
@@ -60,7 +66,12 @@ from calibqd.checkpoints import (
     save_world_model_stage,
     stage_fingerprint,
 )
-from calibqd.datasets import filter_top_return_episodes
+from calibqd.datasets import (
+    compute_train_desc_ranges,
+    filter_top_return_episodes,
+    measure_descriptor_coverage,
+    sample_return_weighted_state_actions,
+)
 from calibqd.environments import get_task_perturbations
 
 DEFAULT_TASK_DATASETS: dict[str, list[str]] = {
@@ -136,6 +147,9 @@ def run_single_seed(
     checkpoint_dir: Path | None = None,
     world_model_mirror_path: Path | None = None,
     dataset_cache_dir: Path | None = None,
+    priors_cfg: Mapping[str, Any] | None = None,
+    always_on_cfg: Mapping[str, Any] | None = None,
+    include_extended_baselines: bool = False,
 ) -> dict[str, Any]:
     """Train CalibQD and matched baselines on identical splits and evaluate across physics shifts."""
     cfg_seed = replace(cfg, seed=seed)
@@ -144,6 +158,25 @@ def run_single_seed(
     descriptor_fn, _ = get_task_hooks(task)
     tensor_desc_fn = get_tensor_descriptor_fn(task)
     h, gamma = cfg_seed.world_model.horizon, cfg_seed.world_model.gamma
+
+    p_cfg = priors_cfg or {}
+    nom_top_q = float(p_cfg.get("nom_bc_top_quantile", _NOM_BC_TOP_QUANTILE))
+    nom_max_samples = int(p_cfg.get("nom_bc_max_samples", _NOM_BC_MAX_SAMPLES))
+    nom_hidden_dim = int(p_cfg.get("nom_bc_hidden_dim", _NOM_BC_HIDDEN_DIM))
+    nom_epochs = int(p_cfg.get("nom_bc_epochs", _NOM_BC_EPOCHS))
+    nom_batch_size = int(p_cfg.get("nom_bc_batch_size", _NOM_BC_BATCH_SIZE))
+    prior_max_samples = int(p_cfg.get("prior_bc_max_samples", _PRIOR_BC_MAX_SAMPLES))
+    prior_hidden_dim = int(p_cfg.get("prior_bc_hidden_dim", _PRIOR_BC_HIDDEN_DIM))
+    prior_epochs = int(p_cfg.get("prior_bc_epochs", _PRIOR_BC_EPOCHS))
+    prior_batch_size = int(p_cfg.get("prior_bc_batch_size", _PRIOR_BC_BATCH_SIZE))
+    prior_return_beta = float(p_cfg.get("prior_return_weighted_beta", 0.0))
+    cond_decouple_cov = float(p_cfg.get("conditional_decouple_coverage", 1.0))
+    prior_use_raw = bool(p_cfg.get("prior_use_raw_state", False))
+    qd_start_states_count = int(p_cfg.get("qd_start_states_count", _QD_START_STATES_COUNT))
+    policy_hidden_dim = int(p_cfg.get("policy_hidden_dim", _POLICY_HIDDEN_DIM))
+    policy_action_scale = float(p_cfg.get("policy_action_scale", _POLICY_ACTION_SCALE))
+    distill_max_states = int(p_cfg.get("distill_max_states", _DISTILL_MAX_STATES))
+    wm_val_frac = float(p_cfg.get("wm_val_frac", _WM_VAL_FRAC))
 
     episodes, env_id, env_kwargs = _call_load_episodes(
         dataset_ids=dataset_ids,
@@ -167,7 +200,7 @@ def run_single_seed(
         )
 
     rng = np.random.default_rng(seed)
-    n_val = max(1, round(_WM_VAL_FRAC * len(split.train)))
+    n_val = max(1, round(wm_val_frac * len(split.train)))
     perm = rng.permutation(len(split.train))
     wm_val_eps = [split.train[int(i)] for i in perm[:n_val]]
     wm_train_eps = [split.train[int(i)] for i in perm[n_val:]]
@@ -187,7 +220,7 @@ def run_single_seed(
             "max_episodes": max_episodes,
             "min_episode_length": h,
             "gamma": gamma,
-            "splits": {"train_frac": train_frac, "cal_frac": cal_frac, "wm_val_frac": _WM_VAL_FRAC},
+            "splits": {"train_frac": train_frac, "cal_frac": cal_frac, "wm_val_frac": wm_val_frac},
             "seed": seed,
         }
     )
@@ -255,6 +288,8 @@ def run_single_seed(
             "conformal": asdict(cfg_seed.conformal),
             "cal_rng_seed": seed + 3,
             "sources": list(cal_sources),
+            "val_fitted_preprocessing": True,
+            "mc_targets_for_horizon": True,
         }
     )
     calibrators = None if stage_dir is None else load_calibrators_stage(stage_dir, fp_cal)
@@ -267,69 +302,122 @@ def run_single_seed(
             device,
             descriptor_fn,
             sources=cal_sources,
+            val_episodes=wm_val_eps,
+            use_mc_targets_for_horizon=True,
         )
         if stage_dir is not None:
             save_calibrators_stage(
                 stage_dir, calibrators, fp_cal, metadata={"task": task, "seed": seed, "sources": list(cal_sources)}
             )
-    if uncertainty_source not in calibrators:
-        raise ValueError(
-            f"uncertainty_source={uncertainty_source!r} requires world_model.state_delta_anchor."
+    resolved_uncertainty_source = uncertainty_source
+    if uncertainty_source == "auto":
+        w = cfg_seed.world_model.online_window
+        val_slices_w = sample_calibration_slices(
+            wm_val_eps,
+            horizon=w,
+            rng=np.random.default_rng(seed + 5),
+            device=device,
+            descriptor_fn=descriptor_fn,
+            gamma=gamma,
         )
-    calibrator = calibrators[uncertainty_source]
+        val_td_w = compute_bootstrapped_td_targets(wm, val_slices_w, gamma)
+        val_rho_by_src: dict[str, float] = {}
+        for src, cal_obj in calibrators.items():
+            val_eval = evaluate_uncertainty_ranking(
+                wm, cal_obj, horizon=w, slices=val_slices_w, gamma=gamma, uncertainty_source=src, precomputed_td=val_td_w
+            )
+            rho_val = val_eval["spearman_rho"][src]
+            val_rho_by_src[src] = float(rho_val) if rho_val is not None else -1.0
+        resolved_uncertainty_source = max(val_rho_by_src, key=lambda k: val_rho_by_src[k])
+    if resolved_uncertainty_source not in calibrators:
+        raise ValueError(
+            f"uncertainty_source={resolved_uncertainty_source!r} requires world_model.state_delta_anchor."
+        )
+    calibrator = calibrators[resolved_uncertainty_source]
 
     # --- Stage 3b: Decoupled BC Priors (pi_nom + pi_prior) ---
     fp_priors = stage_fingerprint(
         {
             "stage": "priors",
             "upstream": fp_wm,
-            "nom_top_quantile": _NOM_BC_TOP_QUANTILE,
-            "nom_max_samples": _NOM_BC_MAX_SAMPLES,
+            "nom_top_quantile": nom_top_q,
+            "nom_max_samples": nom_max_samples,
             "nom_sample_seed": seed + 7,
-            "nom_hidden_dim": _NOM_BC_HIDDEN_DIM,
-            "nom_epochs": _NOM_BC_EPOCHS,
-            "nom_batch_size": _NOM_BC_BATCH_SIZE,
+            "nom_hidden_dim": nom_hidden_dim,
+            "nom_epochs": nom_epochs,
+            "nom_batch_size": nom_batch_size,
             "nom_train_seed": seed,
             "nom_use_raw_state": True,
-            "prior_max_samples": _PRIOR_BC_MAX_SAMPLES,
+            "nom_cosine_lr": True,
+            "nom_fit_obs_norm_from_data": True,
+            "prior_max_samples": prior_max_samples,
             "prior_sample_seed": seed + 17,
-            "prior_hidden_dim": _PRIOR_BC_HIDDEN_DIM,
-            "prior_epochs": _PRIOR_BC_EPOCHS,
-            "prior_batch_size": _PRIOR_BC_BATCH_SIZE,
+            "prior_hidden_dim": prior_hidden_dim,
+            "prior_epochs": prior_epochs,
+            "prior_batch_size": prior_batch_size,
             "prior_train_seed": seed + 1,
-            "prior_use_raw_state": False,
+            "prior_use_raw_state": prior_use_raw,
+            **(
+                {"prior_return_weighted_beta": prior_return_beta}
+                if prior_return_beta > 0.0
+                else {}
+            ),
+            **(
+                {"conditional_decouple_coverage": cond_decouple_cov}
+                if cond_decouple_cov < 1.0
+                else {}
+            ),
         }
     )
     priors_loaded = None if stage_dir is None else load_priors_stage(stage_dir, fp_priors, device)
     if priors_loaded is not None:
         nominal_policy, prior_policy = priors_loaded
     else:
-        bc_eps = filter_top_return_episodes(wm_train_eps, top_quantile=_NOM_BC_TOP_QUANTILE)
+        bc_eps = filter_top_return_episodes(wm_train_eps, top_quantile=nom_top_q)
         bc_s_np, bc_a_np = sample_uniform_state_actions(
-            bc_eps, max_samples=_NOM_BC_MAX_SAMPLES, rng=np.random.default_rng(seed + 7)
+            bc_eps, max_samples=nom_max_samples, rng=np.random.default_rng(seed + 7)
         )
         nominal_policy, _ = train_base_bc_policy(
             wm,
             torch.as_tensor(bc_s_np, dtype=torch.float32, device=device),
             torch.as_tensor(bc_a_np, dtype=torch.float32, device=device),
-            hidden_dim=_NOM_BC_HIDDEN_DIM,
-            epochs=_NOM_BC_EPOCHS,
-            batch_size=_NOM_BC_BATCH_SIZE,
+            hidden_dim=nom_hidden_dim,
+            epochs=nom_epochs,
+            batch_size=nom_batch_size,
             seed=seed,
             use_raw_state=True,
         )
-        prior_s_np, prior_a_np = sample_uniform_state_actions(
-            wm_train_eps, max_samples=_PRIOR_BC_MAX_SAMPLES, rng=np.random.default_rng(seed + 17)
-        )
+        prior_source_eps = wm_train_eps
+        if cond_decouple_cov < 1.0:
+            nom_cov = measure_descriptor_coverage(bc_eps, wm_train_eps)
+            if nom_cov >= cond_decouple_cov:
+                # Nominal top-quantile episodes already span the behavior space (e.g. Hopper):
+                # anchor the latent prior on higher-return top-50% episodes to avoid variance blowup.
+                prior_source_eps = filter_top_return_episodes(wm_train_eps, top_quantile=0.50)
+        if prior_return_beta > 0.0:
+            prior_s_np, prior_a_np, prior_w_np = sample_return_weighted_state_actions(
+                prior_source_eps,
+                max_samples=prior_max_samples,
+                rng=np.random.default_rng(seed + 17),
+                beta=prior_return_beta,
+            )
+            prior_weights: np.ndarray | None = prior_w_np
+        else:
+            prior_s_np, prior_a_np = sample_uniform_state_actions(
+                prior_source_eps, max_samples=prior_max_samples, rng=np.random.default_rng(seed + 17)
+            )
+            prior_weights = None
         prior_policy, _ = train_base_bc_policy(
             wm,
             torch.as_tensor(prior_s_np, dtype=torch.float32, device=device),
             torch.as_tensor(prior_a_np, dtype=torch.float32, device=device),
-            hidden_dim=_PRIOR_BC_HIDDEN_DIM,
-            epochs=_PRIOR_BC_EPOCHS,
-            batch_size=_PRIOR_BC_BATCH_SIZE,
+            hidden_dim=prior_hidden_dim,
+            epochs=prior_epochs,
+            batch_size=prior_batch_size,
             seed=seed + 1,
-            use_raw_state=False,
+            sample_weights=prior_weights,
+            use_raw_state=prior_use_raw,
+            fit_obs_norm_from_data=prior_use_raw,
         )
         if stage_dir is not None:
             save_priors_stage(
@@ -340,21 +428,25 @@ def run_single_seed(
     residual_scale = float(getattr(cfg_seed.qd, "residual_scale", 0.5))
     policy_spec = PolicySpec(
         cfg_seed.world_model.latent_dim,
-        _POLICY_HIDDEN_DIM,
+        policy_hidden_dim,
         action_dim,
-        action_scale=_POLICY_ACTION_SCALE,
+        action_scale=policy_action_scale,
         residual_scale=residual_scale,
     )
+    qd_cfg_eff = cfg_seed.qd
+    if qd_cfg_eff.auto_desc_ranges:
+        fitted_ranges = compute_train_desc_ranges(wm_train_eps)
+        qd_cfg_eff = replace(qd_cfg_eff, desc_ranges=fitted_ranges)
     fp_archive = stage_fingerprint(
         {
             "stage": "archive",
             "upstream_wm": fp_wm,
             "upstream_cal": fp_cal,
             "upstream_priors": fp_priors,
-            "uncertainty_source": uncertainty_source,
-            "qd": asdict(cfg_seed.qd),
+            "uncertainty_source": resolved_uncertainty_source,
+            "qd": asdict(qd_cfg_eff),
             "horizon": h,
-            "start_states_count": _QD_START_STATES_COUNT,
+            "start_states_count": qd_start_states_count,
             "start_states_seed": seed + 8,
             "policy_spec": asdict(policy_spec),
             "qd_seed": seed,
@@ -372,7 +464,7 @@ def run_single_seed(
         c_bc_np = archive_loaded["bc_descriptor"]
     else:
         start_states = torch.as_tensor(
-            sample_initial_states(wm_train_eps, count=_QD_START_STATES_COUNT, rng=np.random.default_rng(seed + 8)),
+            sample_initial_states(wm_train_eps, count=qd_start_states_count, rng=np.random.default_rng(seed + 8)),
             dtype=torch.float32,
             device=device,
         )
@@ -382,10 +474,10 @@ def run_single_seed(
             start_states,
             policy_spec,
             tensor_desc_fn,
-            cfg_seed.qd,
+            qd_cfg_eff,
             h,
             seed=seed,
-            uncertainty_source=uncertainty_source,
+            uncertainty_source=resolved_uncertainty_source,
             unpenalized=False,
             threshold_min=None,
             require_state_anchor=wm.state_delta_anchor is not None,
@@ -407,7 +499,7 @@ def run_single_seed(
                 policy_spec=policy_spec,
                 descriptor_fn=tensor_desc_fn,
                 horizon=h,
-                uncertainty_source=uncertainty_source,
+                uncertainty_source=resolved_uncertainty_source,
                 base_policy=nominal_policy,
             )
         c_bc_np = np.asarray(raw_c_bc, dtype=np.float32).reshape(-1)
@@ -427,7 +519,7 @@ def run_single_seed(
                     "u_max": hist.get("u_max"),
                     "threshold_min": hist.get("threshold_min"),
                 },
-                metadata={"task": task, "seed": seed, "uncertainty_source": uncertainty_source},
+                metadata={"task": task, "seed": seed, "uncertainty_source": resolved_uncertainty_source},
             )
     c_bc_t = torch.as_tensor(c_bc_np, dtype=torch.float32, device=device)
 
@@ -439,7 +531,7 @@ def run_single_seed(
             "upstream_priors": fp_priors,
             "actor_hidden_dim": cfg_seed.world_model.hidden_dim,
             "residual_scale": policy_spec.residual_scale,
-            "distill_max_states": _DISTILL_MAX_STATES,
+            "distill_max_states": distill_max_states,
             "distill_sample_seed": seed + 6,
             "distill_train_seed": seed,
             "train_distill": {
@@ -468,7 +560,7 @@ def run_single_seed(
             residual_scale=policy_spec.residual_scale,
         ).to(device)
         distill_states = torch.as_tensor(
-            sample_uniform_states(wm_train_eps, max_states=_DISTILL_MAX_STATES, rng=np.random.default_rng(seed + 6)),
+            sample_uniform_states(wm_train_eps, max_states=distill_max_states, rng=np.random.default_rng(seed + 6)),
             dtype=torch.float32,
             device=device,
         )
@@ -485,20 +577,29 @@ def run_single_seed(
                 stage_dir, actor, archive_descs_t, fp_actor, metadata={"task": task, "seed": seed}
             )
 
+    ao_cfg = always_on_cfg or {}
+    ao_horizon = int(ao_cfg.get("mppi_horizon", cfg_seed.agent.mppi_horizon))
+    ao_samples = int(ao_cfg.get("mppi_samples", cfg_seed.agent.mppi_samples))
+    ao_iters = int(ao_cfg.get("mppi_iterations", cfg_seed.agent.mppi_iterations))
+    ao_sigma = float(ao_cfg.get("mppi_noise_sigma", cfg_seed.agent.mppi_noise_sigma))
+    ao_prior_w = float(ao_cfg.get("mppi_action_prior_weight", cfg_seed.agent.mppi_action_prior_weight))
+    ao_blend = float(ao_cfg.get("receding_blend", cfg_seed.agent.mppi_receding_blend))
+    ao_stride = int(ao_cfg.get("replan_stride", cfg_seed.agent.s2_replan_stride))
+
     top_desc = archive_descs_t[0]
     zero_param = np.zeros(policy_spec.param_dim, dtype=np.float32)
     agents: dict[str, Any] = {
         "calibqd": DualProcessAgent(
-            actor, wm, calibrator, archive_descs_t, cfg_seed.agent, uncertainty_source,
+            actor, wm, calibrator, archive_descs_t, cfg_seed.agent, resolved_uncertainty_source,
             nominal_niche=0, use_base_on_nominal=True, nominal_policy=nominal_policy,
         ),
         "bc_base": SingleElitePolicyAgent(wm, zero_param, policy_spec, niche_index=0, base_policy=nominal_policy),
         "direct_takeover": DirectTakeoverBaseline(
-            actor, wm, calibrator, archive_descs_t, cfg_seed.agent, uncertainty_source,
+            actor, wm, calibrator, archive_descs_t, cfg_seed.agent, resolved_uncertainty_source,
             nominal_niche=0, use_base_on_nominal=True, nominal_policy=nominal_policy,
         ),
         "unadapted_oos_mppi": UnadaptedOOSMPPIBaseline(
-            actor, wm, calibrator, archive_descs_t, cfg_seed.agent, uncertainty_source,
+            actor, wm, calibrator, archive_descs_t, cfg_seed.agent, resolved_uncertainty_source,
             nominal_niche=0, use_base_on_nominal=True, nominal_policy=nominal_policy,
         ),
         "always_on_mpc": AlwaysOnMPCBaseline(
@@ -510,12 +611,13 @@ def run_single_seed(
             base_policy=nominal_policy,
             warmstart_from_base=True,
             receding_horizon=True,
-            mppi_horizon=5,
-            mppi_samples=64,
-            mppi_iterations=2,
-            mppi_noise_sigma=0.12,
-            mppi_action_prior_weight=35.0,
-            receding_blend=0.25,
+            mppi_horizon=ao_horizon,
+            mppi_samples=ao_samples,
+            mppi_iterations=ao_iters,
+            mppi_noise_sigma=ao_sigma,
+            mppi_action_prior_weight=ao_prior_w,
+            receding_blend=ao_blend,
+            replan_stride=ao_stride,
         ),
         "soda_mpc_style": AlwaysOnMPCBaseline(
             wm,
@@ -526,12 +628,13 @@ def run_single_seed(
             base_policy=nominal_policy,
             warmstart_from_base=True,
             receding_horizon=True,
-            mppi_horizon=5,
-            mppi_samples=64,
-            mppi_iterations=2,
-            mppi_noise_sigma=0.12,
-            mppi_action_prior_weight=35.0,
-            receding_blend=0.25,
+            mppi_horizon=ao_horizon,
+            mppi_samples=ao_samples,
+            mppi_iterations=ao_iters,
+            mppi_noise_sigma=ao_sigma,
+            mppi_action_prior_weight=ao_prior_w,
+            receding_blend=ao_blend,
+            replan_stride=ao_stride,
         ),
         "always_on_ra_mppi": AlwaysOnMPCBaseline(
             wm,
@@ -542,19 +645,56 @@ def run_single_seed(
             base_policy=nominal_policy,
             warmstart_from_base=True,
             receding_horizon=True,
-            mppi_horizon=5,
-            mppi_samples=64,
-            mppi_iterations=2,
-            mppi_noise_sigma=0.12,
-            mppi_action_prior_weight=35.0,
-            receding_blend=0.25,
+            mppi_horizon=ao_horizon,
+            mppi_samples=ao_samples,
+            mppi_iterations=ao_iters,
+            mppi_noise_sigma=ao_sigma,
+            mppi_action_prior_weight=ao_prior_w,
+            receding_blend=ao_blend,
+            replan_stride=ao_stride,
         ),
     }
     if sols.shape[0] > 0:
         elites_with_bc = np.concatenate([zero_param[None, :], np.asarray(sols, dtype=np.float32)], axis=0)
         descs_with_bc = np.concatenate([c_bc_np[None, :], np.asarray(descs, dtype=np.float32)], axis=0)
         agents["multi_policy_router"] = MultiPolicyRouterBaseline(
-            wm, elites_with_bc, descs_with_bc, policy_spec, calibrator, cfg_seed.agent, uncertainty_source, allow_system2=True, base_policy=prior_policy, nominal_policy=nominal_policy,
+            wm, elites_with_bc, descs_with_bc, policy_spec, calibrator, cfg_seed.agent, resolved_uncertainty_source, allow_system2=True, base_policy=prior_policy, nominal_policy=nominal_policy,
+        )
+        if include_extended_baselines:
+            agents["mpr_matched"] = MatchedMultiPolicyRouterBaseline(
+                wm,
+                elites_with_bc,
+                descs_with_bc,
+                policy_spec,
+                calibrator,
+                cfg_seed.agent,
+                resolved_uncertainty_source,
+                nominal_niche=0,
+                use_base_on_nominal=True,
+                base_policy=prior_policy,
+                nominal_policy=nominal_policy,
+            )
+    if include_extended_baselines:
+        delta_std = wm.state_delta_anchor.delta_std if wm.state_delta_anchor is not None else None
+        agents["calibqd_online_sgd"] = DualProcessAgent(
+            actor,
+            wm,
+            calibrator,
+            archive_descs_t,
+            cfg_seed.agent,
+            resolved_uncertainty_source,
+            nominal_niche=0,
+            use_base_on_nominal=True,
+            nominal_policy=nominal_policy,
+            residual_adapter=OnlineSGDDynamicsAdapter(
+                state_dim=wm.state_dim,
+                action_dim=wm.action_dim,
+                buffer_size=cfg_seed.agent.residual_buffer_size,
+                min_steps=cfg_seed.agent.residual_min_steps,
+                ridge_lambda=cfg_seed.agent.ridge_lambda,
+                delta_std=delta_std,
+                seed=seed,
+            ),
         )
 
     perturbations = get_task_perturbations(task, suite=perturbation_suite)
@@ -562,13 +702,24 @@ def run_single_seed(
         # Preserve monkeypatchability of module-level STANDARD_PERTURBATIONS in integration tests.
         perturbations = STANDARD_PERTURBATIONS
 
+    eval_params = inspect.signature(evaluate_agent_in_env).parameters
+    supports_warmup = "warmup_steps" in eval_params or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in eval_params.values()
+    )
     per_method: dict[str, dict[str, Any]] = {}
     for method_name, agent in agents.items():
+        # Clear shared world-model graph cache between agents so each controller runs on its own warmed cache.
+        wm_cache = getattr(wm, "_eval_graph_cache", None)
+        if isinstance(wm_cache, dict):
+            wm_cache.clear()
         per_method[method_name] = {}
         for pert in perturbations:
+            eval_kwargs: dict[str, Any] = {"gamma": gamma, "env_kwargs": env_kwargs}
+            if supports_warmup and max_eval_steps >= 2:
+                eval_kwargs["warmup_steps"] = min(10, max_eval_steps)
             summary = evaluate_agent_in_env(
                 env_id, agent, pert, eval_episodes, max_eval_steps, seed + 500, device,
-                gamma=gamma, env_kwargs=env_kwargs,
+                **eval_kwargs,
             )
             per_method[method_name][pert.name] = summary.to_dict()
 
@@ -578,6 +729,7 @@ def run_single_seed(
         "env_id": env_id,
         "env_kwargs": env_kwargs,
         "perturbation_suite": perturbation_suite,
+        "selected_uncertainty_source": resolved_uncertainty_source,
         "methods": per_method,
     }
 
@@ -601,6 +753,8 @@ def aggregate_seed_runs(seed_runs: list[dict[str, Any]]) -> dict[str, Any]:
             ]
             rets = np.array([m["mean_return"] for m in method_runs], dtype=np.float64)
             lat = np.array([m["mean_step_ms"] for m in method_runs], dtype=np.float64)
+            act_lat = np.array([m.get("mean_act_ms", m["mean_step_ms"]) for m in method_runs], dtype=np.float64)
+            obs_lat = np.array([m.get("mean_observe_ms", 0.0) for m in method_runs], dtype=np.float64)
             disc_rets = np.array([m["mean_discounted_return"] for m in method_runs], dtype=np.float64)
             s2_rates = np.array([m["s2_rate"] for m in method_runs], dtype=np.float64)
             switch_rates = np.array([m["niche_switch_rate"] for m in method_runs], dtype=np.float64)
@@ -616,6 +770,8 @@ def aggregate_seed_runs(seed_runs: list[dict[str, Any]]) -> dict[str, Any]:
                 "return_mean": mean_r,
                 "return_ci95": [lo_r, hi_r],
                 "mean_step_ms": float(np.mean(lat)),
+                "mean_act_ms": float(np.mean(act_lat)),
+                "mean_observe_ms": float(np.mean(obs_lat)),
                 "p_value_vs_calibqd": p_val,
                 "discounted_return_mean": float(np.mean(disc_rets)),
                 "s2_rate_mean": float(np.mean(s2_rates)),
@@ -648,7 +804,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--config", type=Path, default=Path("configs/walker2d_validation.json"))
     parser.add_argument("--task", type=str, default="walker2d", choices=sorted(DEFAULT_TASK_DATASETS))
     parser.add_argument("--seeds", nargs="+", type=int, default=[0, 1, 2, 3, 4, 5])
-    parser.add_argument("--uncertainty-source", type=str, default="rms", choices=["value", "state_delta", "max", "rms"])
+    parser.add_argument("--uncertainty-source", type=str, default="rms", choices=["auto", "value", "state_delta", "max", "rms"])
     parser.add_argument("--perturbation-suite", type=str, default="standard", choices=["standard", "faults", "all"])
     parser.add_argument("--eval-episodes", type=int, default=5)
     parser.add_argument("--max-eval-steps", type=int, default=1000)
@@ -672,9 +828,16 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Optional directory for validated uncompressed .npz Minari episode disk cache.",
     )
+    parser.add_argument(
+        "--include-extended-baselines",
+        action="store_true",
+        help="Also evaluate M3 single-factor MPR-matched and OnlineSGDDynamicsAdapter baselines.",
+    )
     args = parser.parse_args(argv)
 
-    raw_cfg = json.loads(args.config.read_text(encoding="utf-8"))
+    cfg_bytes = args.config.read_bytes()
+    config_sha256 = hashlib.sha256(cfg_bytes).hexdigest()
+    raw_cfg = json.loads(cfg_bytes.decode("utf-8"))
     cfg = CalibQDConfig.from_json(args.config)
     splits_cfg = raw_cfg.get("splits", {"train_frac": 0.80, "cal_frac": 0.15})
     datasets_map: dict[str, list[str]] = raw_cfg.get("datasets", {})
@@ -684,10 +847,13 @@ def main(argv: list[str] | None = None) -> int:
     effective_ckpt_root = args.checkpoint_dir if args.checkpoint_dir is not None else (out_dir / "checkpoints")
     cfg.to_json(out_dir / "config.json")
     effective_meta = {
+        "config_sha256": config_sha256,
         "config": cfg.to_dict(),
         "task": args.task,
         "dataset_ids": dataset_ids,
         "splits": splits_cfg,
+        "training_priors": raw_cfg.get("training_priors"),
+        "always_on_baseline": raw_cfg.get("always_on_baseline"),
         "uncertainty_source": args.uncertainty_source,
         "perturbation_suite": args.perturbation_suite,
         "cli_args": {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()},
@@ -702,7 +868,11 @@ def main(argv: list[str] | None = None) -> int:
             {
                 "task": args.task,
                 "seed": seed,
+                "config_sha256": config_sha256,
                 "config": cfg.to_dict(),
+                "training_priors": raw_cfg.get("training_priors"),
+                "always_on_baseline": raw_cfg.get("always_on_baseline"),
+                "include_extended_baselines": bool(args.include_extended_baselines),
                 "uncertainty_source": args.uncertainty_source,
                 "perturbation_suite": args.perturbation_suite,
                 "eval_episodes": args.eval_episodes,
@@ -747,6 +917,12 @@ def main(argv: list[str] | None = None) -> int:
             run_kwargs["world_model_mirror_path"] = out_dir / f"seed_{seed}_world_model.pt"
         if args.dataset_cache_dir is not None and (has_var_kw or "dataset_cache_dir" in run_params):
             run_kwargs["dataset_cache_dir"] = args.dataset_cache_dir
+        if "training_priors" in raw_cfg and (has_var_kw or "priors_cfg" in run_params):
+            run_kwargs["priors_cfg"] = raw_cfg["training_priors"]
+        if "always_on_baseline" in raw_cfg and (has_var_kw or "always_on_cfg" in run_params):
+            run_kwargs["always_on_cfg"] = raw_cfg["always_on_baseline"]
+        if args.include_extended_baselines and (has_var_kw or "include_extended_baselines" in run_params):
+            run_kwargs["include_extended_baselines"] = True
 
         run_result = run_single_seed(
             args.task,
@@ -771,6 +947,7 @@ def main(argv: list[str] | None = None) -> int:
     aggregated = aggregate_seed_runs(runs)
     payload = {
         "task": args.task,
+        "config_sha256": config_sha256,
         "seeds": args.seeds,
         "perturbation_suite": args.perturbation_suite,
         "aggregated": aggregated,

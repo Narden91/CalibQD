@@ -1,6 +1,6 @@
 \begin{table}[!htbp]
 \centering
-\caption{Per-condition multi-seed mean $\pm$ between-seed SD episode returns across all four benchmarks ($3$ episodes per seed). Bold marks the highest mean per row. At $S{=}6$, Holm--Bonferroni cannot reach $<0.05$ on individual cells because the exact sign-flip floor is $p_{\min}{=}0.03125$.}
+\caption{Per-condition multi-seed mean $\pm$ between-seed SD episode returns across all four benchmarks (10 episodes per seed). Bold marks the highest mean per row. At $S{=}6$, Holm--Bonferroni cannot reach $<0.05$ on individual cells because the exact sign-flip floor is $p_{\min}{=}0.03125$.}
 \label{tab:multiseed-cells}
 \scriptsize
 \renewcommand{\arraystretch}{0.95}
@@ -8,51 +8,51 @@
 \setlength{\tabcolsep}{2.6pt}
 \begin{tabular}{@{}lrrrrrrrr@{}}
 \toprule
-Condition & BC & CalibQD & DT & U-MPPI & MPR & AO-MPC & SODA & AO-RA \\
+Condition & BC & CalibQD & DT & U-MPPI & MPR & AO-MPC & SP-MPPI & AO-RA \\
 \midrule
 \multicolumn{9}{l}{\textbf{\texttt{Walker2d-v5}} ($S{=}6$ seeds; per-cell exact $2^{6}$ sign-flip tests)} \\
-\quad Nominal & 5,052$\pm$2566 & 4,066$\pm$2490 & \textbf{5,067$\pm$2570} & 4,133$\pm$2426 & 3,016$\pm$2542 & 4,137$\pm$2849 & 4,253$\pm$2564 & 4,430$\pm$2202 \\
-\quad Actuator $0.7\times$ & 259$\pm$205 & 283$\pm$176 & 258$\pm$207 & 254$\pm$206 & 270$\pm$181 & 259$\pm$153 & 261$\pm$153 & \textbf{307$\pm$151} \\
-\quad Friction $0.5\times$ & 583$\pm$170 & 385$\pm$165 & 680$\pm$224 & 369$\pm$225 & 370$\pm$247 & 762$\pm$202 & \textbf{818$\pm$307} & 806$\pm$228 \\
-\quad Knee locked ($0.0\times$) & \textbf{289$\pm$204} & 235$\pm$292 & 217$\pm$141 & 172$\pm$98 & 17$\pm$11 & 129$\pm$84 & 167$\pm$154 & 205$\pm$151 \\
-\quad Mass $0.5\times$ & 105$\pm$19 & \textbf{113$\pm$173} & 75$\pm$71 & 8$\pm$28 & 6$\pm$15 & 3$\pm$17 & $-4$$\pm$0 & 9$\pm$32 \\
-\quad Mass $1.5\times$ & 258$\pm$207 & 254$\pm$193 & 257$\pm$208 & 248$\pm$201 & 252$\pm$204 & 233$\pm$123 & 232$\pm$124 & \textbf{278$\pm$129} \\
-\quad Mass $2.0\times$ & 45$\pm$45 & \textbf{178$\pm$133} & 24$\pm$11 & 38$\pm$31 & 41$\pm$36 & 12$\pm$10 & 11$\pm$9 & 16$\pm$10 \\
-\quad Right leg $0.2\times$ & \textbf{490$\pm$67} & 99$\pm$114 & 431$\pm$215 & 104$\pm$103 & 104$\pm$122 & 471$\pm$120 & 473$\pm$103 & 454$\pm$101 \\
-\quad Sudden mass $2.0\times$ ($t{=}150$) & 835$\pm$180 & 836$\pm$158 & 834$\pm$178 & 827$\pm$178 & 706$\pm$341 & 799$\pm$289 & 770$\pm$257 & \textbf{870$\pm$110} \\
-\quad Sudden right leg $0.2\times$ ($t{=}150$) & 801$\pm$163 & 809$\pm$153 & 801$\pm$162 & 790$\pm$164 & 658$\pm$320 & 763$\pm$271 & 736$\pm$239 & \textbf{829$\pm$100} \\
+\quad Nominal & 6,925$\pm$22 & 6,881$\pm$124 & 6,925$\pm$22 & \textbf{6,925$\pm$22} & 5,012$\pm$2166 & 3,808$\pm$2533 & 3,908$\pm$2793 & 4,708$\pm$2010 \\
+\quad Actuator $0.7\times$ & 216$\pm$183 & \textbf{223$\pm$186} & 215$\pm$182 & 204$\pm$186 & 194$\pm$145 & 129$\pm$68 & 146$\pm$99 & 194$\pm$74 \\
+\quad Friction $0.5\times$ & 507$\pm$145 & 445$\pm$133 & \textbf{517$\pm$152} & 370$\pm$158 & 368$\pm$147 & 270$\pm$323 & 267$\pm$325 & 300$\pm$256 \\
+\quad Knee $0.0\times$ (zero-torque) & \textbf{326$\pm$180} & 270$\pm$166 & 278$\pm$147 & 135$\pm$105 & 152$\pm$129 & 156$\pm$147 & 183$\pm$168 & 221$\pm$169 \\
+\quad Mass $0.5\times$ & \textbf{418$\pm$151} & 391$\pm$328 & 223$\pm$195 & $-4$$\pm$1 & 45$\pm$49 & 61$\pm$157 & 23$\pm$66 & 97$\pm$179 \\
+\quad Mass $1.5\times$ & 203$\pm$177 & \textbf{210$\pm$178} & 204$\pm$178 & 201$\pm$181 & 169$\pm$130 & 109$\pm$48 & 116$\pm$61 & 124$\pm$44 \\
+\quad Mass $2.0\times$ & 181$\pm$124 & \textbf{301$\pm$163} & 154$\pm$106 & 44$\pm$70 & 98$\pm$105 & 105$\pm$108 & 123$\pm$103 & 138$\pm$99 \\
+\quad Right leg $0.2\times$ & \textbf{600$\pm$273} & 432$\pm$234 & 460$\pm$73 & 223$\pm$79 & 252$\pm$189 & 498$\pm$243 & 507$\pm$204 & 417$\pm$118 \\
+\quad Sudden mass $2.0\times$ ($t{=}150$) & 919$\pm$15 & \textbf{925$\pm$11} & 919$\pm$14 & 917$\pm$12 & 754$\pm$178 & 590$\pm$354 & 542$\pm$387 & 696$\pm$244 \\
+\quad Sudden right leg $0.2\times$ ($t{=}150$) & 886$\pm$14 & \textbf{908$\pm$27} & 886$\pm$13 & 884$\pm$31 & 706$\pm$162 & 567$\pm$342 & 521$\pm$373 & 666$\pm$236 \\
 \midrule
 \multicolumn{9}{l}{\textbf{\texttt{Hopper-v5}} ($S{=}6$ seeds; per-cell exact $2^{6}$ sign-flip tests)} \\
-\quad Nominal & \textbf{2,096$\pm$1004} & 1,682$\pm$984 & 2,084$\pm$1036 & 1,690$\pm$1048 & 1,084$\pm$629 & 1,149$\pm$762 & 1,165$\pm$865 & 1,242$\pm$869 \\
-\quad Actuator $0.7\times$ & \textbf{333$\pm$44} & 158$\pm$86 & 295$\pm$53 & 128$\pm$89 & 118$\pm$39 & 258$\pm$119 & 258$\pm$119 & 295$\pm$86 \\
-\quad Foot $0.2\times$ & \textbf{144$\pm$101} & 109$\pm$106 & 15$\pm$4 & 9$\pm$6 & 13$\pm$9 & 94$\pm$102 & 84$\pm$90 & 113$\pm$109 \\
-\quad Friction $0.5\times$ & \textbf{460$\pm$38} & 142$\pm$87 & 403$\pm$88 & 79$\pm$68 & 118$\pm$52 & 400$\pm$80 & 401$\pm$81 & 402$\pm$81 \\
-\quad Leg locked ($0.0\times$) & 131$\pm$13 & 165$\pm$35 & 131$\pm$15 & \textbf{189$\pm$16} & 119$\pm$55 & 132$\pm$13 & 132$\pm$13 & 131$\pm$14 \\
-\quad Mass $0.5\times$ & 399$\pm$88 & 215$\pm$121 & \textbf{410$\pm$84} & 198$\pm$303 & 288$\pm$77 & 381$\pm$129 & 383$\pm$131 & 381$\pm$129 \\
-\quad Mass $1.5\times$ & \textbf{365$\pm$81} & 240$\pm$183 & 317$\pm$126 & 225$\pm$187 & 210$\pm$87 & 260$\pm$164 & 260$\pm$165 & 279$\pm$168 \\
-\quad Mass $2.0\times$ & \textbf{256$\pm$117} & 161$\pm$77 & 141$\pm$140 & 78$\pm$69 & 84$\pm$40 & 143$\pm$132 & 143$\pm$132 & 140$\pm$139 \\
-\quad Sudden foot $0.2\times$ ($t{=}150$) & 611$\pm$109 & 599$\pm$87 & 608$\pm$108 & \textbf{639$\pm$128} & 508$\pm$157 & 498$\pm$286 & 493$\pm$282 & 529$\pm$257 \\
-\quad Sudden mass $2.0\times$ ($t{=}150$) & \textbf{786$\pm$157} & 661$\pm$98 & 782$\pm$153 & 730$\pm$105 & 584$\pm$179 & 671$\pm$389 & 648$\pm$374 & 687$\pm$346 \\
+\quad Nominal & 3,761$\pm$349 & 3,713$\pm$350 & \textbf{3,765$\pm$360} & 3,719$\pm$346 & 2,991$\pm$468 & 647$\pm$207 & 695$\pm$265 & 1,121$\pm$168 \\
+\quad Actuator $0.7\times$ & \textbf{355$\pm$6} & 268$\pm$107 & 352$\pm$6 & 221$\pm$82 & 110$\pm$79 & 203$\pm$86 & 208$\pm$95 & 354$\pm$6 \\
+\quad Foot $0.2\times$ & \textbf{167$\pm$74} & 126$\pm$97 & 140$\pm$96 & 45$\pm$78 & 99$\pm$94 & 91$\pm$88 & 91$\pm$87 & 133$\pm$92 \\
+\quad Friction $0.5\times$ & \textbf{391$\pm$75} & 237$\pm$59 & 369$\pm$84 & 317$\pm$83 & 162$\pm$48 & 364$\pm$79 & 365$\pm$80 & 367$\pm$82 \\
+\quad Leg $0.0\times$ (zero-torque) & 141$\pm$54 & \textbf{156$\pm$11} & 143$\pm$52 & 149$\pm$28 & \textbf{156$\pm$15} & 143$\pm$42 & 143$\pm$42 & 142$\pm$52 \\
+\quad Mass $0.5\times$ & 506$\pm$209 & \textbf{761$\pm$405} & 679$\pm$317 & 412$\pm$144 & 492$\pm$79 & 518$\pm$172 & 485$\pm$185 & 737$\pm$409 \\
+\quad Mass $1.5\times$ & \textbf{380$\pm$56} & 311$\pm$89 & 376$\pm$55 & 311$\pm$61 & 318$\pm$92 & 117$\pm$57 & 117$\pm$68 & 257$\pm$46 \\
+\quad Mass $2.0\times$ & 259$\pm$59 & \textbf{272$\pm$63} & 205$\pm$41 & 57$\pm$39 & 99$\pm$92 & 39$\pm$16 & 39$\pm$16 & 146$\pm$73 \\
+\quad Sudden foot $0.2\times$ ($t{=}150$) & \textbf{718$\pm$16} & 707$\pm$25 & 713$\pm$15 & 703$\pm$38 & 678$\pm$100 & 372$\pm$146 & 395$\pm$173 & 603$\pm$64 \\
+\quad Sudden mass $2.0\times$ ($t{=}150$) & \textbf{876$\pm$22} & 852$\pm$38 & \textbf{877$\pm$28} & 875$\pm$35 & 799$\pm$116 & 418$\pm$147 & 444$\pm$184 & 673$\pm$71 \\
 \midrule
 \multicolumn{9}{l}{\textbf{\texttt{HalfCheetah-v5}} ($S{=}6$ seeds; per-cell exact $2^{6}$ sign-flip tests)} \\
-\quad Nominal & 1,204$\pm$2290 & \textbf{1,256$\pm$2323} & 1,211$\pm$2294 & 1,166$\pm$2288 & 340$\pm$276 & 507$\pm$543 & 649$\pm$755 & 303$\pm$394 \\
-\quad Actuator $0.7\times$ & 161$\pm$77 & 123$\pm$95 & 178$\pm$47 & \textbf{344$\pm$338} & 146$\pm$109 & 209$\pm$118 & 224$\pm$178 & 207$\pm$94 \\
-\quad Friction $0.5\times$ & \textbf{1,463$\pm$1079} & 315$\pm$332 & 886$\pm$751 & 565$\pm$599 & 486$\pm$455 & 508$\pm$614 & 1,015$\pm$1145 & 839$\pm$1018 \\
-\quad Front leg $0.2\times$ & 1,222$\pm$607 & 342$\pm$340 & 845$\pm$659 & 1,074$\pm$701 & 458$\pm$529 & 951$\pm$497 & 1,265$\pm$736 & \textbf{1,363$\pm$1121} \\
-\quad Mass $0.5\times$ & $-92$$\pm$358 & $-129$$\pm$224 & 76$\pm$168 & 114$\pm$222 & 132$\pm$206 & 74$\pm$288 & 240$\pm$176 & \textbf{285$\pm$401} \\
-\quad Mass $1.5\times$ & \textbf{348$\pm$406} & 163$\pm$180 & 201$\pm$241 & 182$\pm$149 & 169$\pm$168 & 183$\pm$114 & 294$\pm$245 & 124$\pm$117 \\
-\quad Mass $2.0\times$ & 318$\pm$429 & 66$\pm$100 & 305$\pm$252 & 74$\pm$135 & 83$\pm$142 & 413$\pm$560 & 327$\pm$311 & \textbf{711$\pm$547} \\
-\quad Sudden mass $2.0\times$ ($t{=}150$) & 310$\pm$379 & 348$\pm$360 & \textbf{597$\pm$765} & 344$\pm$342 & 316$\pm$251 & 458$\pm$454 & 353$\pm$242 & 319$\pm$386 \\
+\quad Nominal & \textbf{8,170$\pm$3875} & 7,901$\pm$4722 & 7,863$\pm$4695 & 7,333$\pm$4856 & 3,502$\pm$2276 & 50$\pm$181 & 55$\pm$94 & 10$\pm$117 \\
+\quad Actuator $0.7\times$ & 137$\pm$37 & 151$\pm$26 & 146$\pm$35 & 156$\pm$44 & \textbf{168$\pm$78} & 109$\pm$74 & 109$\pm$61 & 120$\pm$47 \\
+\quad Friction $0.5\times$ & 1,573$\pm$2026 & 1,256$\pm$1633 & \textbf{1,639$\pm$2127} & 1,596$\pm$1726 & 1,067$\pm$1115 & 25$\pm$138 & 186$\pm$120 & 215$\pm$220 \\
+\quad Front leg $0.2\times$ & 676$\pm$790 & 396$\pm$150 & 390$\pm$192 & 359$\pm$197 & 660$\pm$419 & \textbf{706$\pm$429} & 706$\pm$607 & 436$\pm$416 \\
+\quad Mass $0.5\times$ & $-92$$\pm$56 & $-97$$\pm$50 & $-112$$\pm$61 & \textbf{$-33$$\pm$122} & $-66$$\pm$104 & $-143$$\pm$73 & $-151$$\pm$68 & $-155$$\pm$77 \\
+\quad Mass $1.5\times$ & 190$\pm$231 & 167$\pm$201 & 157$\pm$195 & \textbf{276$\pm$335} & 257$\pm$291 & 40$\pm$125 & $-26$$\pm$73 & 63$\pm$116 \\
+\quad Mass $2.0\times$ & \textbf{715$\pm$491} & 65$\pm$109 & 442$\pm$335 & 401$\pm$435 & 304$\pm$423 & 376$\pm$513 & 265$\pm$324 & 161$\pm$219 \\
+\quad Sudden mass $2.0\times$ ($t{=}150$) & 1,289$\pm$429 & 1,199$\pm$488 & 1,200$\pm$450 & \textbf{1,365$\pm$655} & 881$\pm$309 & 7$\pm$150 & 26$\pm$72 & $-23$$\pm$90 \\
 \midrule
 \multicolumn{9}{l}{\textbf{\texttt{AdroitHandPen-v2}} ($S{=}6$ seeds; per-cell exact $2^{6}$ sign-flip tests)} \\
-\quad Nominal & 4,289$\pm$1435 & 4,319$\pm$1482 & 4,293$\pm$1436 & 4,152$\pm$1673 & 4,103$\pm$1129 & 4,064$\pm$2177 & 3,936$\pm$2125 & \textbf{5,009$\pm$2185} \\
-\quad Actuator $0.7\times$ & 8$\pm$43 & \textbf{8$\pm$42} & 7$\pm$43 & 7$\pm$42 & 4$\pm$45 & 1$\pm$46 & $-1$$\pm$48 & $-1$$\pm$49 \\
-\quad Friction $0.5\times$ & 4,570$\pm$1353 & 4,803$\pm$1165 & 4,794$\pm$1076 & 4,556$\pm$1541 & 4,771$\pm$1503 & 4,605$\pm$1871 & 4,347$\pm$2231 & \textbf{5,317$\pm$1628} \\
-\quad Mass $0.5\times$ & 2,614$\pm$1016 & 2,250$\pm$708 & 2,614$\pm$1016 & 2,250$\pm$708 & 2,192$\pm$1398 & 3,970$\pm$2538 & 4,404$\pm$2902 & \textbf{4,741$\pm$1597} \\
-\quad Mass $1.5\times$ & 5,900$\pm$1491 & \textbf{5,936$\pm$1492} & 5,894$\pm$1492 & \textbf{5,936$\pm$1492} & 5,926$\pm$1577 & 3,611$\pm$2111 & 2,440$\pm$2709 & 2,876$\pm$2478 \\
-\quad Mass $2.0\times$ & 1,721$\pm$1753 & \textbf{1,731$\pm$1772} & \textbf{1,732$\pm$1772} & 1,691$\pm$1723 & 1,701$\pm$1772 & 196$\pm$371 & 353$\pm$1052 & 423$\pm$1132 \\
-\quad Sudden friction $0.5\times$ ($t{=}40$) & 4,762$\pm$2299 & 4,789$\pm$2342 & 4,755$\pm$2300 & 4,799$\pm$2345 & 4,710$\pm$2239 & 3,318$\pm$2267 & 3,994$\pm$2933 & \textbf{5,124$\pm$2100} \\
-\quad Sudden mass $2.0\times$ ($t{=}40$) & 4,359$\pm$1566 & 4,197$\pm$1425 & 4,345$\pm$1563 & 4,130$\pm$1475 & \textbf{4,540$\pm$1956} & 4,063$\pm$2347 & 3,630$\pm$2248 & 4,348$\pm$2327 \\
+\quad Nominal & \textbf{6,468$\pm$1270} & 6,433$\pm$1291 & 6,449$\pm$1280 & 6,441$\pm$1283 & 6,005$\pm$1374 & 4,599$\pm$840 & 4,603$\pm$687 & 4,687$\pm$909 \\
+\quad Actuator $0.7\times$ & 639$\pm$357 & 604$\pm$349 & 618$\pm$380 & 603$\pm$350 & \textbf{718$\pm$253} & 624$\pm$240 & 611$\pm$249 & 712$\pm$282 \\
+\quad Friction $0.5\times$ & 4,164$\pm$1558 & \textbf{4,168$\pm$1530} & 4,077$\pm$1450 & 4,037$\pm$1339 & 4,041$\pm$1405 & 3,386$\pm$970 & 3,210$\pm$1062 & 3,281$\pm$918 \\
+\quad Mass $0.5\times$ & 5,182$\pm$1290 & 4,927$\pm$1125 & \textbf{5,199$\pm$1292} & 5,023$\pm$1265 & 4,498$\pm$1444 & 4,501$\pm$807 & 4,983$\pm$800 & 4,503$\pm$1502 \\
+\quad Mass $1.5\times$ & \textbf{5,087$\pm$1489} & 5,084$\pm$1483 & 5,083$\pm$1476 & 4,970$\pm$1432 & 5,044$\pm$1320 & 3,416$\pm$1178 & 3,883$\pm$1142 & 3,839$\pm$1067 \\
+\quad Mass $2.0\times$ & 3,137$\pm$1099 & \textbf{3,145$\pm$1089} & 3,142$\pm$1108 & 3,124$\pm$1083 & 2,933$\pm$1251 & 2,127$\pm$982 & 1,974$\pm$698 & 1,870$\pm$763 \\
+\quad Sudden friction $0.5\times$ ($t{=}40$) & 5,875$\pm$1385 & 5,748$\pm$1388 & 5,749$\pm$1392 & \textbf{5,963$\pm$1419} & 5,687$\pm$1275 & 4,267$\pm$940 & 4,431$\pm$483 & 4,783$\pm$1126 \\
+\quad Sudden mass $2.0\times$ ($t{=}40$) & 6,322$\pm$1307 & 6,324$\pm$1306 & \textbf{6,343$\pm$1303} & 6,294$\pm$1357 & 5,938$\pm$1338 & 4,187$\pm$715 & 4,398$\pm$556 & 4,662$\pm$460 \\
 \bottomrule
 \end{tabular}%
 }

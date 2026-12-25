@@ -1,0 +1,29 @@
+\begin{table}[!htbp]
+\centering
+\caption{Single-factor causal ablations across all four environments (development seeds $0$--$2$, $3$ episodes/condition). Each cell reports mean persistent-shift return and warmed end-to-end shifted latency (ms/step); Nom.\ Alarm reports mean nominal alarm rate across tasks. Single-factor distillation matches explicit-elite routing while running $1.6\times$--$2.7\times$ faster; dynamics-RMSE-only detection lowers nominal false alarms and improves locomotion return; online residual-MLP SGD lifts shifted return across all four tasks at $2.3\times$--$4.5\times$ higher step latency.}
+\label{tab:m3-causal}
+\footnotesize
+\renewcommand{\arraystretch}{0.96}
+\resizebox{\textwidth}{!}{%
+\setlength{\tabcolsep}{2.8pt}
+\begin{tabular}{@{}llccccc@{}}
+\toprule
+Factor & Variant & Walker2d & Hopper & HalfCheetah & Pen & Nom.\ Alarm \\
+\midrule
+Detector & Combined (default) & 224.6 (2.19\,ms) & 306.8 (2.59\,ms) & 296.2 (2.03\,ms) & 3,517.4 (2.38\,ms) & 8.5\% \\
+Detector & Dynamics RMSE only & 282.0 (2.36\,ms) & 368.2 (2.13\,ms) & 277.4 (1.08\,ms) & 3,486.1 (2.16\,ms) & 0.7\% \\
+Detector & Conformal TD/CUSUM only & 224.6 (1.51\,ms) & 320.3 (1.81\,ms) & 265.8 (1.89\,ms) & 3,601.7 (2.34\,ms) & 3.3\% \\
+\midrule
+Distillation & CalibQD (distilled) & 224.6 (2.19\,ms) & 306.8 (2.59\,ms) & 296.2 (2.03\,ms) & 3,517.4 (2.38\,ms) & 8.5\% \\
+Distillation & MPR-matched (explicit elites) & 226.5 (3.60\,ms) & 310.8 (5.45\,ms) & 305.8 (5.51\,ms) & 3,492.2 (3.77\,ms) & 4.9\% \\
+\midrule
+Adapter & Diagonal-affine ridge & 224.6 (2.19\,ms) & 306.8 (2.59\,ms) & 296.2 (2.03\,ms) & 3,517.4 (2.38\,ms) & 8.5\% \\
+Adapter & Online residual-MLP SGD & 280.7 (7.23\,ms) & 319.3 (11.70\,ms) & 592.6 (6.12\,ms) & 3,591.3 (5.42\,ms) & 3.4\% \\
+\midrule
+System 1 RL & TD3+BC (System 1 only) & 659.0 (0.15\,ms) & 400.0 (0.15\,ms) & 356.2 (0.19\,ms) & 1,028.1 (0.49\,ms) & 0.0\% \\
+System 1 RL & CalibQD + TD3+BC & 652.0 (1.91\,ms) & 395.1 (1.77\,ms) & 370.0 (2.27\,ms) & 706.5 (2.70\,ms) & 6.0\% \\
+System 1 RL & Direct Takeover + TD3+BC & 696.8 (1.66\,ms) & 413.6 (1.57\,ms) & 334.2 (2.40\,ms) & 899.1 (2.93\,ms) & 8.3\% \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}

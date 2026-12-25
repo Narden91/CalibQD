@@ -133,8 +133,10 @@ def compute_bootstrapped_td_targets(
     world_model: ValueEnsemble,
     slices: Mapping[str, Tensor],
     gamma: float,
+    *,
+    use_mc_targets: bool = False,
 ) -> tuple[FloatArray, FloatArray, FloatArray, FloatArray | None]:
-    """Evaluate L-step rollouts and compute td_targets = G_obs^(L) + gamma^L * V(s_{t+L}, c)."""
+    """Evaluate L-step rollouts and compute bootstrapped TD targets (or exact offline MC returns)."""
     if not 0.0 < gamma <= 1.0:
         raise ValueError(f"gamma must lie in (0, 1]; got {gamma}.")
 
@@ -165,17 +167,20 @@ def compute_bootstrapped_td_targets(
             stats = world_model.rollout_return_stats(
                 states[:, 0, :], actions, descriptors, gamma=gamma
             )
-            discounts = (
-                world_model._get_discounts(horizon, float(gamma), device, dtype)
-                if hasattr(world_model, "_get_discounts")
-                else torch.pow(
-                    torch.full((horizon,), float(gamma), device=device, dtype=dtype),
-                    torch.arange(horizon, device=device, dtype=dtype),
+            if use_mc_targets and "mc_returns_start" in slices:
+                td_targets = slices["mc_returns_start"].to(device=device, dtype=dtype).reshape(batch_size)
+            else:
+                discounts = (
+                    world_model._get_discounts(horizon, float(gamma), device, dtype)
+                    if hasattr(world_model, "_get_discounts")
+                    else torch.pow(
+                        torch.full((horizon,), float(gamma), device=device, dtype=dtype),
+                        torch.arange(horizon, device=device, dtype=dtype),
+                    )
                 )
-            )
-            g_obs = torch.sum(rewards * discounts.unsqueeze(0), dim=1)
-            v_end = world_model.mean_value(states[:, -1, :], descriptors)
-            td_targets = g_obs + (float(gamma) ** horizon) * v_end
+                g_obs = torch.sum(rewards * discounts.unsqueeze(0), dim=1)
+                v_end = world_model.mean_value(states[:, -1, :], descriptors)
+                td_targets = g_obs + (float(gamma) ** horizon) * v_end
     finally:
         world_model.train(was_training)
 
@@ -208,8 +213,16 @@ def fit_calibrators(
     device: torch.device,
     descriptor_fn: DescriptorFn | None = None,
     sources: Sequence[str] = ("value", "state_delta", "max", "rms"),
+    *,
+    val_episodes: Sequence[Episode] | None = None,
+    use_mc_targets_for_horizon: bool = False,
 ) -> dict[str, MondrianEnsembleCalibrator]:
-    """Fit paired offline Mondrian calibrators across (online_window, horizon) on cal_episodes."""
+    """Fit paired offline Mondrian calibrators across (online_window, horizon) on cal_episodes.
+
+    When ``val_episodes`` is provided, quadrature medians (val_ref, dyn_ref), spread floors,
+    and Mondrian stratum bin edges are fitted strictly on ``val_episodes`` so Proposition 1's
+    calibration-independence condition holds literally on ``cal_episodes``.
+    """
     valid_sources = {"value", "state_delta", "max", "rms"}
     invalid = [src for src in sources if src not in valid_sources]
     if invalid:
@@ -230,10 +243,26 @@ def fit_calibrators(
         )
         for horizon in (w, h)
     }
+    val_slices_by_h: dict[int, dict[str, Tensor]] | None = None
+    if val_episodes is not None:
+        val_rng = np.random.default_rng(int(rng.integers(0, 2**31 - 1)))
+        val_slices_by_h = {
+            horizon: sample_calibration_slices(
+                val_episodes,
+                horizon=horizon,
+                rng=val_rng,
+                device=device,
+                descriptor_fn=descriptor_fn,
+                start_at_zero=(horizon == h),
+                gamma=cfg.world_model.gamma,
+            )
+            for horizon in (w, h)
+        }
 
     calibrators = {src: MondrianEnsembleCalibrator(cfg.conformal) for src in sources}
     for horizon, slices in slices_by_h.items():
         use_pac = horizon == w
+        use_mc = bool(use_mc_targets_for_horizon and horizon == h)
         dyn_rmse_threshold: float | None = None
         step_dyn_rmse_threshold: float | None = None
         cal_dyn_errs: FloatArray | None = None
@@ -259,11 +288,51 @@ def fit_calibrators(
                 anchor.train(was_anchor_training)
 
         preds, targets, val_spread, dyn_spread = compute_bootstrapped_td_targets(
-            world_model, slices, gamma=cfg.world_model.gamma
+            world_model, slices, gamma=cfg.world_model.gamma, use_mc_targets=use_mc
         )
-        val_ref = positive_median(val_spread)
+
+        # Fit preprocessing scales, spread floors, and stratum bin edges on D_val when supplied.
+        pre_bin_edges: FloatArray | None = None
+        pre_floors: dict[str, float] | None = None
+        if val_slices_by_h is not None:
+            v_preds, _, v_val_sp, v_dyn_sp = compute_bootstrapped_td_targets(
+                world_model, val_slices_by_h[horizon], gamma=cfg.world_model.gamma, use_mc_targets=use_mc
+            )
+            val_ref = positive_median(v_val_sp)
+            dyn_ref_val = positive_median(v_dyn_sp) if v_dyn_sp is not None else 1.0
+            n_strata = (
+                cfg.conformal.num_strata
+                if preds.size >= cfg.conformal.num_strata * cfg.conformal.min_stratum_episodes
+                else (
+                    cfg.conformal.fallback_strata
+                    if preds.size >= cfg.conformal.fallback_strata * cfg.conformal.min_stratum_episodes
+                    else 1
+                )
+            )
+            if n_strata > 1:
+                q_grid = np.linspace(0.0, 1.0, n_strata + 1)[1:-1]
+                pre_bin_edges = np.quantile(v_preds, q_grid).astype(np.float64)
+            else:
+                pre_bin_edges = np.empty((0,), dtype=np.float64)
+            if v_dyn_sp is not None:
+                v_raw_by_src = {
+                    "value": v_val_sp,
+                    "state_delta": v_dyn_sp,
+                    "max": np.maximum(v_val_sp / val_ref, v_dyn_sp / dyn_ref_val),
+                    "rms": np.hypot(v_val_sp / val_ref, v_dyn_sp / dyn_ref_val),
+                }
+            else:
+                v_raw_by_src = {"value": v_val_sp}
+            pre_floors = {
+                src: max(float(np.quantile(arr, cfg.conformal.floor_quantile)), 1e-6)
+                for src, arr in v_raw_by_src.items()
+            }
+        else:
+            val_ref = positive_median(val_spread)
+            dyn_ref_val = positive_median(dyn_spread) if dyn_spread is not None else 1.0
+
         if dyn_spread is not None:
-            dyn_ref = positive_median(dyn_spread)
+            dyn_ref = dyn_ref_val
             raw_by_source = {
                 "value": val_spread,
                 "state_delta": dyn_spread,
@@ -282,6 +351,8 @@ def fit_calibrators(
                     dyn_rmse_threshold=dyn_rmse_threshold,
                     cal_dyn_errs=cal_dyn_errs,
                     step_dyn_rmse_threshold=step_dyn_rmse_threshold,
+                    spread_floor=None if pre_floors is None else pre_floors[src],
+                    bin_edges=pre_bin_edges,
                 )
         else:
             if "value" in calibrators:
@@ -294,6 +365,8 @@ def fit_calibrators(
                     dyn_rmse_threshold=dyn_rmse_threshold,
                     cal_dyn_errs=cal_dyn_errs,
                     step_dyn_rmse_threshold=step_dyn_rmse_threshold,
+                    spread_floor=None if pre_floors is None else pre_floors["value"],
+                    bin_edges=pre_bin_edges,
                 )
             calibrators.pop("state_delta", None)
             calibrators.pop("max", None)

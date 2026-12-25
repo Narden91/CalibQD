@@ -564,7 +564,9 @@ def _rollout_candidates_packed(
             cur_states = cur_states + anchor.predict_deltas_per_head(cur_states, act_k)
             traj_steps.append(cur_states)
             if track_delta_spread and delta_spread_acc is not None:
-                step_spread = (cur_states / anchor.obs_std).std(dim=0, unbiased=False).mean(dim=-1)
+                step_spread = ((cur_states / anchor.obs_std).std(dim=0, unbiased=False) * anchor.spread_weights).sum(
+                    dim=-1
+                )
                 delta_spread_acc = delta_spread_acc + step_spread
         else:
             traj_steps.append(z_cur)

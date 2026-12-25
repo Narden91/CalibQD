@@ -77,6 +77,7 @@ class QDConfig:
     num_emitters: int = 4
     iterations: int = 150
     residual_scale: float = 0.5
+    auto_desc_ranges: bool = False
 
     def __post_init__(self) -> None:
         if not self.grid_dims or len(self.grid_dims) != len(self.desc_ranges):
@@ -124,7 +125,7 @@ class AgentConfig:
     allow_niche_switch: bool = True
     use_residual_adapter: bool = True
     confirm_windows: int = 2
-    switch_margin: float = 0.0
+    switch_margin: float | None = 0.0
     rollback_clean_windows: int = 3
     conformal_cusum_kappa: float = 0.30
     conformal_cusum_drift: float = 0.10
@@ -134,9 +135,16 @@ class AgentConfig:
     mppi_value_discount_under_shift: float = 0.5
     mppi_noise_sigma: float = 0.35
     mppi_action_prior_weight: float = 0.0
+    mppi_prior_drift_decay: float = 0.0
     mppi_receding_blend: float = 0.25
+    # Kept for config schema compatibility; CUSUM applies unconditional Bonferroni for t > 2w.
     cusum_dyn_rmse_gate_ratio: float = 1.0
     s2_replan_stride: int = 1
+    switch_margin_uncertainty_scale: float = 0.0
+    probe_nominal_every_windows: int = 0
+    probe_nominal_margin: float = 0.0
+    tier3_first_steps: int = 0
+    detector_mode: str = "combined"
 
     def __post_init__(self) -> None:
         if not 0.0 < self.gamma <= 1.0:
@@ -169,8 +177,10 @@ class AgentConfig:
             raise ValueError("mppi_beta_uncertainty must be finite and non-negative.")
         if self.confirm_windows < 1:
             raise ValueError("confirm_windows must be >= 1.")
-        if not math.isfinite(self.switch_margin) or self.switch_margin < 0.0:
-            raise ValueError("switch_margin must be finite and non-negative.")
+        if self.switch_margin is not None and (
+            not math.isfinite(self.switch_margin) or self.switch_margin < 0.0
+        ):
+            raise ValueError("switch_margin must be None or finite and non-negative.")
         if isinstance(self.rollback_clean_windows, bool) or self.rollback_clean_windows < 1:
             raise ValueError("rollback_clean_windows must be an integer >= 1.")
         if not math.isfinite(self.conformal_cusum_kappa) or not (0.0 < self.conformal_cusum_kappa < 1.0):
@@ -182,19 +192,36 @@ class AgentConfig:
         if not math.isfinite(self.conformal_cusum_max) or self.conformal_cusum_max <= 0.0:
             raise ValueError("conformal_cusum_max must be finite and positive.")
         if not math.isfinite(self.mppi_value_discount_under_shift) or not (
-            0.0 < self.mppi_value_discount_under_shift <= 1.0
+            0.0 <= self.mppi_value_discount_under_shift <= 1.0
         ):
-            raise ValueError("mppi_value_discount_under_shift must lie in (0, 1].")
+            raise ValueError("mppi_value_discount_under_shift must lie in [0, 1].")
         if not math.isfinite(self.mppi_noise_sigma) or self.mppi_noise_sigma <= 0.0:
             raise ValueError("mppi_noise_sigma must be finite and positive.")
         if not math.isfinite(self.mppi_action_prior_weight) or self.mppi_action_prior_weight < 0.0:
             raise ValueError("mppi_action_prior_weight must be finite and non-negative.")
+        if not math.isfinite(self.mppi_prior_drift_decay) or self.mppi_prior_drift_decay < 0.0:
+            raise ValueError("mppi_prior_drift_decay must be finite and non-negative.")
         if not math.isfinite(self.mppi_receding_blend) or not (0.0 <= self.mppi_receding_blend <= 1.0):
             raise ValueError("mppi_receding_blend must lie in [0, 1].")
         if not math.isfinite(self.cusum_dyn_rmse_gate_ratio) or self.cusum_dyn_rmse_gate_ratio < 0.0:
             raise ValueError("cusum_dyn_rmse_gate_ratio must be finite and non-negative.")
         if isinstance(self.s2_replan_stride, bool) or self.s2_replan_stride < 1:
             raise ValueError("s2_replan_stride must be an integer >= 1.")
+        if (
+            not math.isfinite(self.switch_margin_uncertainty_scale)
+            or self.switch_margin_uncertainty_scale < 0.0
+        ):
+            raise ValueError("switch_margin_uncertainty_scale must be finite and non-negative.")
+        if isinstance(self.probe_nominal_every_windows, bool) or self.probe_nominal_every_windows < 0:
+            raise ValueError("probe_nominal_every_windows must be an integer >= 0.")
+        if not math.isfinite(self.probe_nominal_margin) or self.probe_nominal_margin < 0.0:
+            raise ValueError("probe_nominal_margin must be finite and non-negative.")
+        if isinstance(self.tier3_first_steps, bool) or self.tier3_first_steps < 0:
+            raise ValueError("tier3_first_steps must be an integer >= 0.")
+        if self.detector_mode not in {"combined", "rmse_only", "conformal_only"}:
+            raise ValueError(
+                f"detector_mode must be 'combined', 'rmse_only', or 'conformal_only'; got {self.detector_mode!r}."
+            )
 
 
 @dataclass(frozen=True)

@@ -504,6 +504,8 @@ def compute_stage_fingerprints(
     action_dim: int,
     max_episodes: int | None = None,
     uncertainty_source: str = "rms",
+    priors_cfg: Mapping[str, Any] | None = None,
+    wm_train_eps: Sequence[Episode] | None = None,
 ) -> tuple[dict[str, str], PolicySpec]:
     """Compute exact SHA-256 stage fingerprints matching ``scripts/run_benchmark.py``."""
     h = cfg_seed.world_model.horizon
@@ -512,6 +514,24 @@ def compute_stage_fingerprints(
     cal_frac = float(splits_cfg.get("cal_frac", 0.15))
     has_anchor = bool(cfg_seed.world_model.use_state_delta_anchor)
     cal_sources: tuple[str, ...] = ("value", "state_delta", "max", "rms") if has_anchor else ("value",)
+    p_cfg = priors_cfg or {}
+    wm_val_frac = float(p_cfg.get("wm_val_frac", _WM_VAL_FRAC))
+    nom_top_q = float(p_cfg.get("nom_bc_top_quantile", _NOM_BC_TOP_QUANTILE))
+    nom_max_samples = int(p_cfg.get("nom_bc_max_samples", _NOM_BC_MAX_SAMPLES))
+    nom_hidden_dim = int(p_cfg.get("nom_bc_hidden_dim", _NOM_BC_HIDDEN_DIM))
+    nom_epochs = int(p_cfg.get("nom_bc_epochs", _NOM_BC_EPOCHS))
+    nom_batch_size = int(p_cfg.get("nom_bc_batch_size", _NOM_BC_BATCH_SIZE))
+    prior_max_samples = int(p_cfg.get("prior_bc_max_samples", _PRIOR_BC_MAX_SAMPLES))
+    prior_hidden_dim = int(p_cfg.get("prior_bc_hidden_dim", _PRIOR_BC_HIDDEN_DIM))
+    prior_epochs = int(p_cfg.get("prior_bc_epochs", _PRIOR_BC_EPOCHS))
+    prior_batch_size = int(p_cfg.get("prior_bc_batch_size", _PRIOR_BC_BATCH_SIZE))
+    qd_start_states_count = int(p_cfg.get("qd_start_states_count", _QD_START_STATES_COUNT))
+    policy_hidden_dim = int(p_cfg.get("policy_hidden_dim", _POLICY_HIDDEN_DIM))
+    policy_action_scale = float(p_cfg.get("policy_action_scale", _POLICY_ACTION_SCALE))
+    distill_max_states = int(p_cfg.get("distill_max_states", _DISTILL_MAX_STATES))
+    prior_return_beta = float(p_cfg.get("prior_return_weighted_beta", 0.0))
+    cond_decouple_cov = float(p_cfg.get("conditional_decouple_coverage", 1.0))
+    prior_use_raw = bool(p_cfg.get("prior_use_raw_state", False))
 
     fp_data = stage_fingerprint(
         {
@@ -521,7 +541,7 @@ def compute_stage_fingerprints(
             "max_episodes": max_episodes,
             "min_episode_length": h,
             "gamma": gamma,
-            "splits": {"train_frac": train_frac, "cal_frac": cal_frac, "wm_val_frac": _WM_VAL_FRAC},
+            "splits": {"train_frac": train_frac, "cal_frac": cal_frac, "wm_val_frac": wm_val_frac},
             "seed": seed,
         }
     )
@@ -552,37 +572,56 @@ def compute_stage_fingerprints(
             "conformal": asdict(cfg_seed.conformal),
             "cal_rng_seed": seed + 3,
             "sources": list(cal_sources),
+            "val_fitted_preprocessing": True,
+            "mc_targets_for_horizon": True,
         }
     )
     fp_priors = stage_fingerprint(
         {
             "stage": "priors",
             "upstream": fp_wm,
-            "nom_top_quantile": _NOM_BC_TOP_QUANTILE,
-            "nom_max_samples": _NOM_BC_MAX_SAMPLES,
+            "nom_top_quantile": nom_top_q,
+            "nom_max_samples": nom_max_samples,
             "nom_sample_seed": seed + 7,
-            "nom_hidden_dim": _NOM_BC_HIDDEN_DIM,
-            "nom_epochs": _NOM_BC_EPOCHS,
-            "nom_batch_size": _NOM_BC_BATCH_SIZE,
+            "nom_hidden_dim": nom_hidden_dim,
+            "nom_epochs": nom_epochs,
+            "nom_batch_size": nom_batch_size,
             "nom_train_seed": seed,
             "nom_use_raw_state": True,
-            "prior_max_samples": _PRIOR_BC_MAX_SAMPLES,
+            "nom_cosine_lr": True,
+            "nom_fit_obs_norm_from_data": True,
+            "prior_max_samples": prior_max_samples,
             "prior_sample_seed": seed + 17,
-            "prior_hidden_dim": _PRIOR_BC_HIDDEN_DIM,
-            "prior_epochs": _PRIOR_BC_EPOCHS,
-            "prior_batch_size": _PRIOR_BC_BATCH_SIZE,
+            "prior_hidden_dim": prior_hidden_dim,
+            "prior_epochs": prior_epochs,
+            "prior_batch_size": prior_batch_size,
             "prior_train_seed": seed + 1,
-            "prior_use_raw_state": False,
+            "prior_use_raw_state": prior_use_raw,
+            **(
+                {"prior_return_weighted_beta": prior_return_beta}
+                if prior_return_beta > 0.0
+                else {}
+            ),
+            **(
+                {"conditional_decouple_coverage": cond_decouple_cov}
+                if cond_decouple_cov < 1.0
+                else {}
+            ),
         }
     )
     residual_scale = float(getattr(cfg_seed.qd, "residual_scale", 0.5))
     policy_spec = PolicySpec(
         cfg_seed.world_model.latent_dim,
-        _POLICY_HIDDEN_DIM,
+        policy_hidden_dim,
         action_dim,
-        action_scale=_POLICY_ACTION_SCALE,
+        action_scale=policy_action_scale,
         residual_scale=residual_scale,
     )
+    qd_cfg_eff = cfg_seed.qd
+    if qd_cfg_eff.auto_desc_ranges and wm_train_eps is not None:
+        from calibqd.datasets import compute_train_desc_ranges
+
+        qd_cfg_eff = replace(qd_cfg_eff, desc_ranges=compute_train_desc_ranges(wm_train_eps))
     fp_archive = stage_fingerprint(
         {
             "stage": "archive",
@@ -590,9 +629,9 @@ def compute_stage_fingerprints(
             "upstream_cal": fp_cal,
             "upstream_priors": fp_priors,
             "uncertainty_source": uncertainty_source,
-            "qd": asdict(cfg_seed.qd),
+            "qd": asdict(qd_cfg_eff),
             "horizon": h,
-            "start_states_count": _QD_START_STATES_COUNT,
+            "start_states_count": qd_start_states_count,
             "start_states_seed": seed + 8,
             "policy_spec": asdict(policy_spec),
             "qd_seed": seed,
@@ -609,7 +648,7 @@ def compute_stage_fingerprints(
             "upstream_priors": fp_priors,
             "actor_hidden_dim": cfg_seed.world_model.hidden_dim,
             "residual_scale": policy_spec.residual_scale,
-            "distill_max_states": _DISTILL_MAX_STATES,
+            "distill_max_states": distill_max_states,
             "distill_sample_seed": seed + 6,
             "distill_train_seed": seed,
             "train_distill": {
@@ -766,6 +805,12 @@ def load_seed_context(
     action_dim = int(sample_ep.actions.shape[1])
     desc_dim = int(sample_ep.descriptor.shape[0])
     aux_dim = int(sample_ep.aux_targets.shape[1])
+    eff_cfg_path = benchmark_dir / task / "effective_config.json"
+    priors_cfg: Mapping[str, Any] | None = None
+    if eff_cfg_path.is_file():
+        eff_raw = json.loads(eff_cfg_path.read_text(encoding="utf-8"))
+        if isinstance(eff_raw.get("training_priors"), Mapping):
+            priors_cfg = eff_raw["training_priors"]
     fps, policy_spec = compute_stage_fingerprints(
         task=task,
         dataset_ids=dataset_ids,
@@ -775,6 +820,8 @@ def load_seed_context(
         action_dim=action_dim,
         max_episodes=max_episodes,
         uncertainty_source=uncertainty_source,
+        priors_cfg=priors_cfg,
+        wm_train_eps=wm_train_eps,
     )
     stage_dir = benchmark_dir / task / "checkpoints" / f"seed_{seed}"
     return SeedContext(
@@ -1194,6 +1241,7 @@ def _evaluate_agent_with_crash_metrics(
     device: torch.device,
     gamma: float,
     env_kwargs: Mapping[str, Any] | None = None,
+    warmup_steps: int = 10,
 ) -> dict[str, Any]:
     """Paired rollout evaluator matching ``evaluate_agent_in_env`` plus episode-length & switch-crash metrics."""
     env = make_perturbed_env(env_id, perturbation, env_kwargs=env_kwargs)
@@ -1207,6 +1255,7 @@ def _evaluate_agent_with_crash_metrics(
     mode_counts: dict[str, int] = {}
     total_steps = 0
     total_act_ms = 0.0
+    total_observe_ms = 0.0
     s2_steps = 0
     s2_adapted_steps = 0
     niche_switch_steps = 0
@@ -1214,6 +1263,44 @@ def _evaluate_agent_with_crash_metrics(
     is_cuda = device.type == "cuda"
 
     try:
+        if warmup_steps > 0 and max_steps >= 2:
+            warm_seed = seed + 99_999
+            torch.manual_seed(warm_seed)
+            if is_cuda:
+                torch.cuda.manual_seed_all(warm_seed)
+            w_obs_raw, _ = env.reset(seed=warm_seed)
+            w_obs_np = flatten_observation(w_obs_raw)
+            agent.reset_episode()
+            w_obs_t = torch.as_tensor(w_obs_np, dtype=torch.float32, device=device)
+            if bool(np.all(np.isfinite(w_obs_np))):
+                w_obs_t._calibqd_finite = True  # type: ignore[attr-defined]
+            for _ in range(min(warmup_steps, max_steps)):
+                w_act_out, _ = agent.act(w_obs_t)
+                if isinstance(w_act_out, Tensor):
+                    w_act_t = w_act_out.detach().to(device=device, dtype=torch.float32).reshape(-1)
+                    w_act_np = w_act_t.cpu().numpy()
+                else:
+                    w_act_np = np.asarray(w_act_out, dtype=np.float32).reshape(-1)
+                    w_act_t = torch.as_tensor(w_act_np, dtype=torch.float32, device=device)
+                if bool(np.all(np.isfinite(w_act_np))):
+                    w_act_t._calibqd_finite = True  # type: ignore[attr-defined]
+                w_next_raw, w_rew, w_term, w_trunc, _ = env.step(w_act_np)
+                w_next_np = flatten_observation(w_next_raw)
+                w_done = bool(w_term or w_trunc)
+                w_next_t: Tensor | None = None
+                if has_observe or not w_done:
+                    w_next_t = torch.as_tensor(w_next_np, dtype=torch.float32, device=device)
+                    if bool(np.all(np.isfinite(w_next_np))):
+                        w_next_t._calibqd_finite = True  # type: ignore[attr-defined]
+                if has_observe:
+                    assert w_next_t is not None
+                    agent.observe_transition(w_obs_t, w_act_t, float(w_rew), w_next_t)
+                if w_done:
+                    break
+                assert w_next_t is not None
+                w_obs_t = w_next_t
+            if is_cuda:
+                torch.cuda.synchronize(device)
         for ep_idx in range(num_episodes):
             ep_seed = seed + ep_idx
             torch.manual_seed(ep_seed)
@@ -1262,7 +1349,13 @@ def _evaluate_agent_with_crash_metrics(
                         next_obs_tensor._calibqd_finite = True  # type: ignore[attr-defined]
                 if has_observe:
                     assert next_obs_tensor is not None
+                    if is_cuda:
+                        torch.cuda.synchronize(device)
+                    t_obs0 = time.perf_counter()
                     agent.observe_transition(obs_tensor, action_tensor, reward_f, next_obs_tensor)
+                    if is_cuda:
+                        torch.cuda.synchronize(device)
+                    total_observe_ms += (time.perf_counter() - t_obs0) * 1000.0
 
                 ep_return += reward_f
                 ep_disc_return += discount * reward_f
@@ -1312,13 +1405,17 @@ def _evaluate_agent_with_crash_metrics(
     n_term = sum(1 for f in terminated_flags if f)
     n_sw = sum(1 for f in switched_flags if f)
     n_sw_crash = sum(1 for f in switched_crash_flags if f)
+    mean_act_ms = float(total_act_ms / denom)
+    mean_observe_ms = float(total_observe_ms / denom)
     return {
         "perturbation": perturbation.name,
         "episode_returns": [float(v) for v in episode_returns],
         "mean_return": float(np.mean(returns_arr)),
-        "std_return": float(np.std(returns_arr, ddof=0)),
+        "std_return": float(np.std(returns_arr, ddof=1)) if returns_arr.size > 1 else 0.0,
         "mean_discounted_return": float(np.mean(disc_arr)),
-        "mean_step_ms": float(total_act_ms / denom),
+        "mean_step_ms": mean_act_ms + mean_observe_ms,
+        "mean_act_ms": mean_act_ms,
+        "mean_observe_ms": mean_observe_ms,
         "mode_counts": mode_counts,
         "s2_rate": float(s2_steps / denom),
         "niche_switch_rate": float(niche_switch_steps / denom),
@@ -1927,6 +2024,8 @@ def run_ablation_1_1(
                 device,
                 ctx.descriptor_fn,
                 sources=sources,
+                val_episodes=ctx.wm_val_eps,
+                use_mc_targets_for_horizon=True,
             )
 
             val_slices_w = sample_calibration_slices(
@@ -2636,6 +2735,8 @@ def run_ablation_1_3(
                         device,
                         ctx.descriptor_fn,
                         sources=("value", "state_delta", "max", "rms"),
+                        val_episodes=ctx.wm_val_eps,
+                        use_mc_targets_for_horizon=True,
                     )
                 cal_rms = cals_mode["rms"]
                 val_eval = evaluate_uncertainty_ranking(

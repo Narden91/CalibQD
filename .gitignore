@@ -64,7 +64,16 @@ Desktop.ini
 tmp/
 *.tmp
 *.log
+MUJOCO_LOG.TXT
 lean/
 
+# LaTeX build artifacts (keep tracked main.bbl and main.pdf)
+manuscript/*.aux
+manuscript/*.blg
+manuscript/*.log
+manuscript/*.out
+manuscript/*.spl
+manuscript/*.toc
+
 # graft's local graph cache — regenerable, not committed (run `graft build`).
-/graft/
+**/graft/

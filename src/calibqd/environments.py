@@ -218,7 +218,13 @@ def _sync_mujoco_constants(model: Any, data: Any | None) -> None:
 def _capture_mujoco_constants(
     env: Any,
     perturbation: DynamicsPerturbation,
-) -> tuple[NDArray[np.float64] | None, NDArray[np.float64] | None, NDArray[np.float64] | None]:
+) -> tuple[
+    NDArray[np.float64] | None,
+    NDArray[np.float64] | None,
+    NDArray[np.float64] | None,
+    NDArray[np.float64] | None,
+    NDArray[np.float64] | None,
+]:
     model, _ = _locate_mujoco_handles(env)
     if model is None:
         if perturbation.mass_scale != 1.0 or perturbation.friction_scale != 1.0:
@@ -226,14 +232,32 @@ def _capture_mujoco_constants(
                 f"Cannot apply mass/friction perturbation {perturbation.name!r}: "
                 "environment exposes no MuJoCo model."
             )
-        return None, None, None
+        return None, None, None, None, None
 
     orig_mass = np.array(model.body_mass, copy=True)
     orig_friction = np.array(model.geom_friction, copy=True)
     orig_inertia = (
         np.array(model.body_inertia, copy=True) if hasattr(model, "body_inertia") else None
     )
-    return orig_mass, orig_friction, orig_inertia
+    orig_gainprm = (
+        np.array(model.actuator_gainprm, copy=True) if hasattr(model, "actuator_gainprm") else None
+    )
+    orig_biasprm = (
+        np.array(model.actuator_biasprm, copy=True) if hasattr(model, "actuator_biasprm") else None
+    )
+    return orig_mass, orig_friction, orig_inertia, orig_gainprm, orig_biasprm
+
+
+def _servo_actuator_mask(env: Any, action_dim: int) -> NDArray[np.bool_] | None:
+    """Return boolean mask of MuJoCo affine position-servo actuators (biastype == 1), if any."""
+    model, _ = _locate_mujoco_handles(env)
+    if model is None or not hasattr(model, "actuator_biastype"):
+        return None
+    biastype = np.asarray(model.actuator_biastype)
+    if biastype.ndim != 1 or biastype.shape[0] != action_dim:
+        return None
+    mask = biastype == 1
+    return mask if bool(np.any(mask)) else None
 
 
 def _apply_perturbation_from_orig(
@@ -242,8 +266,15 @@ def _apply_perturbation_from_orig(
     orig_mass: NDArray[np.float64] | None,
     orig_friction: NDArray[np.float64] | None,
     orig_inertia: NDArray[np.float64] | None,
+    orig_gainprm: NDArray[np.float64] | None = None,
+    orig_biasprm: NDArray[np.float64] | None = None,
+    servo_mask: NDArray[np.bool_] | None = None,
+    actuator_gain: float | NDArray[np.float32] = 1.0,
 ) -> bool:
-    if perturbation.mass_scale == 1.0 and perturbation.friction_scale == 1.0:
+    has_servo_scale = servo_mask is not None and not (
+        isinstance(actuator_gain, float) and actuator_gain == 1.0
+    )
+    if perturbation.mass_scale == 1.0 and perturbation.friction_scale == 1.0 and not has_servo_scale:
         return False
     model, data = _locate_mujoco_handles(env)
     if model is None:
@@ -251,15 +282,29 @@ def _apply_perturbation_from_orig(
             f"Cannot apply mass/friction perturbation {perturbation.name!r}: "
             "environment exposes no MuJoCo model."
         )
+    modified = False
     if perturbation.mass_scale != 1.0 and orig_mass is not None:
         model.body_mass[:] = orig_mass * perturbation.mass_scale
         if orig_inertia is not None and hasattr(model, "body_inertia"):
             # Uniform-density scaling keeps rotational inertia physically consistent with mass.
             model.body_inertia[:] = orig_inertia * perturbation.mass_scale
         _sync_mujoco_constants(model, data)
+        modified = True
     if perturbation.friction_scale != 1.0 and orig_friction is not None:
         model.geom_friction[:] = orig_friction * perturbation.friction_scale
-    return True
+        modified = True
+    if has_servo_scale and servo_mask is not None and orig_gainprm is not None and orig_biasprm is not None:
+        # Scale affine position-servo stiffness kp (gainprm[:, 0] and biasprm[:, 1]) jointly so
+        # rest-angle equilibrium q_target = ctrl stays intact while grip/servo stiffness drops.
+        gain_vec = (
+            np.full(servo_mask.shape[0], float(actuator_gain), dtype=np.float64)
+            if isinstance(actuator_gain, float)
+            else np.asarray(actuator_gain, dtype=np.float64)
+        )
+        model.actuator_gainprm[servo_mask, 0] = orig_gainprm[servo_mask, 0] * gain_vec[servo_mask]
+        model.actuator_biasprm[servo_mask, 1] = orig_biasprm[servo_mask, 1] * gain_vec[servo_mask]
+        modified = True
+    return modified
 
 
 def _restore_nominal_from_orig(
@@ -268,6 +313,8 @@ def _restore_nominal_from_orig(
     orig_mass: NDArray[np.float64] | None,
     orig_friction: NDArray[np.float64] | None,
     orig_inertia: NDArray[np.float64] | None,
+    orig_gainprm: NDArray[np.float64] | None = None,
+    orig_biasprm: NDArray[np.float64] | None = None,
 ) -> None:
     model, data = _locate_mujoco_handles(env)
     if model is None:
@@ -279,6 +326,10 @@ def _restore_nominal_from_orig(
         model.body_inertia[:] = orig_inertia
     if orig_friction is not None:
         model.geom_friction[:] = orig_friction
+    if orig_gainprm is not None and hasattr(model, "actuator_gainprm"):
+        model.actuator_gainprm[:] = orig_gainprm
+    if orig_biasprm is not None and hasattr(model, "actuator_biasprm"):
+        model.actuator_biasprm[:] = orig_biasprm
     if mass_changed:
         _sync_mujoco_constants(model, data)
 
@@ -288,8 +339,31 @@ def apply_mujoco_perturbation(
     perturbation: DynamicsPerturbation,
 ) -> tuple[NDArray[np.float64] | None, NDArray[np.float64] | None, NDArray[np.float64] | None]:
     """Scale MuJoCo mass, uniform-density inertia, and friction in place; return originals."""
-    orig_mass, orig_friction, orig_inertia = _capture_mujoco_constants(env, perturbation)
-    _apply_perturbation_from_orig(env, perturbation, orig_mass, orig_friction, orig_inertia)
+    orig_mass, orig_friction, orig_inertia, orig_gainprm, orig_biasprm = _capture_mujoco_constants(
+        env, perturbation
+    )
+    action_shape = getattr(getattr(env, "action_space", None), "shape", None)
+    servo_mask = (
+        _servo_actuator_mask(env, int(action_shape[0]))
+        if action_shape is not None and len(action_shape) == 1
+        else None
+    )
+    act_gain: float | NDArray[np.float32] = (
+        np.asarray(perturbation.actuator_gain, dtype=np.float32)
+        if isinstance(perturbation.actuator_gain, tuple)
+        else float(perturbation.actuator_gain)
+    )
+    _apply_perturbation_from_orig(
+        env,
+        perturbation,
+        orig_mass,
+        orig_friction,
+        orig_inertia,
+        orig_gainprm=orig_gainprm,
+        orig_biasprm=orig_biasprm,
+        servo_mask=servo_mask,
+        actuator_gain=act_gain,
+    )
     return orig_mass, orig_friction, orig_inertia
 
 
@@ -319,8 +393,18 @@ class PerturbedMuJoCoWrapper:
         else:
             self._actuator_gain = float(perturbation.actuator_gain)
 
-        self._orig_mass, self._orig_friction, self._orig_inertia = _capture_mujoco_constants(
-            env, perturbation
+        (
+            self._orig_mass,
+            self._orig_friction,
+            self._orig_inertia,
+            self._orig_gainprm,
+            self._orig_biasprm,
+        ) = _capture_mujoco_constants(env, perturbation)
+        action_shape = getattr(self.action_space, "shape", None)
+        self._servo_mask = (
+            _servo_actuator_mask(env, int(action_shape[0]))
+            if action_shape is not None and len(action_shape) == 1
+            else None
         )
         self._act_low = getattr(self.action_space, "low", None)
         self._act_high = getattr(self.action_space, "high", None)
@@ -328,6 +412,22 @@ class PerturbedMuJoCoWrapper:
         self._has_actuator_gain = not (
             isinstance(self._actuator_gain, float) and self._actuator_gain == 1.0
         )
+        # Position-servo actuators scale stiffness kp via gainprm/biasprm; only non-servo
+        # torque actuators scale the command vector arr directly.
+        if not self._has_actuator_gain or self._servo_mask is None:
+            self._action_scale_arr: float | NDArray[np.float32] | None = (
+                self._actuator_gain if self._has_actuator_gain else None
+            )
+        elif bool(np.all(self._servo_mask)):
+            self._action_scale_arr = None
+        else:
+            vec = (
+                np.full(self._servo_mask.shape[0], float(self._actuator_gain), dtype=np.float32)
+                if isinstance(self._actuator_gain, float)
+                else self._actuator_gain.copy()
+            )
+            vec[self._servo_mask] = 1.0
+            self._action_scale_arr = vec
         self._step_count: int = 0
         self._fault_active: bool = perturbation.fault_onset_step == 0
         self._physics_modified: bool = False
@@ -338,6 +438,10 @@ class PerturbedMuJoCoWrapper:
                 self._orig_mass,
                 self._orig_friction,
                 self._orig_inertia,
+                orig_gainprm=self._orig_gainprm,
+                orig_biasprm=self._orig_biasprm,
+                servo_mask=self._servo_mask,
+                actuator_gain=self._actuator_gain,
             )
         self._closed = False
 
@@ -361,6 +465,10 @@ class PerturbedMuJoCoWrapper:
                     self._orig_mass,
                     self._orig_friction,
                     self._orig_inertia,
+                    orig_gainprm=self._orig_gainprm,
+                    orig_biasprm=self._orig_biasprm,
+                    servo_mask=self._servo_mask,
+                    actuator_gain=self._actuator_gain,
                 )
         else:
             if self._physics_modified:
@@ -370,6 +478,8 @@ class PerturbedMuJoCoWrapper:
                     self._orig_mass,
                     self._orig_friction,
                     self._orig_inertia,
+                    orig_gainprm=self._orig_gainprm,
+                    orig_biasprm=self._orig_biasprm,
                 )
                 self._physics_modified = False
             self._step_count = 0
@@ -386,6 +496,10 @@ class PerturbedMuJoCoWrapper:
                 self._orig_mass,
                 self._orig_friction,
                 self._orig_inertia,
+                orig_gainprm=self._orig_gainprm,
+                orig_biasprm=self._orig_biasprm,
+                servo_mask=self._servo_mask,
+                actuator_gain=self._actuator_gain,
             )
             self._fault_active = True
 
@@ -395,8 +509,8 @@ class PerturbedMuJoCoWrapper:
         if low is not None and high is not None:
             # Clip before actuator_gain so policies cannot bypass actuator degradation via saturation.
             arr = np.clip(arr, low, high)
-        if self._fault_active and self._has_actuator_gain:
-            arr = arr * self._actuator_gain
+        if self._fault_active and self._action_scale_arr is not None:
+            arr = arr * self._action_scale_arr
             if low is not None and high is not None:
                 arr = np.clip(arr, low, high)
         space_dtype = self._act_dtype
@@ -415,6 +529,8 @@ class PerturbedMuJoCoWrapper:
                     self._orig_mass,
                     self._orig_friction,
                     self._orig_inertia,
+                    orig_gainprm=self._orig_gainprm,
+                    orig_biasprm=self._orig_biasprm,
                 )
                 self._physics_modified = False
             self._step_count = 0
@@ -479,6 +595,10 @@ class RolloutSummary:
     mean_discounted_return: float = 0.0
     initial_states: tuple[NDArray[np.float32], ...] = ()
     adapted_rate: float = 0.0
+    mean_act_ms: float = 0.0
+    mean_observe_ms: float = 0.0
+    post_fault_episode_returns: tuple[float, ...] = ()
+    mean_post_fault_return: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize rollout metrics for JSON output, omitting raw initial_states arrays."""
@@ -510,23 +630,29 @@ def evaluate_agent_in_env(
     gamma: float = 0.99,
     env_kwargs: Mapping[str, Any] | None = None,
     env: Any | None = None,
+    warmup_steps: int = 0,
 ) -> RolloutSummary:
-    """Run real perturbed MuJoCo rollouts and collect return, discounted return, latency, and routing stats."""
+    """Run real perturbed MuJoCo rollouts and collect return, discounted return, end-to-end latency, and routing stats."""
     if num_episodes < 1:
         raise ValueError(f"num_episodes must be >= 1; got {num_episodes}.")
     if max_steps < 1:
         raise ValueError(f"max_steps must be >= 1; got {max_steps}.")
     if not 0.0 < gamma <= 1.0:
         raise ValueError(f"gamma must lie in (0, 1]; got {gamma}.")
+    if warmup_steps < 0:
+        raise ValueError(f"warmup_steps must be >= 0; got {warmup_steps}.")
 
     owns_env = env is None
     active_env = make_perturbed_env(env_id, perturbation, env_kwargs=env_kwargs) if owns_env else env
     episode_returns: list[float] = []
     discounted_returns: list[float] = []
+    post_fault_returns: list[float] = []
     initial_states: list[NDArray[np.float32]] = []
+    fault_onset = int(perturbation.fault_onset_step)
     mode_counts: dict[str, int] = {}
     total_steps = 0
     total_act_ms = 0.0
+    total_observe_ms = 0.0
     s2_steps = 0
     s2_adapted_steps = 0
     niche_switch_steps = 0
@@ -534,6 +660,44 @@ def evaluate_agent_in_env(
     is_cuda = device.type == "cuda"
 
     try:
+        if warmup_steps > 0:
+            warm_seed = seed + 99_999
+            torch.manual_seed(warm_seed)
+            if is_cuda:
+                torch.cuda.manual_seed_all(warm_seed)
+            w_obs_raw, _ = active_env.reset(seed=warm_seed)
+            w_obs_np = flatten_observation(w_obs_raw)
+            agent.reset_episode()
+            w_obs_t = torch.as_tensor(w_obs_np, dtype=torch.float32, device=device)
+            if bool(np.all(np.isfinite(w_obs_np))):
+                w_obs_t._calibqd_finite = True  # type: ignore[attr-defined]
+            for _ in range(min(warmup_steps, max_steps)):
+                w_act_out, _ = agent.act(w_obs_t)
+                if isinstance(w_act_out, Tensor):
+                    w_act_t = w_act_out.detach().to(device=device, dtype=torch.float32).reshape(-1)
+                    w_act_np = w_act_t.cpu().numpy()
+                else:
+                    w_act_np = np.asarray(w_act_out, dtype=np.float32).reshape(-1)
+                    w_act_t = torch.as_tensor(w_act_np, dtype=torch.float32, device=device)
+                if bool(np.all(np.isfinite(w_act_np))):
+                    w_act_t._calibqd_finite = True  # type: ignore[attr-defined]
+                w_next_raw, w_rew, w_term, w_trunc, _ = active_env.step(w_act_np)
+                w_next_np = flatten_observation(w_next_raw)
+                w_done = bool(w_term or w_trunc)
+                w_next_t: Tensor | None = None
+                if has_observe or not w_done:
+                    w_next_t = torch.as_tensor(w_next_np, dtype=torch.float32, device=device)
+                    if bool(np.all(np.isfinite(w_next_np))):
+                        w_next_t._calibqd_finite = True  # type: ignore[attr-defined]
+                if has_observe:
+                    assert w_next_t is not None
+                    agent.observe_transition(w_obs_t, w_act_t, float(w_rew), w_next_t)
+                if w_done:
+                    break
+                assert w_next_t is not None
+                w_obs_t = w_next_t
+            if is_cuda:
+                torch.cuda.synchronize(device)
         for ep_idx in range(num_episodes):
             ep_seed = seed + ep_idx
             # Re-seed per episode so stochastic planners (e.g. MPPI) share paired RNG across agents.
@@ -547,12 +711,13 @@ def evaluate_agent_in_env(
             agent.reset_episode()
             ep_return = 0.0
             ep_disc_return = 0.0
+            ep_post_fault = 0.0
             discount = 1.0
             obs_tensor = torch.as_tensor(obs_np, dtype=torch.float32, device=device)
             if bool(np.all(np.isfinite(obs_np))):
                 obs_tensor._calibqd_finite = True  # type: ignore[attr-defined]
 
-            for _ in range(max_steps):
+            for step_idx in range(max_steps):
                 if is_cuda:
                     torch.cuda.synchronize(device)
                 t0 = time.perf_counter()
@@ -583,10 +748,18 @@ def evaluate_agent_in_env(
 
                 if has_observe:
                     assert next_obs_tensor is not None
+                    if is_cuda:
+                        torch.cuda.synchronize(device)
+                    t_obs0 = time.perf_counter()
                     agent.observe_transition(obs_tensor, action_tensor, reward_f, next_obs_tensor)
+                    if is_cuda:
+                        torch.cuda.synchronize(device)
+                    total_observe_ms += (time.perf_counter() - t_obs0) * 1000.0
 
                 ep_return += reward_f
                 ep_disc_return += discount * reward_f
+                if step_idx >= fault_onset:
+                    ep_post_fault += reward_f
                 discount *= gamma
                 total_steps += 1
                 mode = _extract_mode(info)
@@ -606,6 +779,8 @@ def evaluate_agent_in_env(
 
             episode_returns.append(ep_return)
             discounted_returns.append(ep_disc_return)
+            if fault_onset > 0:
+                post_fault_returns.append(ep_post_fault)
     finally:
         if owns_env:
             active_env.close()
@@ -613,12 +788,14 @@ def evaluate_agent_in_env(
     returns_arr = np.asarray(episode_returns, dtype=np.float64)
     disc_arr = np.asarray(discounted_returns, dtype=np.float64)
     denom = float(max(total_steps, 1))
+    mean_act_ms = total_act_ms / denom
+    mean_observe_ms = total_observe_ms / denom
     return RolloutSummary(
         perturbation=perturbation.name,
         episode_returns=tuple(float(v) for v in episode_returns),
         mean_return=float(np.mean(returns_arr)),
-        std_return=float(np.std(returns_arr, ddof=0)),
-        mean_step_ms=total_act_ms / denom,
+        std_return=float(np.std(returns_arr, ddof=1)) if returns_arr.size > 1 else 0.0,
+        mean_step_ms=mean_act_ms + mean_observe_ms,
         mode_counts=mode_counts,
         s2_rate=s2_steps / denom,
         niche_switch_rate=niche_switch_steps / denom,
@@ -626,4 +803,12 @@ def evaluate_agent_in_env(
         mean_discounted_return=float(np.mean(disc_arr)),
         initial_states=tuple(initial_states),
         adapted_rate=(s2_adapted_steps / float(s2_steps)) if s2_steps > 0 else 0.0,
+        mean_act_ms=mean_act_ms,
+        mean_observe_ms=mean_observe_ms,
+        post_fault_episode_returns=tuple(float(v) for v in post_fault_returns),
+        mean_post_fault_return=(
+            float(np.mean(np.asarray(post_fault_returns, dtype=np.float64)))
+            if post_fault_returns
+            else None
+        ),
     )

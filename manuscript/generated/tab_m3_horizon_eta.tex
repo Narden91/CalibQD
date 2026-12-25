@@ -1,0 +1,31 @@
+\begin{table}[!htbp]
+\centering
+\caption{Extended ablations on development seeds. Panel~A compares horizon-matched against all-latent spread across six seeds ($0$--$5$) on \texttt{Walker2d-v5} and \texttt{Hopper-v5} (exact $2^{6}$ paired sign-flip $p$-value on shifted return). Panel~B sweeps the stale terminal-value weight $\eta$ on severe faults (\texttt{actuator\_0.7x}, \texttt{mass\_1.5x}, \texttt{friction\_0.5x}) alongside matched BC and Direct Takeover references.}
+\label{tab:m3-horizon-eta}
+\footnotesize
+\renewcommand{\arraystretch}{0.96}
+\resizebox{\textwidth}{!}{%
+\setlength{\tabcolsep}{3.0pt}
+\begin{tabular}{@{}llcccc@{}}
+\toprule
+\multicolumn{6}{l}{\textbf{Panel A: Six-seed ($0$--$5$) horizon-matched vs.\ all-latent spread ablation}} \\
+Environment & Variant & $w{=}5$ Test $\rho$ & Shifted Return & Elites & Exact $2^{6}$ $p$ \\
+\midrule
+\texttt{Walker2d-v5} & Horizon-matched ($w{=}5$ state, $H{=}25$ lat.) & 0.326$\pm$0.054 & 397.2$\pm$150.2 & 65.7 & $p{=}0.5312$ \\
+\texttt{Walker2d-v5} & All-latent baseline & 0.254$\pm$0.083 & 373.1$\pm$95.4 & 65.7 & --- \\
+\texttt{Hopper-v5} & Horizon-matched ($w{=}5$ state, $H{=}25$ lat.) & 0.465$\pm$0.032 & 343.8$\pm$35.6 & 62.8 & $p{=}0.6562$ \\
+\texttt{Hopper-v5} & All-latent baseline & 0.447$\pm$0.035 & 328.8$\pm$78.2 & 62.8 & --- \\
+\midrule
+\multicolumn{6}{l}{\textbf{Panel B: Lemma~1 terminal-value weight $\eta$ sweep on severe faults (dev seeds $0$--$2$)}} \\
+Category & Controller / Setting & Walker2d & Hopper & HalfCheetah & Pen \\
+\midrule
+Reference & Nominal BC & 355.8 & 406.5 & 226.1 & 3,192.0 \\
+Reference & Direct Takeover & 271.4 & 356.0 & 266.0 & 3,069.8 \\
+CalibQD & $\eta=0.00$ (\Cref{eq:horizon-norm}) & 240.4 & 316.8 & 336.8 & 3,021.7 \\
+CalibQD & $\eta=0.25$ & 231.8 & 334.1 & 327.4 & 3,074.5 \\
+CalibQD & $\eta=0.50$ & 227.4 & 312.1 & 350.4 & 3,290.6 \\
+CalibQD & $\eta=1.00$ & 257.3 & 305.9 & 316.8 & 3,333.0 \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}

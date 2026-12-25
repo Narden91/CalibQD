@@ -700,10 +700,12 @@ def _eval_nom_r_slots(
     a_buf: Tensor,
     slots: list[int],
 ) -> list[float]:
-    """Compute exact B=1 nominal reward predictions for pending ring-buffer slots."""
+    """Compute exact nominal reward predictions for pending ring-buffer slots in one batched pass."""
+    if not slots:
+        return []
     wm_device, wm_dtype = _world_model_device_dtype(world_model)
     k = world_model.config.ensemble_size
-    if _can_use_cuda_graph(wm_device, wm_dtype, world_model):
+    if len(slots) == 1 and _can_use_cuda_graph(wm_device, wm_dtype, world_model):
         cache = _get_wm_graph_cache(world_model)
         key = ("obs_nom_r", _module_graph_version(world_model), wm_device, wm_dtype)
         runner = cache.get(key)
@@ -721,28 +723,19 @@ def _eval_nom_r_slots(
             runner = (graph, buf_s, buf_a, buf_r)
             cache[key] = runner
         graph, buf_s, buf_a, buf_r = runner
-        n_slots = len(slots)
-        if n_slots == 1:
-            idx = slots[0]
-            buf_s[0].copy_(s_buf[idx])
-            buf_a[0].copy_(a_buf[idx])
-            graph.replay()
-            return [float(buf_r.item())]
-        out_vec = torch.empty((n_slots,), device=wm_device, dtype=wm_dtype)
-        for out_i, idx in enumerate(slots):
-            buf_s[0].copy_(s_buf[idx])
-            buf_a[0].copy_(a_buf[idx])
-            graph.replay()
-            out_vec[out_i].copy_(buf_r)
-        return [float(v) for v in out_vec.cpu().tolist()]
+        idx = slots[0]
+        buf_s[0].copy_(s_buf[idx])
+        buf_a[0].copy_(a_buf[idx])
+        graph.replay()
+        return [float(buf_r.item())]
 
-    results: list[float] = []
-    for idx in slots:
-        s_i = s_buf[idx].to(device=wm_device, dtype=wm_dtype).unsqueeze(0)
-        a_i = a_buf[idx].to(device=wm_device, dtype=wm_dtype).view(1, 1, -1).expand(k, -1, -1)
-        z_k = world_model.encode_k(s_i, detach=True)
-        results.append(float(world_model.predict_rewards_k(z_k, a_i).mean().item()))
-    return results
+    idx_t = torch.as_tensor(slots, device=s_buf.device, dtype=torch.long)
+    s_batch = s_buf.index_select(0, idx_t).to(device=wm_device, dtype=wm_dtype)
+    a_batch = a_buf.index_select(0, idx_t).to(device=wm_device, dtype=wm_dtype)
+    z_k = world_model.encode_k(s_batch, detach=True)
+    a_k = a_batch.unsqueeze(0).expand(k, -1, -1)
+    r_mean = world_model.predict_rewards_k(z_k, a_k).mean(dim=0)
+    return [float(v) for v in r_mean.cpu().tolist()]
 
 
 @torch.no_grad()
@@ -771,33 +764,41 @@ def _observe_dyn_step_fast(
             buf_res = torch.zeros((world_model.state_dim,), device=wm_device, dtype=wm_dtype)
             buf_nom = torch.zeros((world_model.state_dim,), device=wm_device, dtype=wm_dtype)
             buf_meta = torch.zeros((2,), device=wm_device, dtype=wm_dtype)
+            host_meta = torch.empty((2,), dtype=wm_dtype, pin_memory=True)
 
             def _body() -> None:
                 nom_d = _predict_mean_delta(anchor, buf_s, buf_a).squeeze(0)
                 res_d = (buf_ns.squeeze(0) - buf_s.squeeze(0)) - nom_d
                 rmse = ((res_d / anchor.delta_std) ** 2).mean().sqrt()
-                ok = (torch.isfinite(res_d).all() & torch.isfinite(nom_d).all()).to(dtype=wm_dtype)
+                ok = (
+                    torch.isfinite(buf_s).all()
+                    & torch.isfinite(buf_a).all()
+                    & torch.isfinite(buf_ns).all()
+                    & torch.isfinite(res_d).all()
+                    & torch.isfinite(nom_d).all()
+                ).to(dtype=wm_dtype)
                 buf_res.copy_(res_d)
                 buf_nom.copy_(nom_d)
                 buf_meta[0].copy_(rmse)
                 buf_meta[1].copy_(ok)
 
             graph = _capture_cuda_graph(wm_device, _body)
-            runner = (graph, buf_s, buf_a, buf_ns, buf_res, buf_nom, buf_meta)
+            runner = (graph, buf_s, buf_a, buf_ns, buf_res, buf_nom, buf_meta, host_meta)
             cache[key] = runner
 
-        graph, buf_s, buf_a, buf_ns, buf_res, buf_nom, buf_meta = runner
+        graph, buf_s, buf_a, buf_ns, buf_res, buf_nom, buf_meta, host_meta = runner
         buf_s[0].copy_(s)
         buf_a[0].copy_(a)
         buf_ns[0].copy_(ns)
         graph.replay()
-        step_rmse_f, ok_f = buf_meta.cpu().tolist()
-        return buf_res, buf_nom, float(step_rmse_f), bool(ok_f >= 0.5)
+        host_meta.copy_(buf_meta, non_blocking=False)
+        return buf_res, buf_nom, float(host_meta[0].item()), bool(float(host_meta[1].item()) >= 0.5)
 
     residual, nom_delta = compute_state_delta_residual_and_nominal(world_model, s, a, ns)
     delta_std = anchor.delta_std.to(device=residual.device, dtype=residual.dtype)
     step_rmse_f = float(((residual / delta_std) ** 2).mean().sqrt().item())
-    ok = math.isfinite(step_rmse_f) and bool(torch.isfinite(nom_delta).all().item())
+    in_ok = bool((torch.isfinite(s).all() & torch.isfinite(a).all() & torch.isfinite(ns).all()).item())
+    ok = in_ok and math.isfinite(step_rmse_f) and bool(torch.isfinite(nom_delta).all().item())
     return residual, nom_delta, step_rmse_f, ok
 
 
@@ -1031,7 +1032,7 @@ def _get_score_mppi_graph_runner(
     buf_prior = torch.zeros((horizon, world_model.action_dim), device=wm_device, dtype=wm_dtype)
     buf_g = torch.ones((world_model.state_dim,), device=wm_device, dtype=wm_dtype)
     buf_b = torch.zeros((world_model.state_dim,), device=wm_device, dtype=wm_dtype)
-    buf_scalars = torch.zeros((4,), device=wm_device, dtype=wm_dtype)  # [pw, beta, rew_off, lam_v]
+    buf_scalars = torch.zeros((3,), device=wm_device, dtype=wm_dtype)  # [pw, beta, lam_v]
     buf_scores = torch.zeros((samples,), device=wm_device, dtype=wm_dtype)
     const_ones_g = torch.ones((world_model.state_dim,), device=wm_device, dtype=wm_dtype)
     const_zeros_b = torch.zeros((world_model.state_dim,), device=wm_device, dtype=wm_dtype)
@@ -1039,8 +1040,7 @@ def _get_score_mppi_graph_runner(
 
     buf_pw = buf_scalars[0]
     buf_beta = buf_scalars[1]
-    buf_rew_off = buf_scalars[2]
-    buf_lam_v = buf_scalars[3]
+    buf_lam_v = buf_scalars[2]
 
     def _body() -> None:
         cur_s_k = buf_s.view(1, 1, -1).expand(k, samples, -1)
@@ -1050,7 +1050,7 @@ def _get_score_mppi_graph_runner(
             act_t = buf_actions[:, step, :]
             act_k = act_t.unsqueeze(0).expand(k, -1, -1)
             z_k = world_model.encode(cur_s_k, detach=True)
-            step_r = world_model.predict_rewards_k(z_k, act_k) + buf_rew_off
+            step_r = world_model.predict_rewards_k(z_k, act_k)
             head_returns = step_r if step == 0 else (head_returns + factor * step_r)  # type: ignore[operator]
             deltas_k = anchor.predict_deltas_per_head(cur_s_k, act_k)
             cur_s_k = cur_s_k + (buf_g * deltas_k + buf_b)
@@ -1110,8 +1110,8 @@ def _get_mppi_step_graph_runner(
     buf_prior = torch.zeros((horizon, world_model.action_dim), device=wm_device, dtype=wm_dtype)
     buf_g = torch.ones((world_model.state_dim,), device=wm_device, dtype=wm_dtype)
     buf_b = torch.zeros((world_model.state_dim,), device=wm_device, dtype=wm_dtype)
-    # [scale, pw, beta, rew_off, lam_v, mppi_temp, min_std, max_std]
-    buf_scalars = torch.tensor([1.0, 0.0, 1.0, 0.0, 1.0, 0.5, 0.05, 1.0], device=wm_device, dtype=wm_dtype)
+    # [scale, pw, beta, lam_v, mppi_temp, min_std, max_std]
+    buf_scalars = torch.tensor([1.0, 0.0, 1.0, 1.0, 0.5, 0.05, 1.0], device=wm_device, dtype=wm_dtype)
     const_neg_inf = torch.full((samples,), -1e9, device=wm_device, dtype=wm_dtype)
     const_one = torch.ones((), device=wm_device, dtype=wm_dtype)
     const_ones_g = torch.ones((world_model.state_dim,), device=wm_device, dtype=wm_dtype)
@@ -1121,11 +1121,10 @@ def _get_mppi_step_graph_runner(
     buf_scale = buf_scalars[0]
     buf_pw = buf_scalars[1]
     buf_beta = buf_scalars[2]
-    buf_rew_off = buf_scalars[3]
-    buf_lam_v = buf_scalars[4]
-    buf_mppi_temp = buf_scalars[5]
-    buf_min_std = buf_scalars[6]
-    buf_max_std = buf_scalars[7]
+    buf_lam_v = buf_scalars[3]
+    buf_mppi_temp = buf_scalars[4]
+    buf_min_std = buf_scalars[5]
+    buf_max_std = buf_scalars[6]
 
     def _body() -> None:
         actions = torch.clamp(buf_mean.unsqueeze(0) + buf_std.unsqueeze(0) * buf_noise, -buf_scale, buf_scale)
@@ -1136,7 +1135,7 @@ def _get_mppi_step_graph_runner(
             act_t = actions[:, step, :]
             act_k = act_t.unsqueeze(0).expand(k, -1, -1)
             z_k = world_model.encode(cur_s_k, detach=True)
-            step_r = world_model.predict_rewards_k(z_k, act_k) + buf_rew_off
+            step_r = world_model.predict_rewards_k(z_k, act_k)
             head_returns = step_r if step == 0 else (head_returns + factor * step_r)  # type: ignore[operator]
             deltas_k = anchor.predict_deltas_per_head(cur_s_k, act_k)
             cur_s_k = cur_s_k + (buf_g * deltas_k + buf_b)
@@ -1226,11 +1225,7 @@ def score_mppi_batch(
     beta = config.mppi_beta_uncertainty if beta_uncertainty is None else float(beta_uncertainty)
     if adapted and residual_adapter is not None and residual_adapter._dirty:
         residual_adapter.fit()
-    reward_offset = (
-        float(residual_adapter.predict_reward_offset())
-        if (adapted and residual_adapter is not None and config.mppi_reward_adapt)
-        else 0.0
-    )
+    # Scalar reward offset delta_r cancels identically in MPPI softmax and std; retain delta_r solely for adapted TD monitoring.
     lambda_v = 1.0
     if adapted and residual_adapter is not None:
         delta_std = (
@@ -1286,7 +1281,7 @@ def score_mppi_batch(
         else:
             buf_g.copy_(const_ones_g)
             buf_b.copy_(const_zeros_b)
-        buf_scalars.copy_(torch.tensor([eff_pw, beta, reward_offset, lambda_v], dtype=wm_dtype))
+        buf_scalars.copy_(torch.tensor([eff_pw, beta, lambda_v], dtype=wm_dtype))
         graph.replay()
         return buf_scores.clone()
 
@@ -1304,7 +1299,7 @@ def score_mppi_batch(
             act_k = act_t.unsqueeze(0).expand(k, -1, -1)
             # Encode each head's own diverging state trajectory so MPPI cannot exploit mean collapse.
             z_k = world_model.encode(cur_s_k, detach=True)
-            step_r = world_model.predict_rewards_k(z_k, act_k) + reward_offset
+            step_r = world_model.predict_rewards_k(z_k, act_k)
             head_returns = step_r if step == 0 else (head_returns + factor * step_r)  # type: ignore[operator]
             deltas_k = anchor.predict_deltas_per_head(cur_s_k, act_k)
             if adapted and residual_adapter is not None:
@@ -1325,15 +1320,11 @@ def score_mppi_batch(
         s.unsqueeze(0).expand(samples, -1), actions_aligned, desc_aligned, gamma=config.gamma
     )
     head_returns = stats.head_returns
-    if adapted and residual_adapter is not None:
-        if reward_offset != 0.0:
-            disc_sum = sum(config.gamma ** t for t in range(horizon))
-            head_returns = head_returns + reward_offset * disc_sum
-        if lambda_v < 1.0:
-            k = world_model.config.ensemble_size
-            desc_k = desc_aligned.unsqueeze(0).expand(k, -1, -1)
-            v_end_k = world_model.predict_values_k(stats.final_latents, desc_k)
-            head_returns = head_returns - (1.0 - lambda_v) * (config.gamma ** horizon) * v_end_k
+    if adapted and residual_adapter is not None and lambda_v < 1.0:
+        k = world_model.config.ensemble_size
+        desc_k = desc_aligned.unsqueeze(0).expand(k, -1, -1)
+        v_end_k = world_model.predict_values_k(stats.final_latents, desc_k)
+        head_returns = head_returns - (1.0 - lambda_v) * (config.gamma ** horizon) * v_end_k
     scores = head_returns.mean(dim=0) - beta * head_returns.std(dim=0, unbiased=False)
     return scores - prior_penalty if prior_penalty is not None else scores
 
@@ -1403,11 +1394,6 @@ def run_mppi_plan_with_mean(
     )
     if use_step_graph:
         beta = config.mppi_beta_uncertainty if beta_uncertainty is None else float(beta_uncertainty)
-        reward_offset = (
-            float(residual_adapter.predict_reward_offset())
-            if (adapted and residual_adapter is not None and config.mppi_reward_adapt)
-            else 0.0
-        )
         lambda_v = 1.0
         if adapted and residual_adapter is not None:
             delta_std = anchor.delta_std if anchor is not None else None
@@ -1450,7 +1436,7 @@ def run_mppi_plan_with_mean(
             buf_b.copy_(const_zeros_b)
         buf_scalars.copy_(
             torch.tensor(
-                [scale, eff_pw, beta, reward_offset, lambda_v, float(config.mppi_temperature), min_std, max_std],
+                [scale, eff_pw, beta, lambda_v, float(config.mppi_temperature), min_std, max_std],
                 dtype=dtype,
             )
         )
@@ -1670,13 +1656,15 @@ def _select_ucb_index_with_scores(
     config: AgentConfig,
     tau_oos: float | None = None,
     exclude_niche: int | None = None,
+    *,
+    update_counts: bool = True,
 ) -> tuple[int, float, NDArray[np.float64]]:
     q_arr = np.asarray(q_values, dtype=np.float64)
     u_arr = np.asarray(uncertainty, dtype=np.float64)
     if exclude_niche is not None and not (0 <= exclude_niche < u_arr.size):
         raise ValueError(f"exclude_niche {exclude_niche} out of range [0, {u_arr.size}).")
-    ucb_counts *= config.ucb_discount
-    raw_scores = _compute_ucb_scores_vector(q_arr, u_arr, ucb_counts, step, config)
+    effective_counts = ucb_counts * config.ucb_discount
+    raw_scores = _compute_ucb_scores_vector(q_arr, u_arr, effective_counts, step, config)
     valid_mask = np.ones(u_arr.size, dtype=bool)
     if exclude_niche is not None and u_arr.size > 1:
         valid_mask[exclude_niche] = False
@@ -1694,7 +1682,9 @@ def _select_ucb_index_with_scores(
     else:
         valid_indices = np.flatnonzero(valid_mask)
         best_idx = int(valid_indices[int(np.argmax(safe_scores[valid_indices]))])
-    ucb_counts[best_idx] += 1.0
+    if update_counts:
+        ucb_counts *= config.ucb_discount
+        ucb_counts[best_idx] += 1.0
     return best_idx, float(np.min(u_arr[valid_mask])), raw_scores
 
 
@@ -1720,6 +1710,291 @@ def select_ucb_index(
     return best_idx, min_u
 
 
+class ShiftDetector:
+    """Online conformal TD + betting CUSUM + dynamics-RMSE shift detector state."""
+
+    def __init__(self, config: AgentConfig) -> None:
+        self.config = config
+        self.window: deque[tuple[Tensor, Tensor, float]] = deque(maxlen=config.online_window)
+        self.dyn_rmse_window: deque[float] = deque(maxlen=config.online_window)
+        self.steps_since_check: int = 0
+        self.violation_streak: int = 0
+        self.in_alert: bool = False
+        self.post_switch_clean_windows: int = 0
+        self.adapted_clean_windows: int = 0
+        self.cusum_score: float = 0.0
+        self.fast_surprise_streak: int = 0
+        self.tier3_stabilize_used: bool = False
+
+    def reset(self) -> None:
+        self.window.clear()
+        self.dyn_rmse_window.clear()
+        self.steps_since_check = 0
+        self.violation_streak = 0
+        self.in_alert = False
+        self.post_switch_clean_windows = 0
+        self.adapted_clean_windows = 0
+        self.cusum_score = 0.0
+        self.fast_surprise_streak = 0
+        self.tier3_stabilize_used = False
+
+    def clear_on_switch(self) -> None:
+        """Reset transient monitoring buffers after an accepted Tier-2 switch or rollback."""
+        self.window.clear()
+        self.dyn_rmse_window.clear()
+        self.steps_since_check = 0
+        self.violation_streak = 0
+        self.in_alert = False
+        self.post_switch_clean_windows = 0
+        self.adapted_clean_windows = 0
+        self.cusum_score = 0.0
+        self.fast_surprise_streak = 0
+        self.tier3_stabilize_used = False
+
+    def record_step(self, s: Tensor, a: Tensor, reward: float) -> None:
+        self.window.append((s, a, reward))
+        self.steps_since_check += 1
+
+    def record_step_rmse(self, step_rmse: float, step_thr: float | None) -> None:
+        self.dyn_rmse_window.append(step_rmse)
+        if step_thr is not None and step_rmse > step_thr:
+            self.fast_surprise_streak += 1
+        else:
+            self.fast_surprise_streak = 0
+
+    def is_fast_surprise(self, step: int, on_nominal: bool) -> bool:
+        if self.config.detector_mode == "conformal_only":
+            return False
+        return (
+            self.fast_surprise_streak >= 2
+            and step >= self.config.residual_min_steps
+            and not self.in_alert
+            and on_nominal
+        )
+
+    def update_cusum(self, p_val: float | None) -> None:
+        if self.config.detector_mode == "rmse_only":
+            return
+        if p_val is not None and math.isfinite(p_val):
+            kappa = self.config.conformal_cusum_kappa
+            drift = self.config.conformal_cusum_drift
+            log_e = math.log(kappa * (max(float(p_val), 0.005) ** (kappa - 1.0)))
+            self.cusum_score = float(
+                min(max(self.cusum_score + log_e - drift, 0.0), self.config.conformal_cusum_max)
+            )
+
+    def evaluate_window_alarm(
+        self,
+        *,
+        on_nominal: bool,
+        td_res: float,
+        thresh: float,
+        mean_dyn_rmse: float | None,
+        stratum_dyn_thr: float | None,
+        stratum_dyn_q50: float | None,
+        stratum_dyn_q80: float | None,
+        step_dyn_thr: float | None,
+        fast_surprise: bool,
+    ) -> tuple[bool, bool, bool, bool]:
+        """Return (confirmed_violation, single_violation, cusum_alert, severe_dyn_violation)."""
+        mode = self.config.detector_mode
+        window_max_dyn = max(self.dyn_rmse_window) if self.dyn_rmse_window else None
+        severe_dyn_violation = bool(
+            mode != "conformal_only"
+            and on_nominal
+            and (
+                (stratum_dyn_thr is not None and mean_dyn_rmse is not None and mean_dyn_rmse > stratum_dyn_thr)
+                or (step_dyn_thr is not None and window_max_dyn is not None and window_max_dyn > step_dyn_thr)
+            )
+        )
+        if mode == "rmse_only":
+            single_violation = severe_dyn_violation
+            cusum_alert = False
+        elif mode == "conformal_only":
+            single_violation = td_res > thresh
+            cusum_alert = self.cusum_score >= self.config.conformal_cusum_threshold
+        elif on_nominal and stratum_dyn_q50 is not None and mean_dyn_rmse is not None:
+            assert stratum_dyn_q80 is not None
+            extreme_td_violation = td_res > 2.5 * thresh
+            single_violation = (
+                ((td_res > thresh) and (mean_dyn_rmse > stratum_dyn_q50))
+                or extreme_td_violation
+                or severe_dyn_violation
+            )
+            cusum_alert = (self.cusum_score >= self.config.conformal_cusum_threshold) and (
+                mean_dyn_rmse > stratum_dyn_q80 or extreme_td_violation
+            )
+        else:
+            single_violation = td_res > thresh
+            cusum_alert = self.cusum_score >= self.config.conformal_cusum_threshold
+
+        if self.in_alert:
+            if (not single_violation) and (self.cusum_score < self.config.conformal_cusum_threshold):
+                self.in_alert = False
+                self.violation_streak = 0
+                self.cusum_score = 0.0
+                confirmed_violation = False
+            else:
+                confirmed_violation = True
+        else:
+            if single_violation:
+                self.violation_streak += 1
+                self.post_switch_clean_windows = 0
+                self.adapted_clean_windows = 0
+            else:
+                self.violation_streak = 0
+            if cusum_alert or fast_surprise or severe_dyn_violation:
+                self.post_switch_clean_windows = 0
+                self.adapted_clean_windows = 0
+            confirmed_violation = (
+                fast_surprise
+                or severe_dyn_violation
+                or cusum_alert
+                or (self.violation_streak >= self.config.confirm_windows)
+            )
+        return confirmed_violation, single_violation, cusum_alert, severe_dyn_violation
+
+
+class Tier2Selector:
+    """Discounted-UCB backup selector, dominance margin check, and nominal rollback/probing."""
+
+    def __init__(self, num_niches: int, config: AgentConfig) -> None:
+        self.config = config
+        self.ucb_counts = np.zeros(num_niches, dtype=np.float64)
+
+    def reset(self) -> None:
+        self.ucb_counts.fill(0.0)
+
+    def commit_switch(self, niche_idx: int) -> None:
+        self.ucb_counts *= self.config.ucb_discount
+        self.ucb_counts[niche_idx] += 1.0
+
+    def score_all(
+        self, q_np: NDArray[np.floating], u_cal: NDArray[np.floating], step: int
+    ) -> NDArray[np.float64]:
+        disc_counts = self.ucb_counts * self.config.ucb_discount
+        return _compute_ucb_scores_vector(q_np, u_cal, disc_counts, step, self.config)
+
+    def select_backup(
+        self,
+        q_np: NDArray[np.floating],
+        u_cal: NDArray[np.floating],
+        *,
+        step: int,
+        active_niche: int,
+        tau_oos: float | None = None,
+        exclude_niche: int | None = None,
+        update_counts: bool = False,
+    ) -> tuple[int, float, float, float, float]:
+        """Return (best_idx, min_u_cal, best_ucb, current_ucb, best_u_cal)."""
+        best_idx, min_u_cal, safe_scores = _select_ucb_index_with_scores(
+            q_np,
+            u_cal,
+            self.ucb_counts,
+            step,
+            self.config,
+            tau_oos=tau_oos,
+            exclude_niche=exclude_niche,
+            update_counts=update_counts,
+        )
+        return (
+            best_idx,
+            min_u_cal,
+            float(safe_scores[best_idx]),
+            float(safe_scores[active_niche]),
+            float(u_cal[best_idx]),
+        )
+
+    def should_switch(
+        self,
+        *,
+        best_alt_idx: int,
+        active_niche: int,
+        nominal_niche: int,
+        min_u_cal: float,
+        best_u_cal: float,
+        tau_oos: float,
+        best_alt_ucb: float,
+        current_ucb: float,
+    ) -> bool:
+        """Enforce support bound and optional uncertainty-scaled dominance margin before switching."""
+        if best_alt_idx == active_niche or min_u_cal > tau_oos:
+            return False
+        if self.config.switch_margin is None:
+            return True
+        margin = float(self.config.switch_margin)
+        if active_niche == nominal_niche and self.config.switch_margin_uncertainty_scale > 0.0:
+            margin += self.config.switch_margin_uncertainty_scale * max(float(best_u_cal), 0.0)
+        return best_alt_ucb >= current_ucb + margin
+
+    def score_pair(
+        self,
+        q_nom: float,
+        q_act: float,
+        u_nom: float,
+        u_act: float,
+        *,
+        step: int,
+        nominal_niche: int,
+        active_niche: int,
+    ) -> tuple[float, float]:
+        q_pair = np.array([q_nom, q_act], dtype=np.float64)
+        u_pair = np.array([u_nom, u_act], dtype=np.float64)
+        cnt_pair = np.array(
+            [self.ucb_counts[nominal_niche], self.ucb_counts[active_niche]], dtype=np.float64
+        ) * self.config.ucb_discount
+        scores = _compute_ucb_scores_vector(q_pair, u_pair, cnt_pair, step, self.config)
+        return float(scores[0]), float(scores[1])
+
+    def nominal_beats_active_pair(
+        self,
+        q_nom: float,
+        q_act: float,
+        u_nom: float,
+        u_act: float,
+        *,
+        step: int,
+        nominal_niche: int,
+        active_niche: int,
+        tau_oos: float,
+        margin: float | None = None,
+    ) -> bool:
+        """Check whether nominal_niche is in support and beats active_niche using 2-niche scores."""
+        if not (math.isfinite(u_nom) and u_nom <= tau_oos):
+            return False
+        nom_score, cur_score = self.score_pair(
+            q_nom, q_act, u_nom, u_act, step=step, nominal_niche=nominal_niche, active_niche=active_niche
+        )
+        if margin is not None:
+            return nom_score >= cur_score + margin if margin > 0.0 else nom_score > cur_score
+        if self.config.switch_margin is not None and self.config.switch_margin > 0.0:
+            return nom_score >= cur_score + self.config.switch_margin
+        return nom_score > cur_score
+
+    def nominal_beats_active(
+        self,
+        q_np: NDArray[np.floating],
+        u_cal: NDArray[np.floating],
+        *,
+        step: int,
+        nominal_niche: int,
+        active_niche: int,
+        tau_oos: float,
+        margin: float | None = None,
+    ) -> bool:
+        """Check whether nominal_niche is in support and beats active_niche by margin."""
+        if not (np.isfinite(u_cal[nominal_niche]) and float(u_cal[nominal_niche]) <= tau_oos):
+            return False
+        safe_scores = self.score_all(q_np, u_cal, step)
+        nom_score = float(safe_scores[nominal_niche])
+        cur_score = float(safe_scores[active_niche])
+        if margin is not None:
+            return nom_score >= cur_score + margin if margin > 0.0 else nom_score > cur_score
+        if self.config.switch_margin is not None and self.config.switch_margin > 0.0:
+            return nom_score >= cur_score + self.config.switch_margin
+        return nom_score > cur_score
+
+
 class DualProcessAgent:
     """Three-speed controller: System 1 -> discounted-UCB niche switch -> RA-MPPI."""
 
@@ -1735,6 +2010,7 @@ class DualProcessAgent:
         use_base_on_nominal: bool = True,
         nominal_policy: nn.Module | None = None,
         adapted_niche_value_weight: float = 0.0,
+        residual_adapter: ResidualDynamicsAdapter | None = None,
     ) -> None:
         if archive_descriptors.ndim != 2 or archive_descriptors.shape[0] == 0:
             raise ValueError("archive_descriptors must have shape [num_niches, desc_dim].")
@@ -1793,40 +2069,109 @@ class DualProcessAgent:
         self._allow_niche_switch = bool(self.config.allow_niche_switch)
         self._use_residual_adapter = bool(self.config.use_residual_adapter)
 
-        self.residual_adapter = ResidualDynamicsAdapter(
-            state_dim=world_model.state_dim,
-            action_dim=world_model.action_dim,
-            buffer_size=self.config.residual_buffer_size,
-            min_steps=self.config.residual_min_steps,
-            ridge_lambda=self.config.ridge_lambda,
-            delta_std=(
-                world_model.state_delta_anchor.delta_std
-                if world_model.state_delta_anchor is not None
-                else None
-            ),
-        )
-        self._window: deque[tuple[Tensor, Tensor, float]] = deque(maxlen=self.config.online_window)
-        self._dyn_rmse_window: deque[float] = deque(maxlen=self.config.online_window)
-        self._ucb_counts = np.zeros(archive_descriptors.shape[0], dtype=np.float64)
+        if residual_adapter is not None:
+            if (
+                residual_adapter.state_dim != world_model.state_dim
+                or residual_adapter.action_dim != world_model.action_dim
+            ):
+                raise ValueError(
+                    f"residual_adapter dims ({residual_adapter.state_dim}, {residual_adapter.action_dim}) != "
+                    f"world_model dims ({world_model.state_dim}, {world_model.action_dim})."
+                )
+            self.residual_adapter = residual_adapter
+        else:
+            self.residual_adapter = ResidualDynamicsAdapter(
+                state_dim=world_model.state_dim,
+                action_dim=world_model.action_dim,
+                buffer_size=self.config.residual_buffer_size,
+                min_steps=self.config.residual_min_steps,
+                ridge_lambda=self.config.ridge_lambda,
+                delta_std=(
+                    world_model.state_delta_anchor.delta_std
+                    if world_model.state_delta_anchor is not None
+                    else None
+                ),
+            )
+        self.shift_detector = ShiftDetector(self.config)
+        self.tier2_selector = Tier2Selector(archive_descriptors.shape[0], self.config)
         self._active_niche = self.nominal_niche
         self._step = 0
-        self._steps_since_check = 0
-        self._violation_streak = 0
-        self._in_alert = False
         self._switched_from_nominal = False
-        self._post_switch_clean_windows = 0
-        self._cusum_score = 0.0
         self._prev_mppi_mean: Tensor | None = None
         self._s2_queue: deque[Tensor] = deque()
         self._last_s2_adapted: bool = False
         self._last_alert_td: float | None = None
         self._last_alert_thresh: float | None = None
         self._last_s2_warm_niche: int = self.nominal_niche
-        self._fast_surprise_streak = 0
         self._descs_wm_cache: Tensor | None = None
         self._s1_nom_graph: tuple[Any, ...] | None = None
         self._s1_actor_graph: tuple[Any, ...] | None = None
         self._niche_eval_graphs: dict[Any, Any] = {}
+
+    # Backward-compatible state properties delegating to ShiftDetector and Tier2Selector.
+    @property
+    def _window(self) -> deque[tuple[Tensor, Tensor, float]]:
+        return self.shift_detector.window
+
+    @property
+    def _dyn_rmse_window(self) -> deque[float]:
+        return self.shift_detector.dyn_rmse_window
+
+    @property
+    def _ucb_counts(self) -> NDArray[np.float64]:
+        return self.tier2_selector.ucb_counts
+
+    @_ucb_counts.setter
+    def _ucb_counts(self, value: NDArray[np.float64]) -> None:
+        self.tier2_selector.ucb_counts = value
+
+    @property
+    def _steps_since_check(self) -> int:
+        return self.shift_detector.steps_since_check
+
+    @_steps_since_check.setter
+    def _steps_since_check(self, value: int) -> None:
+        self.shift_detector.steps_since_check = value
+
+    @property
+    def _violation_streak(self) -> int:
+        return self.shift_detector.violation_streak
+
+    @_violation_streak.setter
+    def _violation_streak(self, value: int) -> None:
+        self.shift_detector.violation_streak = value
+
+    @property
+    def _in_alert(self) -> bool:
+        return self.shift_detector.in_alert
+
+    @_in_alert.setter
+    def _in_alert(self, value: bool) -> None:
+        self.shift_detector.in_alert = value
+
+    @property
+    def _post_switch_clean_windows(self) -> int:
+        return self.shift_detector.post_switch_clean_windows
+
+    @_post_switch_clean_windows.setter
+    def _post_switch_clean_windows(self, value: int) -> None:
+        self.shift_detector.post_switch_clean_windows = value
+
+    @property
+    def _cusum_score(self) -> float:
+        return self.shift_detector.cusum_score
+
+    @_cusum_score.setter
+    def _cusum_score(self, value: float) -> None:
+        self.shift_detector.cusum_score = value
+
+    @property
+    def _fast_surprise_streak(self) -> int:
+        return self.shift_detector.fast_surprise_streak
+
+    @_fast_surprise_streak.setter
+    def _fast_surprise_streak(self, value: int) -> None:
+        self.shift_detector.fast_surprise_streak = value
 
     def _archive_descs_for(self, device: torch.device, dtype: torch.dtype) -> Tensor:
         if (
@@ -1846,25 +2191,18 @@ class DualProcessAgent:
             raise ValueError(
                 f"initial_niche {niche} out of range [0, {self.archive_descriptors.shape[0]})."
             )
-        self._window.clear()
-        self._dyn_rmse_window.clear()
+        self.shift_detector.reset()
         self.residual_adapter.reset()
-        self._ucb_counts.fill(0.0)
+        self.tier2_selector.reset()
         self._active_niche = niche
         self._step = 0
-        self._steps_since_check = 0
-        self._violation_streak = 0
-        self._in_alert = False
         self._switched_from_nominal = False
-        self._post_switch_clean_windows = 0
-        self._cusum_score = 0.0
         self._prev_mppi_mean = None
         self._s2_queue.clear()
         self._last_s2_adapted = False
         self._last_alert_td = None
         self._last_alert_thresh = None
         self._last_s2_warm_niche = niche
-        self._fast_surprise_streak = 0
 
     def observe_transition(self, state: Tensor, action: Tensor, reward: float, next_state: Tensor) -> None:
         """Record one executed real transition into the TD window and ridge residual buffer."""
@@ -1872,18 +2210,18 @@ class DualProcessAgent:
         if not math.isfinite(reward_f):
             raise ValueError(f"reward must be finite; got {reward}.")
         wm_device, wm_dtype = _world_model_device_dtype(self.world_model)
-        s = _align_flat_tensor(state, self.world_model.state_dim, "state", wm_device, wm_dtype, require_finite=True)
-        a = _align_flat_tensor(action, self.world_model.action_dim, "action", wm_device, wm_dtype, require_finite=True)
-        ns = _align_flat_tensor(
-            next_state, self.world_model.state_dim, "next_state", wm_device, wm_dtype, require_finite=True
-        )
-        self._window.append((s, a, reward_f))
-        self._steps_since_check += 1
-
         anchor = self.world_model.state_delta_anchor
+        # Fuse input finiteness checks into _observe_dyn_step_fast's single CUDA-graph sync when anchor is present.
+        req_fin = anchor is None
+        s = _align_flat_tensor(state, self.world_model.state_dim, "state", wm_device, wm_dtype, require_finite=req_fin)
+        a = _align_flat_tensor(action, self.world_model.action_dim, "action", wm_device, wm_dtype, require_finite=req_fin)
+        ns = _align_flat_tensor(
+            next_state, self.world_model.state_dim, "next_state", wm_device, wm_dtype, require_finite=req_fin
+        )
         residual, nom_delta, step_rmse, finite_ok = _observe_dyn_step_fast(self.world_model, s, a, ns)
         if not finite_ok:
-            raise ValueError("Non-finite residual or nominal delta encountered in observe_transition.")
+            raise ValueError("Non-finite state, action, next_state, residual, or nominal delta in observe_transition.")
+        self.shift_detector.record_step(s, a, reward_f)
 
         self.residual_adapter.add(
             s,
@@ -1895,14 +2233,13 @@ class DualProcessAgent:
             _skip_finite_check=True,
         )
         if anchor is not None and step_rmse is not None:
-            self._dyn_rmse_window.append(step_rmse)
             w = self.config.online_window
-            if w in self.calibrator.horizons:
-                step_thr = self.calibrator.get_table(w).step_dyn_rmse_threshold
-                if step_thr is not None and step_rmse > step_thr:
-                    self._fast_surprise_streak += 1
-                else:
-                    self._fast_surprise_streak = 0
+            step_thr = (
+                self.calibrator.get_table(w).step_dyn_rmse_threshold
+                if w in self.calibrator.horizons
+                else None
+            )
+            self.shift_detector.record_step_rmse(step_rmse, step_thr)
 
     def _select_raw_spread(self, value_spread: Tensor, state_delta_spread: Tensor | None) -> np.ndarray:
         val_np = value_spread.detach().cpu().numpy()
@@ -2208,6 +2545,277 @@ class DualProcessAgent:
         return details[0], details[1]
 
     @torch.no_grad()
+    def _evaluate_niche_pair(
+        self, state: Tensor, active_niche: int
+    ) -> tuple[float, float, float, float]:
+        """Evaluate only [nominal_niche, active_niche] (2 niches) with bit-exact parity to _evaluate_niches."""
+        if (
+            "_evaluate_niches" in self.__dict__
+            or type(self)._evaluate_niches is not DualProcessAgent._evaluate_niches
+        ):
+            q_np, u_cal = self._evaluate_niches(state)
+            return (
+                float(q_np[self.nominal_niche]),
+                float(q_np[active_niche]),
+                float(u_cal[self.nominal_niche]),
+                float(u_cal[active_niche]),
+            )
+
+        wm_device, wm_dtype = _world_model_device_dtype(self.world_model)
+        s = _align_flat_tensor(state, self.world_model.state_dim, "state", wm_device, wm_dtype)
+        w = self.config.online_window
+        all_descs = self._archive_descs_for(wm_device, wm_dtype)
+        pair_descs = torch.stack([all_descs[self.nominal_niche], all_descs[active_niche]], dim=0)
+        base_mod = self._nominal_policy_module()
+        use_base_nominal = self.use_base_on_nominal and base_mod is not None
+        anchor = self.world_model.state_delta_anchor
+
+        if anchor is not None:
+            k = self.world_model.config.ensemble_size
+            adapted = bool(
+                self._use_residual_adapter and self.residual_adapter.is_ready and self.residual_adapter.fit()
+            )
+            sel_horizon = 2 * w if adapted else w
+            gamma_f = float(self.config.gamma)
+            eta = self.adapted_niche_value_weight
+            use_state_val = (
+                self.world_model.use_state_anchored_value_spread(w)
+                if hasattr(self.world_model, "use_state_anchored_value_spread")
+                else True
+            )
+            use_graph = (
+                _can_use_cuda_graph(
+                    wm_device,
+                    wm_dtype,
+                    self.world_model,
+                    anchor,
+                    self.actor,
+                    getattr(self.actor, "base_policy", None),
+                    base_mod if use_base_nominal else None,
+                )
+                and (
+                    not adapted
+                    or (
+                        self.residual_adapter._affine_gain is not None
+                        and self.residual_adapter._affine_bias is not None
+                    )
+                )
+            )
+            if use_graph:
+                key = (
+                    "pair2",
+                    _module_graph_version(self.world_model),
+                    _module_graph_version(self.actor),
+                    _module_graph_version(getattr(self.actor, "base_policy", None)),
+                    _module_graph_version(base_mod) if use_base_nominal else 0,
+                    adapted,
+                    eta,
+                    use_state_val,
+                    w,
+                    gamma_f,
+                    wm_device,
+                    wm_dtype,
+                )
+                runner = self._niche_eval_graphs.get(key)
+                if runner is None:
+                    if len(self._niche_eval_graphs) >= 12:
+                        self._niche_eval_graphs.clear()
+                    buf_s = torch.zeros((self.world_model.state_dim,), device=wm_device, dtype=wm_dtype)
+                    buf_descs = torch.zeros((2, self.world_model.desc_dim), device=wm_device, dtype=wm_dtype)
+                    buf_g = torch.ones((self.world_model.state_dim,), device=wm_device, dtype=wm_dtype)
+                    buf_b = torch.zeros((self.world_model.state_dim,), device=wm_device, dtype=wm_dtype)
+                    buf_out = torch.zeros((4, 2), device=wm_device, dtype=wm_dtype)
+                    const_ones_g = torch.ones((self.world_model.state_dim,), device=wm_device, dtype=wm_dtype)
+                    const_zeros_b = torch.zeros((self.world_model.state_dim,), device=wm_device, dtype=wm_dtype)
+                    nom_uses_raw = bool(use_base_nominal and getattr(base_mod, "uses_raw_state", False))
+                    act_scale = self.actor.action_scale
+                    horizon_share = max(1.0 - (gamma_f ** sel_horizon), 1e-3)
+
+                    def _body() -> None:
+                        desc_k_w = buf_descs.unsqueeze(0).expand(k, -1, -1)
+                        cur_s_k = buf_s.view(1, 1, -1).expand(k, 2, -1)
+                        head_ret: Tensor | None = None
+                        spreads_g: list[Tensor] = []
+                        w_head_ret: Tensor | None = None
+                        w_state_sp: Tensor | None = None
+                        w_z_k_cached: Tensor | None = None
+                        lat_z_k = (
+                            None
+                            if use_state_val
+                            else self.world_model.encode_k(buf_s.unsqueeze(0)).expand(k, 2, -1)
+                        )
+                        lat_head_ret: Tensor | None = None
+                        fac = 1.0
+                        for step_idx in range(sel_horizon):
+                            if step_idx == w and w_z_k_cached is not None:
+                                cur_z_k = w_z_k_cached
+                            else:
+                                cur_z_k = self.world_model.encode(cur_s_k, detach=True)
+                            cur_s_mean = cur_s_k.mean(dim=0)
+                            cur_z_mean = cur_z_k.mean(dim=0)
+                            act = self.actor(cur_z_mean, buf_descs, state=cur_s_mean)
+                            if use_base_nominal:
+                                assert base_mod is not None
+                                if nom_uses_raw:
+                                    s_nom = cur_s_mean[0:1]
+                                    base_act = torch.clamp(base_mod(s_nom, state=s_nom), -act_scale, act_scale)
+                                else:
+                                    z_nom = cur_z_mean[0:1]
+                                    base_act = torch.clamp(base_mod(z_nom), -act_scale, act_scale)
+                                act = act.clone()
+                                act[0] = base_act.squeeze(0)
+                            act_k = act.unsqueeze(0).expand(k, -1, -1)
+                            step_r = self.world_model.predict_rewards_k(cur_z_k, act_k)
+                            head_ret = step_r if step_idx == 0 else (head_ret + fac * step_r)  # type: ignore[operator]
+                            if not use_state_val and step_idx < w:
+                                assert lat_z_k is not None
+                                lat_r = self.world_model.predict_rewards_k(lat_z_k, act_k)
+                                lat_head_ret = lat_r if step_idx == 0 else (lat_head_ret + fac * lat_r)  # type: ignore[operator]
+                                lat_z_k = lat_z_k + self.world_model.dynamics_heads(torch.cat([lat_z_k, act_k], dim=-1))
+                            deltas_k = anchor.predict_deltas_per_head(cur_s_k, act_k)
+                            cur_s_k = cur_s_k + (buf_g * deltas_k + buf_b)
+                            if step_idx < w:
+                                spreads_g.append((cur_s_k / anchor.obs_std).std(dim=0, unbiased=False).mean(dim=-1))
+                            fac *= gamma_f
+                            if step_idx == w - 1:
+                                w_z_k_cached = self.world_model.encode(cur_s_k, detach=True)
+                                assert head_ret is not None
+                                w_head_ret = head_ret + fac * self.world_model.predict_values_k(w_z_k_cached, desc_k_w)
+                                w_state_sp = torch.stack(spreads_g, dim=0).mean(dim=0)
+                                if not use_state_val:
+                                    assert lat_z_k is not None
+                                    assert lat_head_ret is not None
+                                    lat_head_ret = lat_head_ret + fac * self.world_model.predict_values_k(
+                                        lat_z_k, desc_k_w
+                                    )
+                        assert head_ret is not None
+                        assert w_head_ret is not None
+                        assert w_state_sp is not None
+                        if adapted:
+                            if eta == 0.0:
+                                head_ret = head_ret / horizon_share
+                            else:
+                                end_z_k = self.world_model.encode(cur_s_k, detach=True)
+                                head_ret = head_ret + (eta * fac) * self.world_model.predict_values_k(
+                                    end_z_k, desc_k_w
+                                )
+                        else:
+                            head_ret = w_head_ret
+                        w_cal_ret = w_head_ret if use_state_val else lat_head_ret
+                        assert w_cal_ret is not None
+                        buf_out[0].copy_(head_ret.mean(dim=0))
+                        buf_out[1].copy_(w_cal_ret.mean(dim=0))
+                        buf_out[2].copy_(w_cal_ret.std(dim=0, unbiased=False))
+                        buf_out[3].copy_(w_state_sp)
+
+                    graph = _capture_cuda_graph(wm_device, _body)
+                    runner = (graph, buf_s, buf_descs, buf_g, buf_b, buf_out, const_ones_g, const_zeros_b)
+                    self._niche_eval_graphs[key] = runner
+
+                graph, buf_s, buf_descs, buf_g, buf_b, buf_out, const_ones_g, const_zeros_b = runner
+                buf_s.copy_(s)
+                buf_descs.copy_(pair_descs)
+                if adapted and self.residual_adapter._affine_gain is not None and self.residual_adapter._affine_bias is not None:
+                    buf_g.copy_(self.residual_adapter._affine_gain)
+                    buf_b.copy_(self.residual_adapter._affine_bias)
+                else:
+                    buf_g.copy_(const_ones_g)
+                    buf_b.copy_(const_zeros_b)
+                graph.replay()
+                out_np = buf_out.cpu().numpy()
+                q_np = out_np[0].astype(np.float64)
+                w_mean_np = out_np[1].astype(np.float64)
+                raw_spread = self.calibrator.combine_spreads(w, out_np[2], out_np[3], self.uncertainty_source)
+                u_cal = self.calibrator.scale(w, w_mean_np, raw_spread)
+                return float(q_np[0]), float(q_np[1]), float(u_cal[0]), float(u_cal[1])
+
+            cur_s_k = s.view(1, 1, -1).expand(k, 2, -1)
+            desc_k_w = pair_descs.unsqueeze(0).expand(k, -1, -1)
+            head_returns: Tensor | None = None
+            spreads: list[Tensor] = []
+            w_head_returns: Tensor | None = None
+            w_state_spread: Tensor | None = None
+            w_z_k_cached: Tensor | None = None
+            lat_z_k = (
+                None if use_state_val else self.world_model.encode_k(s.unsqueeze(0)).expand(k, 2, -1)
+            )
+            lat_head_returns: Tensor | None = None
+            obs_std = anchor.obs_std.to(device=wm_device, dtype=wm_dtype)
+            factor = 1.0
+            for step_idx in range(sel_horizon):
+                if step_idx == w and w_z_k_cached is not None:
+                    cur_z_k = w_z_k_cached
+                else:
+                    cur_z_k = self.world_model.encode(cur_s_k, detach=True)
+                cur_s_mean = cur_s_k.mean(dim=0)
+                cur_z_mean = cur_z_k.mean(dim=0)
+                act = self._call_actor(cur_z_mean, pair_descs, state=cur_s_mean)
+                if use_base_nominal:
+                    base_act = self._call_base_policy(cur_z_mean[0:1], state=cur_s_mean[0:1])
+                    act = act.clone()
+                    act[0] = base_act.squeeze(0)
+                act_k = act.unsqueeze(0).expand(k, -1, -1)
+                step_r = self.world_model.predict_rewards_k(cur_z_k, act_k)
+                head_returns = step_r if step_idx == 0 else (head_returns + factor * step_r)  # type: ignore[operator]
+                if not use_state_val and step_idx < w:
+                    assert lat_z_k is not None
+                    lat_r = self.world_model.predict_rewards_k(lat_z_k, act_k)
+                    lat_head_returns = lat_r if step_idx == 0 else (lat_head_returns + factor * lat_r)  # type: ignore[operator]
+                    lat_z_k = lat_z_k + self.world_model.dynamics_heads(torch.cat([lat_z_k, act_k], dim=-1))
+                deltas_k = anchor.predict_deltas_per_head(cur_s_k, act_k)
+                if adapted:
+                    cur_s_k = cur_s_k + self.residual_adapter.apply_dynamics_correction(deltas_k, cur_s_k, act_k)
+                else:
+                    cur_s_k = cur_s_k + deltas_k
+                if step_idx < w:
+                    spreads.append((cur_s_k / obs_std).std(dim=0, unbiased=False).mean(dim=-1))
+                factor *= gamma_f
+                if step_idx == w - 1:
+                    w_z_k_cached = self.world_model.encode(cur_s_k, detach=True)
+                    assert head_returns is not None
+                    w_head_returns = head_returns + factor * self.world_model.predict_values_k(w_z_k_cached, desc_k_w)
+                    w_state_spread = torch.stack(spreads, dim=0).mean(dim=0)
+                    if not use_state_val:
+                        assert lat_z_k is not None
+                        assert lat_head_returns is not None
+                        lat_head_returns = lat_head_returns + factor * self.world_model.predict_values_k(
+                            lat_z_k, desc_k_w
+                        )
+            assert head_returns is not None
+            assert w_head_returns is not None
+            assert w_state_spread is not None
+            if adapted:
+                if eta == 0.0:
+                    horizon_share = max(1.0 - (gamma_f ** sel_horizon), 1e-3)
+                    head_returns = head_returns / horizon_share
+                else:
+                    end_z_k = self.world_model.encode(cur_s_k, detach=True)
+                    head_returns = head_returns + (eta * factor) * self.world_model.predict_values_k(
+                        end_z_k, desc_k_w
+                    )
+            else:
+                head_returns = w_head_returns
+            w_cal_returns = w_head_returns if use_state_val else lat_head_returns
+            assert w_cal_returns is not None
+            packed = torch.stack(
+                [head_returns.mean(dim=0), w_cal_returns.mean(dim=0), w_cal_returns.std(dim=0, unbiased=False), w_state_spread],
+                dim=0,
+            ).cpu().numpy()
+            q_np = packed[0].astype(np.float64)
+            w_mean_np = packed[1].astype(np.float64)
+            raw_spread = self.calibrator.combine_spreads(w, packed[2], packed[3], self.uncertainty_source)
+            u_cal = self.calibrator.scale(w, w_mean_np, raw_spread)
+            return float(q_np[0]), float(q_np[1]), float(u_cal[0]), float(u_cal[1])
+
+        q_np, u_cal = self._evaluate_niches(s)
+        return (
+            float(q_np[self.nominal_niche]),
+            float(q_np[active_niche]),
+            float(u_cal[self.nominal_niche]),
+            float(u_cal[active_niche]),
+        )
+
+    @torch.no_grad()
     def _evaluate_niches(
         self, state: Tensor
     ) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
@@ -2227,11 +2835,7 @@ class DualProcessAgent:
                 self._use_residual_adapter and self.residual_adapter.is_ready and self.residual_adapter.fit()
             )
             sel_horizon = 2 * w if adapted else w
-            reward_offset = (
-                self.residual_adapter.predict_reward_offset()
-                if (adapted and self.config.mppi_reward_adapt)
-                else 0.0
-            )
+            # Scalar reward offset delta_r cancels identically in Tier-2 UCB argmax and must not shift Mondrian stratum lookup.
             gamma_f = float(self.config.gamma)
             eta = self.adapted_niche_value_weight
             use_state_val = (
@@ -2279,7 +2883,6 @@ class DualProcessAgent:
                     buf_s = torch.zeros((self.world_model.state_dim,), device=wm_device, dtype=wm_dtype)
                     buf_g = torch.ones((self.world_model.state_dim,), device=wm_device, dtype=wm_dtype)
                     buf_b = torch.zeros((self.world_model.state_dim,), device=wm_device, dtype=wm_dtype)
-                    buf_rew_off = torch.zeros((), device=wm_device, dtype=wm_dtype)
                     buf_out = torch.zeros((4, num_niches), device=wm_device, dtype=wm_dtype)
                     const_ones_g = torch.ones((self.world_model.state_dim,), device=wm_device, dtype=wm_dtype)
                     const_zeros_b = torch.zeros((self.world_model.state_dim,), device=wm_device, dtype=wm_dtype)
@@ -2330,7 +2933,7 @@ class DualProcessAgent:
                                 act = act.clone()
                                 act[self.nominal_niche] = base_act.squeeze(0)
                             act_k = act.unsqueeze(0).expand(k, -1, -1)
-                            step_r = self.world_model.predict_rewards_k(cur_z_k, act_k) + buf_rew_off
+                            step_r = self.world_model.predict_rewards_k(cur_z_k, act_k)
                             head_ret = step_r if step_idx == 0 else (head_ret + fac * step_r)  # type: ignore[operator]
                             if not use_state_val and step_idx < w:
                                 assert lat_z_k is not None
@@ -2379,7 +2982,6 @@ class DualProcessAgent:
                         buf_s,
                         buf_g,
                         buf_b,
-                        buf_rew_off,
                         buf_out,
                         const_ones_g,
                         const_zeros_b,
@@ -2394,7 +2996,6 @@ class DualProcessAgent:
                     buf_s,
                     buf_g,
                     buf_b,
-                    buf_rew_off,
                     buf_out,
                     const_ones_g,
                     const_zeros_b,
@@ -2409,7 +3010,6 @@ class DualProcessAgent:
                 else:
                     buf_g.copy_(const_ones_g)
                     buf_b.copy_(const_zeros_b)
-                buf_rew_off.fill_(float(reward_offset))
                 graph.replay()
                 out_np = buf_out.cpu().numpy()
                 q_np = out_np[0].astype(np.float64)
@@ -2449,7 +3049,7 @@ class DualProcessAgent:
                     act = act.clone()
                     act[self.nominal_niche] = base_act.squeeze(0)
                 act_k = act.unsqueeze(0).expand(k, -1, -1)
-                step_r = self.world_model.predict_rewards_k(cur_z_k, act_k) + reward_offset
+                step_r = self.world_model.predict_rewards_k(cur_z_k, act_k)
                 head_returns = step_r if step_idx == 0 else (head_returns + factor * step_r)  # type: ignore[operator]
                 if not use_state_val and step_idx < w:
                     assert lat_z_k is not None
@@ -2540,19 +3140,22 @@ class DualProcessAgent:
         state: Tensor,
         tau_oos: float | None = None,
         exclude_niche: int | None = None,
+        *,
+        update_counts: bool = False,
     ) -> tuple[int, float, float, float]:
         """Single-pass UCB niche selection returning (best_idx, min_u_cal, best_ucb, current_ucb)."""
         q_np, u_cal = self._evaluate_niches(state)
-        best_idx, min_u_cal, safe_scores = _select_ucb_index_with_scores(
+        best_idx, min_u_cal, best_ucb, cur_ucb, _ = self.tier2_selector.select_backup(
             q_np,
             u_cal,
-            self._ucb_counts,
-            self._step,
-            self.config,
+            step=self._step,
+            active_niche=self._active_niche,
             tau_oos=tau_oos,
             exclude_niche=exclude_niche,
+            update_counts=update_counts,
         )
-        return best_idx, min_u_cal, float(safe_scores[best_idx]), float(safe_scores[self._active_niche])
+        self._last_best_u_cal = float(u_cal[best_idx])
+        return best_idx, min_u_cal, best_ucb, cur_ucb
 
     @torch.no_grad()
     def select_niche_ucb(
@@ -2563,7 +3166,7 @@ class DualProcessAgent:
     ) -> tuple[int, float]:
         """Score all archive descriptors via w-step closed-loop rollouts of LatentActor."""
         best_idx, min_u_cal, _, _ = self._select_niche_ucb_with_scores(
-            state, tau_oos=tau_oos, exclude_niche=exclude_niche
+            state, tau_oos=tau_oos, exclude_niche=exclude_niche, update_counts=True
         )
         return best_idx, min_u_cal
 
@@ -2627,6 +3230,22 @@ class DualProcessAgent:
             pad_len = (self.config.mppi_horizon - 1) - int(avail.shape[0])
             shifted_prev = torch.cat([avail, init_mean_fresh[-pad_len:]], dim=0)
             init_mean[1:] = (1.0 - b) * init_mean_fresh[1:] + b * shifted_prev
+        eff_pw: float | None = None
+        base_pw = float(self.config.mppi_action_prior_weight)
+        if (
+            self.config.mppi_prior_drift_decay > 0.0
+            and apply_res
+            and base_pw > 0.0
+        ):
+            delta_std = (
+                self.world_model.state_delta_anchor.delta_std
+                if self.world_model.state_delta_anchor is not None
+                else None
+            )
+            norm_drift = self.residual_adapter.normalized_drift(delta_std=delta_std)
+            eff_pw = base_pw / (
+                1.0 + self.config.mppi_prior_drift_decay * (max(norm_drift - 0.5, 0.0) ** 2)
+            )
         action, adapted, mean_plan = run_mppi_plan_with_mean(
             world_model=self.world_model,
             state=s,
@@ -2638,6 +3257,7 @@ class DualProcessAgent:
             action_scale=self.actor.action_scale,
             init_mean=init_mean,
             action_prior=init_mean_fresh,
+            action_prior_weight=eff_pw,
         )
         self._prev_mppi_mean = mean_plan.detach()
         return action, adapted
@@ -2657,6 +3277,25 @@ class DualProcessAgent:
         self._last_alert_td = None
         self._last_alert_thresh = None
 
+    def _commit_niche_switch(
+        self,
+        target_niche: int,
+        s: Tensor,
+        *,
+        td_res: float | None,
+        thresh: float | None,
+        u_cal_val: float | None,
+        t0: float,
+    ) -> tuple[Tensor, StepInfo]:
+        self.tier2_selector.commit_switch(target_niche)
+        self._active_niche = target_niche
+        self._switched_from_nominal = (self._active_niche != self.nominal_niche)
+        self.shift_detector.clear_on_switch()
+        self._clear_s2_state()
+        action = self._system1_action(s, self._active_niche)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        return action, StepInfo("niche_switch", self._active_niche, td_res, thresh, u_cal_val, False, elapsed_ms)
+
     @torch.no_grad()
     def act(self, state: Tensor) -> tuple[Tensor, StepInfo]:
         """Select action via fast System 1, zero-search UCB niche switch, or RA-MPPI."""
@@ -2666,12 +3305,8 @@ class DualProcessAgent:
         self._step += 1
         device, dtype = wm_device, wm_dtype
         w = self.config.online_window
-        fast_surprise = (
-            self._fast_surprise_streak >= 2
-            and self._step >= self.config.residual_min_steps
-            and not self._in_alert
-            and self._active_niche == self.nominal_niche
-        )
+        on_nominal = self._active_niche == self.nominal_niche
+        fast_surprise = self.shift_detector.is_fast_surprise(self._step, on_nominal)
         should_check = (len(self._window) >= w and self._steps_since_check >= w) or (
             fast_surprise and len(self._window) >= w
         )
@@ -2681,8 +3316,7 @@ class DualProcessAgent:
             self._steps_since_check = 0
 
         if details is None and fast_surprise:
-            # Fast 2-step dynamics-surprise emergency latch before a full w-step window completes
-            # (e.g., sudden mid-episode faults right after niche switch or launch).
+            # Fast 2-step dynamics-surprise emergency latch before a full w-step window completes.
             table = self.calibrator.get_table(w)
             dyn_med = _table_cal_dyn_median(table)
             self.residual_adapter.flush_stale_nominal(
@@ -2695,30 +3329,23 @@ class DualProcessAgent:
                 and self.archive_descriptors.shape[0] > 1
             ):
                 tau_oos = self.config.tau_oos_multiplier * self.calibrator.u_max(w)
+                self._last_best_u_cal = math.inf
                 best_alt_idx, min_u_cal, best_alt_ucb, current_ucb = self._select_niche_ucb_with_scores(
                     s, tau_oos=tau_oos, exclude_niche=self._active_niche
                 )
-                if (
-                    best_alt_idx != self._active_niche
-                    and min_u_cal <= tau_oos
-                    and (
-                        self.config.switch_margin <= 0.0
-                        or best_alt_ucb >= current_ucb + self.config.switch_margin
-                    )
+                if self.tier2_selector.should_switch(
+                    best_alt_idx=best_alt_idx,
+                    active_niche=self._active_niche,
+                    nominal_niche=self.nominal_niche,
+                    min_u_cal=min_u_cal,
+                    best_u_cal=getattr(self, "_last_best_u_cal", min_u_cal),
+                    tau_oos=tau_oos,
+                    best_alt_ucb=best_alt_ucb,
+                    current_ucb=current_ucb,
                 ):
-                    self._active_niche = best_alt_idx
-                    self._switched_from_nominal = (self._active_niche != self.nominal_niche)
-                    self._post_switch_clean_windows = 0
-                    self._window.clear()
-                    self._dyn_rmse_window.clear()
-                    self._steps_since_check = 0
-                    self._violation_streak = 0
-                    self._in_alert = False
-                    self._cusum_score = 0.0
-                    self._clear_s2_state()
-                    action = self._system1_action(s, self._active_niche)
-                    elapsed_ms = (time.perf_counter() - t0) * 1000.0
-                    return action, StepInfo("niche_switch", self._active_niche, None, None, min_u_cal, False, elapsed_ms)
+                    return self._commit_niche_switch(
+                        best_alt_idx, s, td_res=None, thresh=None, u_cal_val=min_u_cal, t0=t0
+                    )
 
             self._in_alert = True
             self._last_alert_td = None
@@ -2780,95 +3407,54 @@ class DualProcessAgent:
 
         td_res, thresh, pred_ret, raw_td_res, raw_spread_scalar, mean_dyn_rmse = details
         table = self.calibrator.get_table(w)
-        on_nominal = self._active_niche == self.nominal_niche
         stratum_dyn_thr = table.dyn_rmse_threshold_for_pred(pred_ret)
         stratum_dyn_errs = table.dyn_errs_for_pred(pred_ret)
         stratum_dyn_q50 = _table_dyn_median(table, pred_ret, stratum_dyn_errs)
+        stratum_dyn_q80 = (
+            _table_dyn_q80(table, pred_ret, stratum_dyn_errs)
+            if (on_nominal and stratum_dyn_q50 is not None and mean_dyn_rmse is not None)
+            else None
+        )
         if is_window_boundary:
             use_dyn_for_cusum = (
-                (mean_dyn_rmse is not None)
+                self.config.detector_mode == "combined"
+                and (mean_dyn_rmse is not None)
                 and on_nominal
                 and (table.cal_scores is None or self._step > 2 * w)
-                and (
-                    stratum_dyn_thr is None
-                    or mean_dyn_rmse > self.config.cusum_dyn_rmse_gate_ratio * stratum_dyn_thr
-                )
             )
             cusum_dyn_rmse = mean_dyn_rmse if use_dyn_for_cusum else None
             p_val = self.calibrator.conformal_p_value(
                 w, pred_ret, raw_td_res, raw_spread_scalar, dyn_rmse=cusum_dyn_rmse
             )
-            if p_val is not None and math.isfinite(p_val):
-                kappa = self.config.conformal_cusum_kappa
-                drift = self.config.conformal_cusum_drift
-                log_e = math.log(kappa * (max(float(p_val), 0.005) ** (kappa - 1.0)))
-                self._cusum_score = float(
-                    min(max(self._cusum_score + log_e - drift, 0.0), self.config.conformal_cusum_max)
-                )
+            self.shift_detector.update_cusum(p_val)
 
-        window_max_dyn = max(self._dyn_rmse_window) if self._dyn_rmse_window else None
-        severe_dyn_violation = bool(
-            on_nominal
-            and (
-                (
-                    stratum_dyn_thr is not None
-                    and mean_dyn_rmse is not None
-                    and mean_dyn_rmse > stratum_dyn_thr
-                )
-                or (
-                    table.step_dyn_rmse_threshold is not None
-                    and window_max_dyn is not None
-                    and window_max_dyn > table.step_dyn_rmse_threshold
-                )
+        was_in_alert = self._in_alert
+        confirmed_violation, single_violation, cusum_alert, severe_dyn_violation = (
+            self.shift_detector.evaluate_window_alarm(
+                on_nominal=on_nominal,
+                td_res=td_res,
+                thresh=thresh,
+                mean_dyn_rmse=mean_dyn_rmse,
+                stratum_dyn_thr=stratum_dyn_thr,
+                stratum_dyn_q50=stratum_dyn_q50,
+                stratum_dyn_q80=stratum_dyn_q80,
+                step_dyn_thr=table.step_dyn_rmse_threshold,
+                fast_surprise=fast_surprise,
             )
         )
-        if on_nominal and stratum_dyn_q50 is not None and mean_dyn_rmse is not None:
-            dyn_q80 = _table_dyn_q80(table, pred_ret, stratum_dyn_errs)
-            assert dyn_q80 is not None
-            extreme_td_violation = td_res > 2.5 * thresh
-            single_violation = (
-                ((td_res > thresh) and (mean_dyn_rmse > stratum_dyn_q50))
-                or extreme_td_violation
-                or severe_dyn_violation
-            )
-            cusum_alert = (self._cusum_score >= self.config.conformal_cusum_threshold) and (
-                mean_dyn_rmse > dyn_q80 or extreme_td_violation
-            )
-        else:
-            single_violation = td_res > thresh
-            cusum_alert = self._cusum_score >= self.config.conformal_cusum_threshold
-
-        if self._in_alert:
-            if (not single_violation) and (self._cusum_score < self.config.conformal_cusum_threshold):
-                self._in_alert = False
-                self._violation_streak = 0
-                self._cusum_score = 0.0
-                self._clear_s2_state()
-                confirmed_violation = False
-            else:
-                confirmed_violation = True
-        else:
-            if single_violation:
-                self._violation_streak += 1
-                self._post_switch_clean_windows = 0
-            else:
-                self._violation_streak = 0
-            if cusum_alert or fast_surprise or severe_dyn_violation:
-                self._post_switch_clean_windows = 0
-            confirmed_violation = (
-                fast_surprise
-                or severe_dyn_violation
-                or cusum_alert
-                or (self._violation_streak >= self.config.confirm_windows)
-            )
+        if was_in_alert and not confirmed_violation:
+            self._clear_s2_state()
 
         if not confirmed_violation:
             if (not single_violation) and (not cusum_alert):
+                if on_nominal:
+                    self.shift_detector.tier3_stabilize_used = False
                 nominal_physics_restored = (
                     stratum_dyn_q50 is None
                     or mean_dyn_rmse is None
                     or mean_dyn_rmse <= stratum_dyn_q50
                 )
+                tau_oos = self.config.tau_oos_multiplier * self.calibrator.u_max(w)
                 if (
                     (self._active_niche != self.nominal_niche or self._switched_from_nominal)
                     and nominal_physics_restored
@@ -2877,47 +3463,55 @@ class DualProcessAgent:
                     if self._post_switch_clean_windows >= self.config.rollback_clean_windows:
                         self._switched_from_nominal = False
                         if self._active_niche != self.nominal_niche and self._allow_niche_switch:
-                            q_np, u_cal = self._evaluate_niches(s)
-                            disc_counts = self._ucb_counts * self.config.ucb_discount
-                            safe_scores = _compute_ucb_scores_vector(
-                                q_np, u_cal, disc_counts, self._step, self.config
-                            )
-                            tau_oos = self.config.tau_oos_multiplier * self.calibrator.u_max(w)
-                            nom_ok = bool(
-                                np.isfinite(u_cal[self.nominal_niche])
-                                and u_cal[self.nominal_niche] <= tau_oos
-                            )
-                            nom_score = safe_scores[self.nominal_niche]
-                            cur_score = safe_scores[self._active_niche]
-                            nom_beats = (
-                                (nom_score >= cur_score + self.config.switch_margin)
-                                if self.config.switch_margin > 0.0
-                                else (nom_score > cur_score)
-                            )
-                            if nom_ok and nom_beats:
-                                self._ucb_counts *= self.config.ucb_discount
-                                self._ucb_counts[self.nominal_niche] += 1.0
-                                self._active_niche = self.nominal_niche
-                                self._switched_from_nominal = False
-                                self._post_switch_clean_windows = 0
-                                self._window.clear()
-                                self._dyn_rmse_window.clear()
-                                self._steps_since_check = 0
-                                self._violation_streak = 0
-                                self._in_alert = False
-                                self._cusum_score = 0.0
-                                self._clear_s2_state()
-                                action = self._system1_action(s, self._active_niche)
-                                elapsed_ms = (time.perf_counter() - t0) * 1000.0
-                                return action, StepInfo(
-                                    "niche_switch",
-                                    self._active_niche,
-                                    td_res,
-                                    thresh,
-                                    float(u_cal[self.nominal_niche]),
-                                    False,
-                                    elapsed_ms,
+                            q_nom, q_act, u_nom, u_act = self._evaluate_niche_pair(s, self._active_niche)
+                            if self.tier2_selector.nominal_beats_active_pair(
+                                q_nom,
+                                q_act,
+                                u_nom,
+                                u_act,
+                                step=self._step,
+                                nominal_niche=self.nominal_niche,
+                                active_niche=self._active_niche,
+                                tau_oos=tau_oos,
+                            ):
+                                return self._commit_niche_switch(
+                                    self.nominal_niche,
+                                    s,
+                                    td_res=td_res,
+                                    thresh=thresh,
+                                    u_cal_val=u_nom,
+                                    t0=t0,
                                 )
+                # Periodic 2-niche adapted nominal probing cures switch-lock under persistent moderate shifts
+                # where nominal RMSE stays above q_50 yet nominal_policy outscores the active backup.
+                if (
+                    self.config.probe_nominal_every_windows > 0
+                    and self._active_niche != self.nominal_niche
+                    and self._allow_niche_switch
+                ):
+                    self.shift_detector.adapted_clean_windows += 1
+                    if self.shift_detector.adapted_clean_windows >= self.config.probe_nominal_every_windows:
+                        self.shift_detector.adapted_clean_windows = 0
+                        q_nom, q_act, u_nom, u_act = self._evaluate_niche_pair(s, self._active_niche)
+                        if self.tier2_selector.nominal_beats_active_pair(
+                            q_nom,
+                            q_act,
+                            u_nom,
+                            u_act,
+                            step=self._step,
+                            nominal_niche=self.nominal_niche,
+                            active_niche=self._active_niche,
+                            tau_oos=tau_oos,
+                            margin=self.config.probe_nominal_margin,
+                        ):
+                            return self._commit_niche_switch(
+                                self.nominal_niche,
+                                s,
+                                td_res=td_res,
+                                thresh=thresh,
+                                u_cal_val=u_nom,
+                                t0=t0,
+                            )
             self._clear_s2_state()
             action = self._system1_action(s, self._active_niche)
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
@@ -2925,9 +3519,21 @@ class DualProcessAgent:
 
         dyn_med = float(stratum_dyn_q50) if stratum_dyn_q50 is not None else 0.0
 
-        if not self._allow_niche_switch or (
+        # Optional Tier-3-first stabilization on non-severe nominal alarms before committing to Tier 2.
+        use_tier3_first = (
+            self.config.tier3_first_steps > 0
+            and on_nominal
+            and not self._switched_from_nominal
+            and not was_in_alert
+            and not fast_surprise
+            and not severe_dyn_violation
+            and not self.shift_detector.tier3_stabilize_used
+        )
+        if use_tier3_first or not self._allow_niche_switch or (
             self._switched_from_nominal and self._post_switch_clean_windows < self.config.rollback_clean_windows
         ):
+            if use_tier3_first:
+                self.shift_detector.tier3_stabilize_used = True
             if not self._in_alert:
                 self.residual_adapter.flush_stale_nominal(dyn_med, min_keep=min(len(self._window), w))
             self._fast_surprise_streak = 0
@@ -2936,10 +3542,17 @@ class DualProcessAgent:
             self._last_alert_thresh = thresh
             warm_niche = self._active_niche
             if self._switched_from_nominal and self._active_niche != self.nominal_niche:
-                q_np, u_cal = self._evaluate_niches(s)
-                disc_counts = self._ucb_counts * self.config.ucb_discount
-                safe_scores = _compute_ucb_scores_vector(q_np, u_cal, disc_counts, self._step, self.config)
-                if safe_scores[self.nominal_niche] >= safe_scores[self._active_niche]:
+                q_nom, q_act, u_nom, u_act = self._evaluate_niche_pair(s, self._active_niche)
+                nom_s, act_s = self.tier2_selector.score_pair(
+                    q_nom,
+                    q_act,
+                    u_nom,
+                    u_act,
+                    step=self._step,
+                    nominal_niche=self.nominal_niche,
+                    active_niche=self._active_niche,
+                )
+                if nom_s >= act_s:
                     warm_niche = self.nominal_niche
             self._last_s2_warm_niche = warm_niche
             desc = self._archive_descs_for(device, dtype)[warm_niche]
@@ -2953,42 +3566,31 @@ class DualProcessAgent:
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             return action, StepInfo("system2_ra_mppi", self._active_niche, td_res, thresh, None, adapted, elapsed_ms)
 
+        if not self._in_alert:
+            # Flush stale nominal transitions before fitting the residual adapter and scoring Tier-2 backups.
+            self.residual_adapter.flush_stale_nominal(dyn_med, min_keep=min(len(self._window), w))
+
         tau_oos = self.config.tau_oos_multiplier * self.calibrator.u_max(w)
         exclude_niche = self._active_niche if self.archive_descriptors.shape[0] > 1 else None
+        self._last_best_u_cal = math.inf
         best_alt_idx, min_u_cal, best_alt_ucb, current_ucb = self._select_niche_ucb_with_scores(
             s, tau_oos=tau_oos, exclude_niche=exclude_niche
         )
 
-        if (
-            self.archive_descriptors.shape[0] > 1
-            and best_alt_idx != self._active_niche
-            and min_u_cal <= tau_oos
-            and (
-                self.config.switch_margin <= 0.0
-                or best_alt_ucb >= current_ucb + self.config.switch_margin
-            )
+        if self.archive_descriptors.shape[0] > 1 and self.tier2_selector.should_switch(
+            best_alt_idx=best_alt_idx,
+            active_niche=self._active_niche,
+            nominal_niche=self.nominal_niche,
+            min_u_cal=min_u_cal,
+            best_u_cal=getattr(self, "_last_best_u_cal", min_u_cal),
+            tau_oos=tau_oos,
+            best_alt_ucb=best_alt_ucb,
+            current_ucb=current_ucb,
         ):
-            if not self._in_alert:
-                self.residual_adapter.flush_stale_nominal(dyn_med, min_keep=min(len(self._window), w))
-            self._active_niche = best_alt_idx
-            self._switched_from_nominal = (self._active_niche != self.nominal_niche)
-            self._post_switch_clean_windows = 0
-            # Flush pre-switch TD transitions so the backup niche is evaluated cleanly under
-            # adapted post-switch monitoring rather than being preempted by nominal-model shift.
-            self._window.clear()
-            self._dyn_rmse_window.clear()
-            self._steps_since_check = 0
-            self._violation_streak = 0
-            self._in_alert = False
-            self._fast_surprise_streak = 0
-            self._cusum_score = 0.0
-            self._clear_s2_state()
-            action = self._system1_action(s, self._active_niche)
-            elapsed_ms = (time.perf_counter() - t0) * 1000.0
-            return action, StepInfo("niche_switch", self._active_niche, td_res, thresh, min_u_cal, False, elapsed_ms)
+            return self._commit_niche_switch(
+                best_alt_idx, s, td_res=td_res, thresh=thresh, u_cal_val=min_u_cal, t0=t0
+            )
 
-        if not self._in_alert:
-            self.residual_adapter.flush_stale_nominal(dyn_med, min_keep=min(len(self._window), w))
         self._fast_surprise_streak = 0
         self._in_alert = True
         self._last_alert_td = td_res

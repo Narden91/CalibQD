@@ -1,4 +1,4 @@
-\begin{thebibliography}{47}
+\begin{thebibliography}{57}
 \providecommand{\natexlab}[1]{#1}
 \providecommand{\url}[1]{\texttt{#1}}
 \expandafter\ifx\csname urlstyle\endcsname\relax
@@ -29,6 +29,14 @@ Anastasios~N. Angelopoulos and Stephen Bates.
 \newblock \emph{Foundations and Trends in Machine Learning}, 16\penalty0
   (4):\penalty0 494--591, 2023.
 \newblock \doi{10.1561/2200000101}.
+
+\bibitem[Angelopoulos et~al.(2023)Angelopoulos, Cand{\`e}s, and
+  Tibshirani]{angelopoulos2023pid}
+Anastasios~N. Angelopoulos, Emmanuel~J. Cand{\`e}s, and Ryan~J. Tibshirani.
+\newblock Conformal {PID} control for time series prediction.
+\newblock In \emph{Advances in Neural Information Processing Systems},
+  volume~36, pages 23047--23074. Curran Associates, Inc., 2023.
+\newblock \doi{10.52202/075280-1000}.
 
 \bibitem[Barber et~al.(2023)Barber, Cand{\`e}s, Ramdas, and
   Tibshirani]{barber2023beyond}
@@ -134,6 +142,14 @@ Scott Fujimoto and Shixiang~Shane Gu.
 \newblock URL
   \url{https://proceedings.neurips.cc/paper_files/paper/2021/hash/a8166da05c5a094f7dc03724b41886e5-Abstract.html}.
 
+\bibitem[Gaier et~al.(2018)Gaier, Asteroth, and Mouret]{gaier2018sail}
+Adam Gaier, Alexander Asteroth, and Jean-Baptiste Mouret.
+\newblock Data-efficient design exploration through surrogate-assisted
+  illumination.
+\newblock \emph{Evolutionary Computation}, 26\penalty0 (3):\penalty0 381--410,
+  2018.
+\newblock \doi{10.1162/evco_a_00231}.
+
 \bibitem[Garivier and Moulines(2011)]{garivier2011ducb}
 Aur{\'e}lien Garivier and Eric Moulines.
 \newblock On upper-confidence bound policies for switching bandit problems.
@@ -141,6 +157,22 @@ Aur{\'e}lien Garivier and Eric Moulines.
   Notes in Computer Science}, pages 174--188, Berlin, Heidelberg, 2011.
   Springer Berlin Heidelberg.
 \newblock \doi{10.1007/978-3-642-24412-4_16}.
+
+\bibitem[Gibbs and Cand{\`e}s(2021)]{gibbs2021aci}
+Isaac Gibbs and Emmanuel~J. Cand{\`e}s.
+\newblock Adaptive conformal inference under distribution shift.
+\newblock In \emph{Advances in Neural Information Processing Systems},
+  volume~34, pages 1660--1672. Curran Associates, Inc., 2021.
+\newblock URL
+  \url{https://proceedings.neurips.cc/paper/2021/hash/0d441de75945e5acbc865406fc9a2559-Abstract.html}.
+
+\bibitem[Gibbs and Cand{\`e}s(2024)]{gibbs2024dtaci}
+Isaac Gibbs and Emmanuel~J. Cand{\`e}s.
+\newblock Conformal inference for online prediction with arbitrary distribution
+  shifts.
+\newblock \emph{Journal of Machine Learning Research}, 25\penalty0
+  (162):\penalty0 1--36, 2024.
+\newblock URL \url{https://jmlr.org/papers/v25/22-1218.html}.
 
 \bibitem[Hansen et~al.(2024)Hansen, Su, and Wang]{hansen2023tdmpc2}
 Nicklas Hansen, Hao Su, and Xiaolong Wang.
@@ -187,6 +219,14 @@ Se~Hwan Jeon, Ho~Jae Lee, Seungwoo Hong, and Sangbae Kim.
 \newblock \emph{IEEE Transactions on Robotics}, 42:\penalty0 3469--3488, 2026.
 \newblock \doi{10.1109/TRO.2026.3721669}.
 
+\bibitem[Kent et~al.(2025)Kent, Gaier, Mouret, and Branke]{kent2025bopelites}
+Paul Kent, Adam Gaier, Jean-Baptiste Mouret, and Juergen Branke.
+\newblock Bayesian optimization for quality diversity search with coupled
+  descriptor functions.
+\newblock \emph{IEEE Transactions on Evolutionary Computation}, 29\penalty0
+  (2):\penalty0 302--316, 2025.
+\newblock \doi{10.1109/TEVC.2024.3376733}.
+
 \bibitem[Kidambi et~al.(2020)Kidambi, Rajeswaran, Netrapalli, and
   Joachims]{kidambi2020morel}
 Rahul Kidambi, Aravind Rajeswaran, Praneeth Netrapalli, and Thorsten Joachims.
@@ -203,6 +243,12 @@ Ilya Kostrikov, Ashvin Nair, and Sergey Levine.
   Representations (ICLR)}, 2022.
 \newblock URL \url{https://openreview.net/forum?id=68n2s9ZJWF8}.
 
+\bibitem[Kumar et~al.(2021)Kumar, Fu, Pathak, and Malik]{kumar2021rma}
+Ashish Kumar, Zipeng Fu, Deepak Pathak, and Jitendra Malik.
+\newblock {RMA}: Rapid motor adaptation for legged robots.
+\newblock In \emph{Robotics: Science and Systems XVII}, 2021.
+\newblock \doi{10.15607/RSS.2021.XVII.011}.
+
 \bibitem[Kumar et~al.(2020)Kumar, Zhou, Tucker, and Levine]{kumar2020cql}
 Aviral Kumar, Aurick Zhou, George Tucker, and Sergey Levine.
 \newblock Conservative {Q}-learning for offline reinforcement learning.
@@ -210,6 +256,15 @@ Aviral Kumar, Aurick Zhou, George Tucker, and Sergey Levine.
   volume~33, pages 1179--1191. Curran Associates, Inc., 2020.
 \newblock URL
   \url{https://proceedings.neurips.cc/paper_files/paper/2020/hash/0d2b2061826a5df3221116a5085a6052-Abstract.html}.
+
+\bibitem[Lee et~al.(2020)Lee, Seo, Lee, Lee, and Shin]{lee2020cadm}
+Kimin Lee, Younggyo Seo, Seunghyun Lee, Honglak Lee, and Jinwoo Shin.
+\newblock Context-aware dynamics model for generalization in model-based
+  reinforcement learning.
+\newblock In \emph{Proceedings of the 37th International Conference on Machine
+  Learning (ICML)}, volume 119 of \emph{Proceedings of Machine Learning
+  Research}, pages 5757--5766. PMLR, 2020.
+\newblock URL \url{https://proceedings.mlr.press/v119/lee20g.html}.
 
 \bibitem[Lei et~al.(2018)Lei, G'Sell, Rinaldo, Tibshirani, and
   Wasserman]{lei2018distribution}
@@ -277,6 +332,13 @@ Devesh Nath, Anutam Srinivasan, Haoran Yin, Ruitong Jiang, Jeffrey Fang, and
 \newblock arXiv preprint arXiv:2606.15594, 2026.
 \newblock URL \url{https://arxiv.org/abs/2606.15594}.
 
+\bibitem[Nilsson and Cully(2021)]{nilsson2021pgame}
+Olle Nilsson and Antoine Cully.
+\newblock Policy gradient assisted {MAP-Elites}.
+\newblock In \emph{Proceedings of the Genetic and Evolutionary Computation
+  Conference (GECCO '21)}, pages 866--875. ACM, 2021.
+\newblock \doi{10.1145/3449639.3459304}.
+
 \bibitem[Prudencio et~al.(2024)Prudencio, Maximo, and
   Colombini]{prudencio2024offlinerl}
 Rafael~Figueiredo Prudencio, Marcos R. O.~A. Maximo, and Esther~Luna Colombini.
@@ -285,6 +347,14 @@ Rafael~Figueiredo Prudencio, Marcos R. O.~A. Maximo, and Esther~Luna Colombini.
 \newblock \emph{IEEE Transactions on Neural Networks and Learning Systems},
   35\penalty0 (8):\penalty0 10237--10257, 2024.
 \newblock \doi{10.1109/TNNLS.2023.3250269}.
+
+\bibitem[Rigter et~al.(2022)Rigter, Lacerda, and Hawes]{rigter2022rambo}
+Marc Rigter, Bruno Lacerda, and Nick Hawes.
+\newblock {RAMBO-RL}: Robust adversarial model-based offline reinforcement
+  learning.
+\newblock In \emph{Advances in Neural Information Processing Systems},
+  volume~35, pages 16082--16097. Curran Associates, Inc., 2022.
+\newblock \doi{10.52202/068431-1170}.
 
 \bibitem[Salzmann et~al.(2023)Salzmann, Kaufmann, Arrizabalaga, Pavone,
   Scaramuzza, and Ryll]{salzmann2023neuralmpc}
@@ -296,12 +366,12 @@ Tim Salzmann, Elia Kaufmann, Jon Arrizabalaga, Marco Pavone, Davide Scaramuzza,
   2397--2404, 2023.
 \newblock \doi{10.1109/LRA.2023.3246839}.
 
-\bibitem[Shin et~al.(2023)Shin, Ramdas, and Rinaldo]{shin2023edetectors}
+\bibitem[Shin et~al.(2024)Shin, Ramdas, and Rinaldo]{shin2023edetectors}
 Jaehyeok Shin, Aaditya Ramdas, and Alessandro Rinaldo.
 \newblock E-detectors: A nonparametric framework for sequential change
   detection.
 \newblock \emph{The New England Journal of Statistics in Data Science},
-  2\penalty0 (2):\penalty0 229--260, 2023.
+  2\penalty0 (2):\penalty0 229--260, 2024.
 \newblock \doi{10.51387/23-NEJSDS51}.
 
 \bibitem[Singh(2026)]{singh2026rightranking}
@@ -383,5 +453,15 @@ Tianhe Yu, Garrett Thomas, Lantao Yu, Stefano Ermon, James Zou, Sergey Levine,
   volume~33, pages 14129--14142. Curran Associates, Inc., 2020.
 \newblock URL
   \url{https://proceedings.neurips.cc/paper_files/paper/2020/file/a322852ce0df73e204b7e67cbbef0d0a-Paper.pdf}.
+
+\bibitem[Yu et~al.(2021)Yu, Kumar, Rafailov, Rajeswaran, Levine, and
+  Finn]{yu2021combo}
+Tianhe Yu, Aviral Kumar, Rafael Rafailov, Aravind Rajeswaran, Sergey Levine,
+  and Chelsea Finn.
+\newblock {COMBO}: Conservative offline model-based policy optimization.
+\newblock In \emph{Advances in Neural Information Processing Systems},
+  volume~34, pages 28954--28967. Curran Associates, Inc., 2021.
+\newblock URL
+  \url{https://proceedings.neurips.cc/paper/2021/hash/f29a179746902e331572c483c45e5086-Abstract.html}.
 
 \end{thebibliography}

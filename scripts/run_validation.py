@@ -297,7 +297,14 @@ def _train_and_calibrate(
     )
 
     calibrators = fit_calibrators(
-        world_model, cal_eps, cfg, np.random.default_rng(cfg.seed + 3), device, descriptor_fn
+        world_model,
+        cal_eps,
+        cfg,
+        np.random.default_rng(cfg.seed + 3),
+        device,
+        descriptor_fn,
+        val_episodes=wm_val_eps,
+        use_mc_targets_for_horizon=True,
     )
     val_slices_w = sample_calibration_slices(
         wm_val_eps,

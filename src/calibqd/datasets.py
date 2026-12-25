@@ -784,6 +784,149 @@ def sample_uniform_state_actions(
     return states[idx], actions[idx]
 
 
+def sample_uniform_transitions(
+    episodes: Sequence[Episode],
+    max_samples: int,
+    rng: np.random.Generator,
+) -> tuple[Float32Array, Float32Array, Float32Array, Float32Array, NDArray[np.bool_]]:
+    """Sample paired (s, a, r, s', done) transitions uniformly across training episodes."""
+    if not episodes:
+        raise ValueError("episodes must be non-empty.")
+    if max_samples < 1:
+        raise ValueError(f"max_samples must be >= 1; got {max_samples}.")
+    states = np.concatenate([ep.states for ep in episodes], axis=0)
+    actions = np.concatenate([ep.actions for ep in episodes], axis=0)
+    rewards = np.concatenate([ep.rewards for ep in episodes], axis=0)
+    next_states = np.concatenate([ep.next_states for ep in episodes], axis=0)
+    dones = np.concatenate([ep.dones for ep in episodes], axis=0)
+    if states.shape[0] <= max_samples:
+        return states, actions, rewards, next_states, dones
+    idx = rng.choice(states.shape[0], size=max_samples, replace=False)
+    return states[idx], actions[idx], rewards[idx], next_states[idx], dones[idx]
+
+
+def compute_train_desc_ranges(
+    episodes: Sequence[Episode],
+    *,
+    q_lo: float = 0.02,
+    q_hi: float = 0.98,
+    pad_frac: float = 0.05,
+    min_span: float = 0.05,
+    clip_bounds: tuple[float, float] = (0.0, 1.0),
+) -> tuple[tuple[float, float], ...]:
+    """Fit QD archive descriptor ranges strictly from training-split episode quantiles."""
+    if not episodes:
+        raise ValueError("episodes must be non-empty.")
+    if not (0.0 <= q_lo < q_hi <= 1.0):
+        raise ValueError(f"Require 0 <= q_lo < q_hi <= 1; got ({q_lo}, {q_hi}).")
+    if min_span <= 0.0 or not math.isfinite(min_span):
+        raise ValueError(f"min_span must be finite and positive; got {min_span}.")
+    descs = np.stack([np.asarray(ep.descriptor, dtype=np.float64) for ep in episodes], axis=0)
+    lo_clip, hi_clip = float(clip_bounds[0]), float(clip_bounds[1])
+    ranges: list[tuple[float, float]] = []
+    for d_idx in range(descs.shape[1]):
+        col = descs[:, d_idx]
+        lo = float(np.quantile(col, q_lo))
+        hi = float(np.quantile(col, q_hi))
+        span = max(hi - lo, min_span)
+        pad = pad_frac * span
+        c = 0.5 * (lo + hi)
+        r_lo = max(lo_clip, min(lo - pad, c - 0.5 * min_span))
+        r_hi = min(hi_clip, max(hi + pad, c + 0.5 * min_span))
+        if r_hi - r_lo < 1e-4:
+            r_lo, r_hi = lo_clip, hi_clip
+        ranges.append((float(r_lo), float(r_hi)))
+    return tuple(ranges)
+
+
+def measure_descriptor_coverage(
+    subset_episodes: Sequence[Episode],
+    full_episodes: Sequence[Episode],
+    *,
+    grid_bins: int = 5,
+) -> float:
+    """Return fraction of occupied training descriptor bins covered by subset_episodes."""
+    if not subset_episodes or not full_episodes:
+        raise ValueError("subset_episodes and full_episodes must be non-empty.")
+    if grid_bins < 1:
+        raise ValueError(f"grid_bins must be >= 1; got {grid_bins}.")
+    full_d = np.stack([np.asarray(ep.descriptor, dtype=np.float64) for ep in full_episodes], axis=0)
+    sub_d = np.stack([np.asarray(ep.descriptor, dtype=np.float64) for ep in subset_episodes], axis=0)
+    edges = [
+        np.quantile(full_d[:, j], np.linspace(0.0, 1.0, grid_bins + 1)[1:-1])
+        for j in range(full_d.shape[1])
+    ]
+
+    def _bin_keys(arr: np.ndarray) -> set[tuple[int, ...]]:
+        cols = [np.searchsorted(edges[j], arr[:, j], side="right") for j in range(arr.shape[1])]
+        return {tuple(int(cols[j][i]) for j in range(arr.shape[1])) for i in range(arr.shape[0])}
+
+    full_bins = _bin_keys(full_d)
+    if not full_bins:
+        return 0.0
+    return float(len(full_bins & _bin_keys(sub_d)) / len(full_bins))
+
+
+def sample_return_weighted_state_actions(
+    episodes: Sequence[Episode],
+    max_samples: int,
+    rng: np.random.Generator,
+    *,
+    grid_bins: int = 5,
+    beta: float = 1.5,
+    weight_clip: tuple[float, float] = (0.2, 5.0),
+) -> tuple[Float32Array, Float32Array, Float32Array]:
+    """Sample (states, actions, weights) with behavior-stratified return weighting strictly on train data.
+
+    Bins episodes across a coarse quantile grid in descriptor space so every behavioral mode stays
+    represented while higher-return episodes within each mode receive exponentially higher weight.
+    """
+    if not episodes:
+        raise ValueError("episodes must be non-empty.")
+    if max_samples < 1:
+        raise ValueError(f"max_samples must be >= 1; got {max_samples}.")
+    if not math.isfinite(beta) or beta < 0.0:
+        raise ValueError(f"beta must be finite and non-negative; got {beta}.")
+
+    descs = np.stack([np.asarray(ep.descriptor, dtype=np.float64) for ep in episodes], axis=0)
+    ep_returns = np.asarray([float(np.sum(ep.rewards)) for ep in episodes], dtype=np.float64)
+    edges = [
+        np.quantile(descs[:, j], np.linspace(0.0, 1.0, grid_bins + 1)[1:-1])
+        for j in range(descs.shape[1])
+    ]
+    bin_cols = [np.searchsorted(edges[j], descs[:, j], side="right") for j in range(descs.shape[1])]
+    bin_groups: dict[tuple[int, ...], list[int]] = {}
+    for idx in range(len(episodes)):
+        key = tuple(int(bin_cols[j][idx]) for j in range(descs.shape[1]))
+        bin_groups.setdefault(key, []).append(idx)
+
+    global_mean = float(np.mean(ep_returns))
+    global_std = max(float(np.std(ep_returns)), 1e-6)
+    ep_weights = np.ones(len(episodes), dtype=np.float64)
+    w_lo, w_hi = float(weight_clip[0]), float(weight_clip[1])
+    for idxs in bin_groups.values():
+        if len(idxs) >= 3:
+            r_bin = ep_returns[idxs]
+            mu = float(np.mean(r_bin))
+            sd = max(float(np.std(r_bin)), 1e-6)
+        else:
+            mu, sd = global_mean, global_std
+        for i in idxs:
+            z = (ep_returns[i] - mu) / sd
+            ep_weights[i] = float(np.clip(math.exp(beta * float(np.clip(z, -4.0, 4.0))), w_lo, w_hi))
+
+    states = np.concatenate([ep.states for ep in episodes], axis=0)
+    actions = np.concatenate([ep.actions for ep in episodes], axis=0)
+    weights = np.concatenate(
+        [np.full(ep.states.shape[0], ep_weights[i], dtype=np.float32) for i, ep in enumerate(episodes)],
+        axis=0,
+    )
+    if states.shape[0] <= max_samples:
+        return states, actions, weights
+    idx = rng.choice(states.shape[0], size=max_samples, replace=False)
+    return states[idx], actions[idx], weights[idx]
+
+
 def sample_initial_states(
     episodes: Sequence[Episode],
     count: int,

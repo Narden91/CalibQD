@@ -1171,13 +1171,21 @@ def test_always_on_mpc_warmstart_and_receding_horizon(monkeypatch: pytest.Monkey
     assert adapter.fit()
     cfg_rew_only = replace(cfg_adapt, mppi_reward_adapt=True, mppi_value_discount_under_shift=1.0)
     cfg_disc_only = replace(cfg_adapt, mppi_reward_adapt=False, mppi_value_discount_under_shift=0.5)
+    # Scalar reward offset delta_r cancels identically in MPPI softmax/std and is intentionally omitted from score_mppi_batch.
     base_score_rew = float(
         score_mppi_batch(wm, s0, prior_seq, desc.unsqueeze(0), cfg_rew_only, residual_adapter=adapter, adapted=False, beta_uncertainty=0.0).item()
     )
-    adapt_score_rew = float(
+    adapt_score_rew_on = float(
         score_mppi_batch(wm, s0, prior_seq, desc.unsqueeze(0), cfg_rew_only, residual_adapter=adapter, adapted=True, beta_uncertainty=0.0).item()
     )
-    assert adapt_score_rew > base_score_rew
+    adapt_score_rew_off = float(
+        score_mppi_batch(
+            wm, s0, prior_seq, desc.unsqueeze(0), replace(cfg_rew_only, mppi_reward_adapt=False),
+            residual_adapter=adapter, adapted=True, beta_uncertainty=0.0,
+        ).item()
+    )
+    assert math.isfinite(base_score_rew)
+    assert adapt_score_rew_on == pytest.approx(adapt_score_rew_off, abs=1e-6)
 
     base_score_disc = float(
         score_mppi_batch(wm, s0, prior_seq, desc.unsqueeze(0), cfg_disc_only, residual_adapter=adapter, adapted=False, beta_uncertainty=0.0).item()
@@ -2035,6 +2043,899 @@ def test_value_spread_mode_and_adapted_niche_eta_hooks() -> None:
     expected_shift = 0.50 * (ag_cfg.gamma ** (2 * ag_cfg.online_window)) * delta_v * float(wm.return_std.item())
     assert np.allclose(q_0_after, q_0, atol=1e-5)
     assert np.allclose(q_50_after - q_50_before, expected_shift, atol=1e-4)
+
+
+def test_phase0_cusum_unconditional_bonferroni_e_value() -> None:
+    """Unconditional Bonferroni p_t = min(1, 2*min(p_td, p_dyn)) keeps E[e(p_t)] < 1 on independent steps."""
+    rng = np.random.default_rng(12345)
+    n = 200_000
+    p_td = rng.random(n)
+    p_dyn = rng.random(n)
+    p_bonf = np.minimum(1.0, 2.0 * np.minimum(p_td, p_dyn))
+    kappa, p_min = 0.30, 0.005
+    e_vals = kappa * (np.maximum(p_bonf, p_min) ** (kappa - 1.0))
+    assert float(np.mean(p_bonf <= 0.05)) <= 0.052
+    assert float(np.mean(e_vals)) < 0.88
+
+    # Verify DualProcessAgent applies unconditional Bonferroni for t > 2w even when cusum_dyn_rmse_gate_ratio is huge.
+    torch.manual_seed(0)
+    state_dim, action_dim, desc_dim, latent_dim = 4, 2, 2, 8
+    wm = ValueEnsemble(
+        state_dim=state_dim,
+        action_dim=action_dim,
+        desc_dim=desc_dim,
+        config=WorldModelConfig(
+            latent_dim=latent_dim, hidden_dim=16, ensemble_size=2, horizon=3, online_window=2, use_state_delta_anchor=True
+        ),
+    )
+    with torch.no_grad():
+        for mod in (wm.encoder, wm.dynamics_heads, wm.reward_heads, wm.aux_heads, wm.value_heads, wm.state_delta_anchor):
+            assert mod is not None
+            for p in mod.parameters():
+                p.zero_()
+    cal = MondrianEnsembleCalibrator(ConformalConfig(alpha=0.10, num_strata=1, fallback_strata=1, min_stratum_episodes=40, pac_delta=None))
+    cal.fit_horizon(
+        2,
+        pred_returns=np.zeros(40, dtype=np.float64),
+        target_returns=np.arange(1, 41, dtype=np.float64),
+        raw_spreads=np.ones(40, dtype=np.float64),
+        dyn_rmse_threshold=100.0,
+        cal_dyn_errs=np.full(40, 0.2, dtype=np.float64),
+    )
+    actor = LatentActor(latent_dim, desc_dim, action_dim, hidden_dim=16)
+    descs = torch.tensor([[0.0, 0.0], [1.0, 1.0]], dtype=torch.float32)
+    agent = DualProcessAgent(
+        actor,
+        wm,
+        cal,
+        descs,
+        config=AgentConfig(
+            online_window=2,
+            confirm_windows=5,
+            cusum_dyn_rmse_gate_ratio=10.0,  # Would suppress dyn RMSE under legacy data-dependent gating.
+            conformal_cusum_kappa=0.30,
+            conformal_cusum_drift=0.05,
+            conformal_cusum_threshold=10.0,
+        ),
+        uncertainty_source="value",
+    )
+    agent.reset_episode()
+    s0 = torch.zeros(state_dim)
+    a0 = torch.zeros(action_dim)
+    ns_mild = torch.tensor([0.5, 0.0, 0.0, 0.0])  # norm_r = 0.25 > 0.20 (p_dyn = 1/41), well below 10 * dyn_thr
+    for step in range(6):
+        agent.act(s0)
+        agent.observe_transition(s0, a0, 0.0, ns_mild if step >= 4 else s0)
+    agent.act(s0)  # _step = 7 > 2*w = 4
+    assert agent._cusum_score > 0.0
+
+
+def test_phase0_delta_r_invariance_tier2_and_mppi_and_td_usage() -> None:
+    """Scalar delta_r leaves Tier-2 UCB rankings and RA-MPPI actions invariant while adjusting adapted TD monitoring."""
+    from calibqd.agent import run_mppi_plan_with_mean
+
+    torch.manual_seed(7)
+    state_dim, action_dim, desc_dim, latent_dim = 4, 2, 2, 8
+    wm = ValueEnsemble(
+        state_dim=state_dim,
+        action_dim=action_dim,
+        desc_dim=desc_dim,
+        config=WorldModelConfig(
+            latent_dim=latent_dim, hidden_dim=16, ensemble_size=3, horizon=4, online_window=2, use_state_delta_anchor=True
+        ),
+    )
+    cal = MondrianEnsembleCalibrator(ConformalConfig(alpha=0.10, num_strata=1, fallback_strata=1, min_stratum_episodes=20, pac_delta=None))
+    cal.fit_horizon(2, np.zeros(20), np.linspace(0.1, 2.0, 20), np.ones(20))
+    actor = LatentActor(latent_dim, desc_dim, action_dim, hidden_dim=16)
+    descs = torch.tensor([[0.0, 0.0], [0.5, 0.5], [1.0, 1.0]], dtype=torch.float32)
+    cfg = AgentConfig(online_window=2, residual_min_steps=2, mppi_horizon=3, mppi_samples=8, mppi_iterations=2, mppi_reward_adapt=True)
+
+    s0 = torch.randn(state_dim)
+    a0 = torch.zeros(action_dim)
+
+    def _build_with_reward(raw_r: float) -> DualProcessAgent:
+        ag = DualProcessAgent(actor, wm, cal, descs, config=cfg, uncertainty_source="rms")
+        ag.reset_episode()
+        for _ in range(3):
+            ag.observe_transition(s0, a0, raw_r, s0 + 0.3)
+        return ag
+
+    ag_zero = _build_with_reward(0.0)
+    ag_high = _build_with_reward(15.0)
+    assert abs(ag_high.residual_adapter.predict_reward_offset() - ag_zero.residual_adapter.predict_reward_offset()) > 1.0
+
+    q_zero, u_zero = ag_zero._evaluate_niches(s0)
+    q_high, u_high = ag_high._evaluate_niches(s0)
+    assert np.allclose(q_zero, q_high, atol=1e-6)
+    assert np.allclose(u_zero, u_high, atol=1e-6)
+
+    torch.manual_seed(99)
+    act_zero, adp_z, _ = run_mppi_plan_with_mean(
+        wm, s0, descs[0], cfg, residual_adapter=ag_zero.residual_adapter, adapt_residual=True
+    )
+    torch.manual_seed(99)
+    act_high, adp_h, _ = run_mppi_plan_with_mean(
+        wm, s0, descs[0], cfg, residual_adapter=ag_high.residual_adapter, adapt_residual=True
+    )
+    assert adp_z
+    assert adp_h
+    assert torch.allclose(act_zero, act_high, atol=1e-6)
+
+    # Adapted window TD monitoring MUST reflect delta_r non-trivially.
+    td_zero = ag_zero._compute_adapted_window_td_details(s0)
+    td_high = ag_high._compute_adapted_window_td_details(s0)
+    assert td_zero is not None
+    assert td_high is not None
+    assert not math.isclose(td_zero[2], td_high[2], abs_tol=1e-3)
+
+
+def test_phase0_switch_margin_zero_pre_flush_and_rejected_ucb_counts() -> None:
+    """Verify switch_margin=0.0 blocks inferior backups, rejected switches preserve _ucb_counts, and flush precedes selection."""
+    torch.manual_seed(11)
+    state_dim, action_dim, desc_dim, latent_dim = 4, 2, 2, 8
+    wm = ValueEnsemble(
+        state_dim=state_dim,
+        action_dim=action_dim,
+        desc_dim=desc_dim,
+        config=WorldModelConfig(
+            latent_dim=latent_dim, hidden_dim=16, ensemble_size=2, horizon=3, online_window=2, use_state_delta_anchor=True
+        ),
+    )
+    with torch.no_grad():
+        for mod in (wm.encoder, wm.dynamics_heads, wm.reward_heads, wm.aux_heads, wm.value_heads, wm.state_delta_anchor):
+            assert mod is not None
+            for p in mod.parameters():
+                p.zero_()
+        # Make niche 0 strictly higher-valued than niche 1 in BOTH value_heads (unadapted)
+        # and reward_heads (adapted Eq. 13) so switch_margin=0.0 must reject switching to niche 1.
+        for ln in wm.value_heads.norms:
+            ln.weight.fill_(1.0)
+        wm.value_heads.linears[0].weight[:, -desc_dim:, 0] = -1.0
+        wm.value_heads.linears[1].weight[:, 0, 0] = 1.0
+        wm.value_heads.out_layer.weight[:, 0, 0] = 5.0
+        for ln in wm.reward_heads.norms:
+            ln.weight.fill_(1.0)
+        wm.reward_heads.linears[0].weight[:, -action_dim, 0] = 1.0
+        wm.reward_heads.linears[0].weight[:, -action_dim, 1] = -1.0
+        wm.reward_heads.linears[1].weight[:, 0, 0] = 1.0
+        wm.reward_heads.linears[1].weight[:, 1, 1] = 1.0
+        wm.reward_heads.out_layer.weight[:, 0, 0] = 5.0
+    cal = MondrianEnsembleCalibrator(ConformalConfig(alpha=0.10, num_strata=1, fallback_strata=1, min_stratum_episodes=20, pac_delta=None))
+    cal.fit_horizon(
+        2,
+        pred_returns=np.zeros(20),
+        target_returns=np.full(20, 0.1),
+        raw_spreads=np.ones(20),
+        cal_dyn_errs=np.full(20, 0.2),
+    )
+
+    class _ConstPolicy(torch.nn.Module):
+        def __init__(self, val: float) -> None:
+            super().__init__()
+            self.val = val
+            self.uses_raw_state = True
+            self.dummy = torch.nn.Parameter(torch.zeros(1))
+
+        def forward(self, z: torch.Tensor, state: torch.Tensor | None = None) -> torch.Tensor:
+            ref = state if state is not None else z
+            return torch.full((ref.shape[0], action_dim), self.val, device=ref.device, dtype=ref.dtype)
+
+    nom_pol = _ConstPolicy(+1.0)
+    actor = LatentActor(latent_dim, desc_dim, action_dim, hidden_dim=16, base_policy=_ConstPolicy(-1.0))
+    descs = torch.tensor([[0.0, 0.0], [2.0, 2.0]], dtype=torch.float32)
+
+    # 1. switch_margin=0.0 rejects inferior backup and does NOT increment _ucb_counts.
+    ag_strict = DualProcessAgent(
+        actor,
+        wm,
+        cal,
+        descs,
+        config=AgentConfig(
+            online_window=2,
+            confirm_windows=1,
+            switch_margin=0.0,
+            mppi_horizon=2,
+            mppi_samples=4,
+            mppi_iterations=1,
+            residual_min_steps=2,
+        ),
+        uncertainty_source="value",
+        nominal_policy=nom_pol,
+    )
+    ag_strict.reset_episode()
+    s0 = torch.zeros(state_dim)
+    a0 = torch.zeros(action_dim)
+    ns_fault = torch.tensor([2.0, 0.0, 0.0, 0.0])
+
+    # Pre-load 2 stale nominal transitions + 2 fault transitions; verify flush runs BEFORE _select_niche_ucb_with_scores.
+    seen_buf_lens: list[int] = []
+    orig_select = ag_strict._select_niche_ucb_with_scores
+
+    def _spy_select(*args: object, **kwargs: object) -> tuple[int, float, float, float]:
+        seen_buf_lens.append(len(ag_strict.residual_adapter))
+        return orig_select(*args, **kwargs)  # type: ignore[arg-type]
+
+    ag_strict._select_niche_ucb_with_scores = _spy_select  # type: ignore[method-assign]
+    ag_strict.act(s0)
+    ag_strict.observe_transition(s0, a0, 0.0, s0)
+    ag_strict.act(s0)
+    ag_strict.observe_transition(s0, a0, 0.0, s0)
+    ag_strict.act(s0)  # step 3: clean window
+    ag_strict.observe_transition(s0, a0, 50.0, ns_fault)
+    ag_strict.act(s0)
+    ag_strict.observe_transition(s0, a0, 50.0, ns_fault)
+    _, info_rej = ag_strict.act(s0)  # step 5: alarm triggers; flush runs before selection!
+    assert seen_buf_lens == [2], f"Expected buffer flushed from 4 -> 2 before selection; got {seen_buf_lens}"
+    assert info_rej.mode == "system2_ra_mppi"
+    assert ag_strict._active_niche == 0
+    assert np.allclose(ag_strict._ucb_counts, np.zeros(2))
+
+    # 2. switch_margin=None explicitly allows switching even when backup scores below nominal.
+    ag_bypass = DualProcessAgent(
+        actor,
+        wm,
+        cal,
+        descs,
+        config=AgentConfig(online_window=2, confirm_windows=1, switch_margin=None, mppi_horizon=2, mppi_samples=4, mppi_iterations=1),
+        uncertainty_source="value",
+    )
+    ag_bypass.reset_episode()
+    for _ in range(2):
+        ag_bypass.act(s0)
+        ag_bypass.observe_transition(s0, a0, 50.0, s0)
+    _, info_sw = ag_bypass.act(s0)
+    assert info_sw.mode == "niche_switch"
+    assert info_sw.active_niche == 1
+    assert ag_bypass._ucb_counts[1] == pytest.approx(1.0)
+
+
+def test_phase0_mpr_cell0_nominal_parity_and_always_on_stride() -> None:
+    """Verify MPR scores cell 0 using nominal_policy (not prior_policy) and AlwaysOnMPCBaseline honors replan_stride."""
+    from calibqd.baselines import MultiPolicyRouterBaseline
+
+    torch.manual_seed(3)
+    state_dim, action_dim, desc_dim, latent_dim = 4, 2, 2, 8
+    wm = ValueEnsemble(
+        state_dim=state_dim,
+        action_dim=action_dim,
+        desc_dim=desc_dim,
+        config=WorldModelConfig(latent_dim=latent_dim, hidden_dim=16, ensemble_size=2, horizon=3, online_window=2, use_state_delta_anchor=True),
+    )
+
+    class _ConstPolicy(torch.nn.Module):
+        def __init__(self, val: float) -> None:
+            super().__init__()
+            self.val = val
+            self.uses_raw_state = True
+            self.dummy = torch.nn.Parameter(torch.zeros(1))
+
+        def forward(self, z: torch.Tensor, state: torch.Tensor | None = None) -> torch.Tensor:
+            ref = state if state is not None else z
+            return torch.full((ref.shape[0], action_dim), self.val, device=ref.device, dtype=ref.dtype)
+
+    prior_neg = _ConstPolicy(-0.8)
+    nom_pos = _ConstPolicy(+0.8)
+    spec = PolicySpec(latent_dim=latent_dim, hidden_dim=4, action_dim=action_dim)
+    elites = np.zeros((2, spec.param_dim), dtype=np.float32)
+    descs = np.array([[0.0, 0.0], [1.0, 1.0]], dtype=np.float32)
+    cfg = AgentConfig(online_window=2, mppi_horizon=3, mppi_samples=4, mppi_iterations=1, s2_replan_stride=2)
+
+    mpr_with_nom = MultiPolicyRouterBaseline(
+        wm, elites, descs, spec, calibrator=None, config=cfg, base_policy=prior_neg, nominal_policy=nom_pos
+    )
+    mpr_only_nom = MultiPolicyRouterBaseline(
+        wm, elites, descs, spec, calibrator=None, config=cfg, base_policy=nom_pos, nominal_policy=nom_pos
+    )
+    s0 = torch.zeros(state_dim)
+    q_with, _ = mpr_with_nom._evaluate_elites(s0)
+    q_ref, _ = mpr_only_nom._evaluate_elites(s0)
+    assert q_with[0] == pytest.approx(q_ref[0], abs=1e-5)
+
+    ao_stride2 = AlwaysOnMPCBaseline(
+        wm,
+        descs[0],
+        config=cfg,
+        beta_uncertainty=0.0,
+        adapt_residual=False,
+        mppi_horizon=3,
+        mppi_samples=4,
+        mppi_iterations=1,
+        replan_stride=2,
+    )
+    ao_stride2.reset_episode()
+    _, _ = ao_stride2.act(s0)
+    assert len(ao_stride2._action_queue) == 1
+    expected_next = ao_stride2._action_queue[0].clone()
+    act2, info2 = ao_stride2.act(s0)
+    assert torch.allclose(act2, expected_next, atol=1e-6)
+    assert info2.mode == "system2_mpc"
+    assert len(ao_stride2._action_queue) == 0
+
+
+def test_phase0_leak_free_val_fitted_calibration_and_mc_horizon() -> None:
+    """Verify val_episodes fits (val_ref, dyn_ref, spread_floor, bin_edges) independently of cal_episodes."""
+    from calibqd.config import CalibQDConfig
+    from calibqd.datasets import Episode
+    from calibqd.metrics import fit_calibrators
+
+    torch.manual_seed(5)
+    rng = np.random.default_rng(5)
+    state_dim, action_dim, desc_dim = 4, 2, 2
+    cfg = CalibQDConfig(
+        world_model=WorldModelConfig(latent_dim=8, hidden_dim=16, ensemble_size=2, horizon=4, online_window=2, use_state_delta_anchor=True),
+        conformal=ConformalConfig(alpha=0.10, pac_delta=0.10, num_strata=2, fallback_strata=2, min_stratum_episodes=10),
+        agent=AgentConfig(online_window=2),
+    )
+    wm = ValueEnsemble(state_dim=state_dim, action_dim=action_dim, desc_dim=desc_dim, config=cfg.world_model)
+
+    def _make_eps(n_eps: int, scale: float, mc_offset: float) -> list[Episode]:
+        eps: list[Episode] = []
+        for idx in range(n_eps):
+            t_len = 6
+            st = rng.normal(0.0, scale, size=(t_len, state_dim)).astype(np.float32)
+            act = rng.uniform(-1.0, 1.0, size=(t_len, action_dim)).astype(np.float32)
+            rew = np.ones(t_len, dtype=np.float32)
+            ns = st + 0.1
+            dones = np.zeros(t_len, dtype=np.bool_)
+            dones[-1] = True
+            mc = np.full(t_len, mc_offset, dtype=np.float32)
+            aux = np.zeros((t_len, 2), dtype=np.float32)
+            desc = np.array([0.5, 0.5], dtype=np.float32)
+            eps.append(
+                Episode(
+                    states=st,
+                    actions=act,
+                    rewards=rew,
+                    next_states=ns,
+                    dones=dones,
+                    episode_id=f"ep_{idx}",
+                    mc_returns=mc,
+                    aux_targets=aux,
+                    descriptor=desc,
+                )
+            )
+        return eps
+
+    val_eps = _make_eps(30, scale=1.0, mc_offset=5.0)
+    cal_eps_a = _make_eps(30, scale=1.0, mc_offset=10.0)
+    cal_eps_b = _make_eps(30, scale=2.5, mc_offset=200.0)
+
+    cals_a = fit_calibrators(
+        wm, cal_eps_a, cfg, np.random.default_rng(10), torch.device("cpu"),
+        sources=("rms",), val_episodes=val_eps, use_mc_targets_for_horizon=True,
+    )
+    cals_b = fit_calibrators(
+        wm, cal_eps_b, cfg, np.random.default_rng(10), torch.device("cpu"),
+        sources=("rms",), val_episodes=val_eps, use_mc_targets_for_horizon=True,
+    )
+    tbl_w_a = cals_a["rms"].get_table(2)
+    tbl_w_b = cals_b["rms"].get_table(2)
+    # Preprocessing fitted strictly on val_eps must be identical regardless of cal_eps_a vs cal_eps_b.
+    assert tbl_w_a.value_ref_scale == pytest.approx(tbl_w_b.value_ref_scale)
+    assert tbl_w_a.state_delta_ref_scale == pytest.approx(tbl_w_b.state_delta_ref_scale)
+    assert tbl_w_a.spread_floor == pytest.approx(tbl_w_b.spread_floor)
+    assert np.allclose(tbl_w_a.bin_edges, tbl_w_b.bin_edges)
+
+    # At horizon H=4 with use_mc_targets_for_horizon=True, larger mc_offset=200 inflates calibration scale vs mc_offset=10.
+    tbl_h_a = cals_a["rms"].get_table(4)
+    tbl_h_b = cals_b["rms"].get_table(4)
+    assert float(np.median(tbl_h_b.scales)) > float(np.median(tbl_h_a.scales)) * 5.0
+
+
+def test_phase0_end_to_end_timing_warmup_and_ddof1() -> None:
+    """Verify evaluate_agent_in_env includes observe_transition timing, runs untimed warmup, and uses ddof=1 std."""
+    import time as _time
+
+    from calibqd.environments import DynamicsPerturbation, evaluate_agent_in_env
+
+    class _FakeEnv:
+        def __init__(self) -> None:
+            self._ep_calls = 0
+            self._step = 0
+            self._ep_rewards = [1.0, 4.0, 7.0]
+
+        def reset(self, seed: int | None = None) -> tuple[np.ndarray, dict[str, object]]:
+            self._step = 0
+            self._seed = seed
+            return np.zeros(4, dtype=np.float32), {}
+
+        def step(self, action: np.ndarray) -> tuple[np.ndarray, float, bool, bool, dict[str, object]]:
+            del action
+            self._step += 1
+            rew = 0.0 if self._seed == 100_009 else self._ep_rewards[(self._seed or 0) - 10]
+            return np.zeros(4, dtype=np.float32), float(rew), self._step >= 2, False, {}
+
+        def close(self) -> None:
+            return None
+
+    class _SlowObserveAgent:
+        def __init__(self) -> None:
+            self.resets = 0
+            self.obs_calls = 0
+
+        def reset_episode(self) -> None:
+            self.resets += 1
+
+        def act(self, obs: torch.Tensor) -> tuple[np.ndarray, dict[str, object]]:
+            del obs
+            return np.zeros(2, dtype=np.float32), {"mode": "system1"}
+
+        def observe_transition(self, s: torch.Tensor, a: torch.Tensor, r: float, ns: torch.Tensor) -> None:
+            del s, a, r, ns
+            self.obs_calls += 1
+            _time.sleep(0.002)
+
+    env = _FakeEnv()
+    agent = _SlowObserveAgent()
+    summary = evaluate_agent_in_env(
+        "Fake-v0",
+        agent,
+        DynamicsPerturbation(name="nominal"),
+        num_episodes=3,
+        max_steps=5,
+        seed=10,
+        device=torch.device("cpu"),
+        env=env,
+        warmup_steps=2,
+    )
+    assert agent.resets == 4  # 1 warmup + 3 timed episodes
+    assert summary.episode_returns == (2.0, 8.0, 14.0)
+    assert summary.std_return == pytest.approx(float(np.std([2.0, 8.0, 14.0], ddof=1)), rel=1e-6)
+    assert summary.mean_observe_ms >= 1.0
+    assert summary.mean_step_ms == pytest.approx(summary.mean_act_ms + summary.mean_observe_ms, rel=1e-6)
+    assert summary.mean_post_fault_return is None
+
+
+def test_milestone1_servo_perturbation_and_post_fault_return() -> None:
+    """Verify affine position-servo scaling preserves ctrl equilibrium and sudden faults log post_fault_return."""
+    from calibqd.environments import evaluate_agent_in_env
+
+    class _DummyBox:
+        def __init__(self, dim: int) -> None:
+            self.shape = (dim,)
+            self.low = np.full(dim, -1.0, dtype=np.float32)
+            self.high = np.full(dim, 1.0, dtype=np.float32)
+            self.dtype = np.float32
+
+    class _ServoModel:
+        def __init__(self) -> None:
+            self.body_mass = np.array([1.0, 2.0], dtype=np.float64)
+            self.body_inertia = np.array([[1.0, 1.0, 1.0], [2.0, 2.0, 2.0]], dtype=np.float64)
+            self.geom_friction = np.array([[1.0, 0.1, 0.01]], dtype=np.float64)
+            # Actuator 0 and 1 are position servos (biastype=1); actuator 2 is a torque motor (biastype=0).
+            self.actuator_biastype = np.array([1, 1, 0], dtype=np.int32)
+            self.actuator_gainprm = np.array([[10.0, 0.0], [2.0, 0.0], [1.0, 0.0]], dtype=np.float64)
+            self.actuator_biasprm = np.array([[0.0, -10.0, 0.0], [0.0, -2.0, 0.0], [0.0, 0.0, 0.0]], dtype=np.float64)
+
+    class _ServoEnv:
+        def __init__(self) -> None:
+            self.action_space = _DummyBox(3)
+            self.observation_space = _DummyBox(4)
+            self.model = _ServoModel()
+            self.data = None
+            self.recorded_actions: list[np.ndarray] = []
+            self._step = 0
+
+        @property
+        def unwrapped(self) -> _ServoEnv:
+            return self
+
+        def reset(self, *, seed: int | None = None, options=None):
+            del seed, options
+            self._step = 0
+            return np.zeros(4, dtype=np.float32), {}
+
+        def step(self, action):
+            self.recorded_actions.append(np.array(action, copy=True))
+            self._step += 1
+            rew = 10.0 if self._step <= 2 else 1.0
+            return np.zeros(4, dtype=np.float32), rew, self._step >= 5, False, {}
+
+        def close(self) -> None:
+            pass
+
+    env = _ServoEnv()
+    pert = DynamicsPerturbation("sudden_servo_0.7x", actuator_gain=0.7, fault_onset_step=2)
+    wrapper = PerturbedMuJoCoWrapper(env, pert)
+    act = np.array([0.8, -0.6, 0.5], dtype=np.float32)
+
+    # Pre-onset (steps 0, 1): nominal stiffness and unscaled actions.
+    wrapper.step(act)
+    wrapper.step(act)
+    assert np.allclose(env.model.actuator_gainprm[:, 0], [10.0, 2.0, 1.0])
+    assert np.allclose(env.model.actuator_biasprm[:, 1], [-10.0, -2.0, 0.0])
+    assert np.allclose(env.recorded_actions[-1], [0.8, -0.6, 0.5])
+
+    # Post-onset (step 2): servos scale gainprm/biasprm jointly without shrinking ctrl; torque motor scales ctrl.
+    wrapper.step(act)
+    assert np.allclose(env.model.actuator_gainprm[:, 0], [7.0, 1.4, 1.0])
+    assert np.allclose(env.model.actuator_biasprm[:, 1], [-7.0, -1.4, 0.0])
+    assert np.allclose(env.recorded_actions[-1], [0.8, -0.6, 0.35])
+
+    # reset() restores original servo parameters cleanly.
+    wrapper.reset(seed=0)
+    assert np.allclose(env.model.actuator_gainprm[:, 0], [10.0, 2.0, 1.0])
+    assert np.allclose(env.model.actuator_biasprm[:, 1], [-10.0, -2.0, 0.0])
+
+    # evaluate_agent_in_env separates post-fault return (steps 2,3,4 -> 3.0) from full episode (20 + 3 = 23.0).
+    class _ZeroAgent:
+        def reset_episode(self) -> None:
+            pass
+
+        def act(self, obs: torch.Tensor) -> tuple[np.ndarray, dict[str, object]]:
+            del obs
+            return np.zeros(3, dtype=np.float32), {"mode": "system1"}
+
+    summary = evaluate_agent_in_env(
+        "ServoFake-v0",
+        _ZeroAgent(),
+        pert,
+        num_episodes=2,
+        max_steps=5,
+        seed=0,
+        device=torch.device("cpu"),
+        env=wrapper,
+    )
+    assert summary.mean_return == pytest.approx(23.0)
+    assert summary.post_fault_episode_returns == (3.0, 3.0)
+    assert summary.mean_post_fault_return == pytest.approx(3.0)
+    wrapper.close()
+
+
+def test_milestone2_uncertainty_switch_margin_adapted_probing_and_batched_nom_r() -> None:
+    """Verify M2.1 uncertainty-scaled switch margin, periodic adapted nominal probing, and batched _eval_nom_r_slots."""
+    from calibqd.agent import _eval_nom_r_slots
+
+    torch.manual_seed(17)
+    state_dim, action_dim, desc_dim, latent_dim = 4, 2, 2, 8
+    wm = ValueEnsemble(
+        state_dim=state_dim,
+        action_dim=action_dim,
+        desc_dim=desc_dim,
+        config=WorldModelConfig(
+            latent_dim=latent_dim,
+            hidden_dim=16,
+            ensemble_size=2,
+            horizon=3,
+            online_window=2,
+            use_state_delta_anchor=True,
+        ),
+    )
+    # 1. Batched _eval_nom_r_slots matches single-slot calls bit-for-bit.
+    s_buf = torch.randn(5, state_dim)
+    a_buf = torch.randn(5, action_dim)
+    batched = _eval_nom_r_slots(wm, s_buf, a_buf, [0, 2, 4])
+    singles = [_eval_nom_r_slots(wm, s_buf, a_buf, [i])[0] for i in (0, 2, 4)]
+    assert np.allclose(batched, singles, atol=1e-5)
+
+    # 2. Uncertainty-scaled switch margin blocks marginal backup switches from nominal cell 0.
+    cal = MondrianEnsembleCalibrator(
+        ConformalConfig(alpha=0.10, num_strata=1, fallback_strata=1, min_stratum_episodes=20, pac_delta=None)
+    )
+    cal.fit_horizon(
+        2,
+        pred_returns=np.zeros(20),
+        target_returns=np.full(20, 0.1),
+        raw_spreads=np.ones(20),
+        cal_dyn_errs=np.full(20, 0.2),
+    )
+    actor = LatentActor(latent_dim, desc_dim, action_dim, hidden_dim=16)
+    descs = torch.tensor([[0.0, 0.0], [1.0, 1.0]], dtype=torch.float32)
+    cfg = AgentConfig(
+        online_window=2,
+        confirm_windows=1,
+        switch_margin=0.0,
+        switch_margin_uncertainty_scale=5.0,
+        probe_nominal_every_windows=2,
+        probe_nominal_margin=0.0,
+        mppi_horizon=2,
+        mppi_samples=4,
+        mppi_iterations=1,
+    )
+    ag = DualProcessAgent(actor, wm, cal, descs, config=cfg, uncertainty_source="value")
+    # Tier2Selector enforces switch_margin + scale * best_u_cal on nominal cell 0.
+    assert not ag.tier2_selector.should_switch(
+        best_alt_idx=1,
+        active_niche=0,
+        nominal_niche=0,
+        min_u_cal=1.0,
+        best_u_cal=2.0,
+        tau_oos=10.0,
+        best_alt_ucb=15.0,
+        current_ucb=10.0,  # delta=5.0 < 0 + 5.0 * 2.0 = 10.0
+    )
+    assert ag.tier2_selector.should_switch(
+        best_alt_idx=1,
+        active_niche=0,
+        nominal_niche=0,
+        min_u_cal=1.0,
+        best_u_cal=2.0,
+        tau_oos=10.0,
+        best_alt_ucb=20.5,
+        current_ucb=10.0,  # delta=10.5 >= 10.0
+    )
+
+    # 3. Periodic adapted nominal probing recovers cell 0 even when nominal RMSE stays above q_50.
+    ag.reset_episode(initial_niche=1)
+    ag._switched_from_nominal = True
+    ag._evaluate_niches = lambda _s: (np.array([50.0, 10.0]), np.array([0.05, 0.05]))  # type: ignore[method-assign]
+    ag._compute_td_residual_details = lambda _s: (0.01, 1.0, 0.0, 0.01, 1.0, 99.0)  # type: ignore[method-assign]
+    s0 = torch.zeros(state_dim)
+    a0 = torch.zeros(action_dim)
+    # First clean adapted window (nominal RMSE=99 >> q50, so physical rollback does NOT increment).
+    for _ in range(2):
+        ag.shift_detector.record_step(s0, a0, 1.0)
+    _, info1 = ag.act(s0)
+    assert info1.mode == "system1"
+    assert ag._active_niche == 1
+    assert ag._post_switch_clean_windows == 0
+    assert ag.shift_detector.adapted_clean_windows == 1
+    # Second clean adapted window triggers periodic probe -> snaps back to nominal cell 0!
+    for _ in range(2):
+        ag.shift_detector.record_step(s0, a0, 1.0)
+    _, info2 = ag.act(s0)
+    assert info2.mode == "niche_switch"
+    assert info2.active_niche == 0
+    assert not ag._switched_from_nominal
+
+
+def test_milestone2_adaptive_desc_ranges_return_weights_and_value_grad_spread() -> None:
+    """Verify M2.2/M2.3 train-only adaptive desc_ranges, stratified return weights, and value-sensitivity spread."""
+    from calibqd.datasets import (
+        compute_train_desc_ranges,
+        measure_descriptor_coverage,
+        sample_return_weighted_state_actions,
+    )
+    from calibqd.world_model import fit_value_sensitivity_weights
+
+    rng = np.random.default_rng(23)
+    eps: list[Episode] = []
+    for i in range(40):
+        t_len = 10
+        st = rng.normal(size=(t_len, 6)).astype(np.float32)
+        act = rng.uniform(-1.0, 1.0, size=(t_len, 2)).astype(np.float32)
+        # Alternate high/low returns within the narrow Pen-like descriptor rectangle [0.3, 0.9] x [0.78, 0.90].
+        rew = np.full(t_len, 10.0 if i % 2 == 0 else 1.0, dtype=np.float32)
+        dones = np.zeros(t_len, dtype=np.bool_)
+        dones[-1] = True
+        desc = np.array([rng.uniform(0.3, 0.9), rng.uniform(0.78, 0.90)], dtype=np.float32)
+        eps.append(
+            Episode(
+                states=st,
+                actions=act,
+                rewards=rew,
+                next_states=st + 0.05,
+                dones=dones,
+                episode_id=f"m2_{i}",
+                mc_returns=np.cumsum(rew[::-1])[::-1].copy(),
+                aux_targets=np.zeros((t_len, 2), dtype=np.float32),
+                descriptor=desc,
+            )
+        )
+
+    ranges = compute_train_desc_ranges(eps)
+    assert 0.20 <= ranges[0][0] < ranges[0][1] <= 0.98
+    assert 0.70 <= ranges[1][0] < ranges[1][1] <= 0.96
+    assert ranges[1][1] - ranges[1][0] < 0.30
+
+    cov_full = measure_descriptor_coverage(eps, eps)
+    assert cov_full == pytest.approx(1.0)
+
+    s_w, a_w, w = sample_return_weighted_state_actions(eps, max_samples=400, rng=np.random.default_rng(0), beta=1.5)
+    assert s_w.shape == (400, 6)
+    assert a_w.shape == (400, 2)
+    assert float(w.max()) > float(w.min()) * 2.0
+    s_sub, a_sub, w_sub = sample_return_weighted_state_actions(eps, max_samples=150, rng=np.random.default_rng(1), beta=1.5)
+    assert s_sub.shape == (150, 6)
+    assert a_sub.shape == (150, 2)
+    assert w_sub.shape == (150,)
+    assert np.all(np.isfinite(w_sub))
+
+    # Value-gradient sensitivity weights concentrate on the state coordinate that drives V(s, c).
+    torch.manual_seed(0)
+    wm = ValueEnsemble(
+        state_dim=6,
+        action_dim=2,
+        desc_dim=2,
+        config=WorldModelConfig(latent_dim=8, hidden_dim=16, ensemble_size=2, horizon=3, online_window=2, use_state_delta_anchor=True),
+    )
+    with torch.no_grad():
+        for p in wm.encoder.parameters():
+            p.zero_()
+        # Zero-mean opposite channels ensure LayerNorm preserves gradient strictly on state coord 3.
+        wm.encoder[0].weight[0, 3] = 2.0
+        wm.encoder[0].weight[1, 3] = -2.0
+        for mod in wm.encoder:
+            if isinstance(mod, torch.nn.LayerNorm):
+                mod.weight.fill_(1.0)
+        wm.encoder[3].weight[0, 0] = 1.0
+        wm.encoder[3].weight[1, 1] = -1.0
+        wm.encoder[6].weight[0, 0] = 2.0
+        wm.encoder[6].weight[1, 1] = -2.0
+    tr_s = torch.randn(64, 6)
+    tr_c = torch.rand(64, 2)
+    w_sens = fit_value_sensitivity_weights(wm, tr_s, tr_c, min_weight_frac=0.10)
+    assert float(w_sens.sum().item()) == pytest.approx(1.0, abs=1e-5)
+    assert int(torch.argmax(w_sens).item()) == 3
+    # Verify legacy state_dict without spread_weights still loads cleanly with strict=True.
+    legacy_sd = {k: v for k, v in wm.state_dict().items() if k != "state_delta_anchor.spread_weights"}
+    wm.load_state_dict(legacy_sd, strict=True)
+    assert torch.allclose(wm.state_delta_anchor.spread_weights, torch.full((6,), 1.0 / 6.0))  # type: ignore[union-attr]
+
+
+def test_milestone3_td3bc_detector_modes_online_sgd_and_matched_mpr() -> None:
+    """Verify M3 TD3+BC offline RL, 3-way detector_mode, OnlineSGDDynamicsAdapter, and MatchedMultiPolicyRouterBaseline."""
+    from calibqd.agent import ShiftDetector
+    from calibqd.baselines import MatchedMultiPolicyRouterBaseline, OnlineSGDDynamicsAdapter
+    from calibqd.datasets import sample_uniform_transitions
+    from calibqd.policy import train_td3bc_policy
+
+    rng = np.random.default_rng(11)
+    eps: list[Episode] = []
+    for i in range(12):
+        t_len = 12
+        st = rng.normal(size=(t_len, 4)).astype(np.float32)
+        act = np.tanh(st[:, :2]).astype(np.float32)
+        nxt = st + 0.1 * np.concatenate([act, np.zeros((t_len, 2), dtype=np.float32)], axis=1)
+        rew = (1.0 - np.sum((act - np.tanh(st[:, :2])) ** 2, axis=1)).astype(np.float32)
+        dones = np.zeros(t_len, dtype=np.bool_)
+        dones[-1] = True
+        eps.append(
+            Episode(
+                states=st,
+                actions=act,
+                rewards=rew,
+                next_states=nxt,
+                dones=dones,
+                episode_id=f"m3_{i}",
+                mc_returns=np.cumsum(rew[::-1])[::-1].copy(),
+                aux_targets=np.zeros((t_len, 2), dtype=np.float32),
+                descriptor=np.array([0.4, 0.6], dtype=np.float32),
+            )
+        )
+
+    s_np, a_np, r_np, ns_np, d_np = sample_uniform_transitions(eps, max_samples=64, rng=np.random.default_rng(2))
+    assert s_np.shape == (64, 4)
+    assert a_np.shape == (64, 2)
+    assert r_np.shape == (64,)
+    assert ns_np.shape == (64, 4)
+    assert d_np.shape == (64,)
+
+    torch.manual_seed(0)
+    wm = ValueEnsemble(
+        state_dim=4,
+        action_dim=2,
+        desc_dim=2,
+        config=WorldModelConfig(latent_dim=8, hidden_dim=16, ensemble_size=2, horizon=3, online_window=2, use_state_delta_anchor=True),
+    )
+    pol1, hist1 = train_td3bc_policy(
+        wm,
+        torch.as_tensor(s_np),
+        torch.as_tensor(a_np),
+        torch.as_tensor(r_np),
+        torch.as_tensor(ns_np),
+        torch.as_tensor(d_np),
+        hidden_dim=32,
+        num_steps=16,
+        batch_size=32,
+        seed=7,
+    )
+    pol2, _ = train_td3bc_policy(
+        wm,
+        torch.as_tensor(s_np),
+        torch.as_tensor(a_np),
+        torch.as_tensor(r_np),
+        torch.as_tensor(ns_np),
+        torch.as_tensor(d_np),
+        hidden_dim=32,
+        num_steps=16,
+        batch_size=32,
+        seed=7,
+    )
+    assert pol1.uses_raw_state
+    assert len(hist1["critic_loss"]) == 16
+    test_s = torch.randn(5, 4)
+    out1 = pol1(test_s, state=test_s)
+    out2 = pol2(test_s, state=test_s)
+    assert torch.allclose(out1, out2)
+    assert torch.all(torch.isfinite(out1))
+    assert float(out1.abs().max().item()) <= 1.0 + 1e-6
+
+    # 3-way detector_mode behavior.
+    det_rmse = ShiftDetector(AgentConfig(online_window=2, detector_mode="rmse_only", confirm_windows=1))
+    det_rmse.update_cusum(0.001)
+    assert det_rmse.cusum_score == 0.0
+    conf_r, single_r, cusum_r, _ = det_rmse.evaluate_window_alarm(
+        on_nominal=True, td_res=99.0, thresh=1.0, mean_dyn_rmse=0.1,
+        stratum_dyn_thr=0.5, stratum_dyn_q50=0.2, stratum_dyn_q80=0.3, step_dyn_thr=0.8, fast_surprise=False,
+    )
+    assert not conf_r
+    assert not single_r
+    assert not cusum_r
+
+    det_conf = ShiftDetector(AgentConfig(online_window=2, detector_mode="conformal_only", confirm_windows=1))
+    det_conf.record_step_rmse(10.0, 0.5)
+    det_conf.record_step_rmse(10.0, 0.5)
+    assert not det_conf.is_fast_surprise(step=20, on_nominal=True)
+    conf_c, single_c, _, sev_c = det_conf.evaluate_window_alarm(
+        on_nominal=True, td_res=0.2, thresh=1.0, mean_dyn_rmse=10.0,
+        stratum_dyn_thr=0.5, stratum_dyn_q50=0.2, stratum_dyn_q80=0.3, step_dyn_thr=0.8, fast_surprise=False,
+    )
+    assert not conf_c
+    assert not single_c
+    assert not sev_c
+    conf_c2, single_c2, _, _ = det_conf.evaluate_window_alarm(
+        on_nominal=True, td_res=2.0, thresh=1.0, mean_dyn_rmse=0.05,
+        stratum_dyn_thr=0.5, stratum_dyn_q50=0.2, stratum_dyn_q80=0.3, step_dyn_thr=0.8, fast_surprise=False,
+    )
+    assert conf_c2
+    assert single_c2
+
+    # OnlineSGDDynamicsAdapter learns shifted residuals and plugs into DualProcessAgent.
+    d_std = torch.full((4,), 0.5)
+    sgd_adp = OnlineSGDDynamicsAdapter(
+        state_dim=4, action_dim=2, buffer_size=24, min_steps=6, delta_std=d_std, steps_per_fit=12, lr=1e-2, seed=3
+    )
+    for _i in range(12):
+        st_i = torch.randn(4)
+        ac_i = torch.randn(2)
+        res_i = torch.tensor([0.3, -0.2, 0.1, 0.0], dtype=torch.float32)
+        sgd_adp.add(st_i, ac_i, res_i, nom_delta=torch.zeros(4))
+    assert sgd_adp.fit()
+    pred_batched = sgd_adp.predict_correction(torch.zeros(2, 3, 4), torch.zeros(2, 3, 2))
+    assert pred_batched.shape == (2, 3, 4)
+    assert float((pred_batched[0, 0] - torch.tensor([0.3, -0.2, 0.1, 0.0])).abs().mean().item()) < 0.15
+    assert float(pred_batched.abs().max().item()) <= 2.5 * 0.5 + 1e-5
+    sgd_adp.reset()
+    assert len(sgd_adp) == 0
+
+    # MatchedMultiPolicyRouterBaseline shares DualProcessAgent trigger/scoring contract without LatentActor.
+    cal = MondrianEnsembleCalibrator(ConformalConfig(alpha=0.1, pac_delta=0.05, num_strata=2, fallback_strata=2, min_stratum_episodes=5))
+    cal.fit_horizon(
+        2,
+        pred_returns=np.linspace(0.0, 2.0, 40),
+        target_returns=np.linspace(0.0, 2.0, 40) + 0.05,
+        raw_spreads=np.full(40, 0.2),
+    )
+    spec = PolicySpec(latent_dim=8, hidden_dim=4, action_dim=2, action_scale=1.0, residual_scale=0.5)
+    elites = torch.zeros(3, spec.param_dim)
+    elites[1] = 0.2
+    elites[2] = -0.2
+    descs = torch.tensor([[0.1, 0.1], [0.5, 0.5], [0.9, 0.9]], dtype=torch.float32)
+    ag_cfg = AgentConfig(
+        online_window=2, mppi_horizon=2, mppi_samples=8, mppi_iterations=1,
+        switch_margin=0.0, probe_nominal_every_windows=2,
+    )
+    mpr = MatchedMultiPolicyRouterBaseline(
+        wm, elites, descs, spec, cal, config=ag_cfg, uncertainty_source="rms", nominal_policy=pol1
+    )
+    mpr.reset_episode()
+    s0 = torch.zeros(4)
+    a_mpr, info_mpr = mpr.act(s0)
+    a_nom = pol1(s0.unsqueeze(0), state=s0.unsqueeze(0)).squeeze(0)
+    assert info_mpr.mode == "system1"
+    assert torch.allclose(a_mpr, a_nom, atol=1e-5)
+    mpr.observe_transition(s0, a_mpr, 1.0, s0 + 0.05)
+    # Plug OnlineSGDDynamicsAdapter into DualProcessAgent directly.
+    actor = LatentActor(8, 2, 2, hidden_dim=16)
+    ag_sgd = DualProcessAgent(
+        actor, wm, cal, descs, config=ag_cfg, uncertainty_source="rms", nominal_policy=pol1,
+        residual_adapter=OnlineSGDDynamicsAdapter(4, 2, min_steps=4, delta_std=d_std),
+    )
+    a_s, info_s = ag_sgd.act(s0)
+    assert a_s.shape == (2,)
+    assert info_s.mode == "system1"
+    # Verify 2-niche _evaluate_niche_pair matches full _evaluate_niches bit-for-bit.
+    q_all, u_all = ag_sgd._evaluate_niches(s0)
+    q_n, q_a, u_n, u_a = ag_sgd._evaluate_niche_pair(s0, 2)
+    assert q_n == pytest.approx(float(q_all[0]), abs=1e-5)
+    assert q_a == pytest.approx(float(q_all[2]), abs=1e-5)
+    assert u_n == pytest.approx(float(u_all[0]), abs=1e-5)
+    assert u_a == pytest.approx(float(u_all[2]), abs=1e-5)
+
+
+
+
 
 
 

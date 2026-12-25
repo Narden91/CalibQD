@@ -1,0 +1,20 @@
+\begin{table}[!htbp]
+\centering
+\caption{Leak-free conformal calibration across four environments ($S{=}6$ fresh held-out seeds $6$--$11$). Quadrature medians, spread floors, Mondrian stratum bin edges, and signal selection fit strictly on $\mathcal{D}_{\text{val}}^{\text{wm}}$; $w{=}5$ uses PAC rank selection ($\alpha{=}0.10, \delta_{\text{PAC}}{=}0.10$) and $H{=}25$ uses Monte Carlo return targets with split-conformal calibration (target $0.90$).}
+\label{tab:m3-cal-leakfree}
+\footnotesize
+\renewcommand{\arraystretch}{0.98}
+\resizebox{\textwidth}{!}{%
+\setlength{\tabcolsep}{3.0pt}
+\begin{tabular}{@{}lccccccc@{}}
+\toprule
+Environment & Raw $1\sigma$ & $w{=}5$ Overall & $w{=}5$ Worst & Pass $\ge 0.90$ & $w{=}5$ Test $\rho$ & $H{=}25$ MC Overall & $H{=}25$ MC Worst \\
+\midrule
+\texttt{Walker2d-v5} & 0.523 & 0.961$\pm$0.014 & 0.927$\pm$0.008 & 6/6 & 0.352$\pm$0.039 & 0.889$\pm$0.026 & 0.833$\pm$0.034 \\
+\texttt{Hopper-v5} & 0.405 & 0.937$\pm$0.027 & 0.898$\pm$0.033 & 4/6 & 0.507$\pm$0.059 & 0.891$\pm$0.009 & 0.839$\pm$0.025 \\
+\texttt{HalfCheetah-v5} & 0.484 & 0.942$\pm$0.016 & 0.892$\pm$0.041 & 2/6 & 0.480$\pm$0.085 & 0.920$\pm$0.011 & 0.866$\pm$0.026 \\
+\texttt{AdroitHandPen-v2} & 0.592 & 0.942$\pm$0.016 & 0.899$\pm$0.030 & 3/6 & 0.693$\pm$0.062 & 0.888$\pm$0.036 & 0.859$\pm$0.029 \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
