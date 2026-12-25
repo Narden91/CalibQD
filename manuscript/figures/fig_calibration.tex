@@ -1,76 +1,86 @@
-\begin{figure}[t]
+\begin{figure}[!htbp]
 \centering
 \begin{subfigure}[t]{0.48\textwidth}
 \centering
-\begin{tikzpicture}
+\begin{tikzpicture}[font=\sffamily]
 \begin{axis}[
-    ybar,
-    bar width=16pt,
     width=\linewidth,
-    height=4.9cm,
-    ymin=0, ymax=118,
+    height=4.7cm,
+    axis lines*=left,
+    axis line style={palMuted, line width=0.6pt},
+    tick style={palMuted, line width=0.5pt},
+    ymin=42, ymax=106,
+    xmin=0.45, xmax=4.55,
     ylabel={Held-out coverage (\%)},
-    xlabel={Return stratum $g$ ($n_g$ test episodes)},
+    xlabel={Return stratum ($n_g$ test episodes)},
     xtick={1,2,3,4},
     xticklabels={$g{=}1$ (42), $g{=}2$ (40), $g{=}3$ (34), $g{=}4$ (35)},
+    ytick={50, 60, 70, 80, 90, 100},
     ymajorgrids=true,
-    grid style={dashed, gray!35},
-    legend style={at={(0.5,1.03)}, anchor=south, legend columns=1, draw=none, font=\scriptsize},
-    tick label style={font=\scriptsize},
-    label style={font=\footnotesize},
-    enlarge x limits=0.22,
+    grid style={solid, palSlate!28, line width=0.4pt},
+    tick label style={font=\scriptsize\sffamily, text=palInk},
+    label style={font=\footnotesize\sffamily, text=palInk},
+    clip=false,
 ]
+\draw[palCoralDark, densely dashed, line width=0.85pt] (axis cs:0.45,90) -- (axis cs:4.55,90);
+\node[font=\scriptsize\sffamily\bfseries, text=palCoralDark, anchor=north west, inner sep=1pt] at (axis cs:0.48, 88.2) {90\% target};
+
+\draw[palMuted, densely dotted, line width=0.95pt] (axis cs:0.45,51.66) -- (axis cs:4.55,51.66);
+\node[font=\scriptsize\sffamily, text=palMuted, anchor=south east, inner sep=1pt] at (axis cs:4.50, 53.0) {Raw $1\sigma$: 51.7\% (68.3\% target)};
+
 \addplot[
-    fill=oiBlue!80,
-    draw=black!80,
+    only marks,
+    mark=*,
+    mark size=2.8pt,
+    color=palTeal,
+    mark options={fill=palTeal, draw=palInk, line width=0.5pt},
     error bars/.cd,
     y dir=both,
     y explicit,
-    error bar style={line width=0.8pt, color=black!85},
-    error mark options={rotate=90, mark size=2.5pt, line width=0.8pt}
+    error bar style={line width=0.95pt, color=palTeal},
+    error mark options={rotate=90, mark size=2.6pt, line width=0.85pt, color=palTeal}
 ] table[x=stratum, y=mondrian_cov, y error minus=ci_minus, y error plus=ci_plus] {figures/plot_stratum_cov.dat};
-\draw[oiVerm, dashed, thick] (axis cs:0.35,90) -- (axis cs:4.65,90);
-\node[font=\scriptsize, text=oiVerm, anchor=north west, inner sep=1.2pt, fill=white, fill opacity=0.90, text opacity=1] at (axis cs:0.42, 88.2) {$90\%$ PAC target};
-\draw[oiGrey!90!black, densely dotted, very thick] (axis cs:0.35,51.66) -- (axis cs:4.65,51.66);
-\node[font=\scriptsize, text=oiGrey!85!black, anchor=south west, inner sep=1.2pt, fill=white, fill opacity=0.90, text opacity=1] at (axis cs:0.42, 53.5) {Pooled raw $1\sigma$: $51.7\%$ ($68.3\%$ target)};
-\legend{Mondrian PAC (95\% Clopper--Pearson CI)}
 \end{axis}
 \end{tikzpicture}
-\caption{Per-stratum PAC coverage versus pooled raw $1\sigma$.}
+\caption{Per-stratum PAC coverage (95\% CI).}
 \label{fig:calibration-cov}
 \end{subfigure}
 \hfill
 \begin{subfigure}[t]{0.48\textwidth}
 \centering
-\begin{tikzpicture}
+\begin{tikzpicture}[font=\sffamily]
 \begin{axis}[
-    ybar,
-    bar width=6.5pt,
+    ybar=1.6pt,
+    bar width=6.2pt,
     width=\linewidth,
-    height=4.9cm,
-    ymin=0.0, ymax=0.88,
-    ylabel={Spearman rank correlation $\rho$},
+    height=4.7cm,
+    axis lines*=left,
+    axis line style={palMuted, line width=0.6pt},
+    tick style={palMuted, line width=0.5pt},
+    ymin=0.0, ymax=0.84,
+    ylabel={Spearman correlation $\rho$},
     xlabel={Uncertainty signal},
     xtick={1,2,3,4},
     xticklabels={Value, State-delta, Max, \textbf{$L_2$ quad.}},
+    ytick={0.0, 0.2, 0.4, 0.6, 0.8},
     ymajorgrids=true,
-    grid style={dashed, gray!35},
-    legend style={at={(0.5,1.03)}, anchor=south, legend columns=3, column sep=5pt, draw=none, font=\scriptsize},
-    tick label style={font=\scriptsize},
-    label style={font=\footnotesize},
+    grid style={solid, palSlate!28, line width=0.4pt},
+    legend style={at={(0.5,1.03)}, anchor=south, legend columns=3, column sep=6pt, draw=none, font=\scriptsize\sffamily},
+    tick label style={font=\scriptsize\sffamily, text=palInk},
+    label style={font=\footnotesize\sffamily, text=palInk},
     enlarge x limits=0.18,
 ]
-\addplot[fill=oiSky!75, draw=black!75] table[x=idx, y=val_rho] {figures/plot_rho.dat};
-\addplot[fill=oiTeal!75, draw=black!75] table[x=idx, y=test_rho] {figures/plot_rho.dat};
-\addplot[fill=oiOrange!85, draw=black!80] table[x=idx, y=probe_rho] {figures/plot_rho.dat};
-\draw[oiVerm, dashed, thick] (axis cs:0.4,0.72) -- (axis cs:4.6,0.72);
-\node[font=\scriptsize, text=oiVerm, anchor=south west, inner sep=1.2pt, fill=white, fill opacity=0.90, text opacity=1] at (axis cs:0.48, 0.742) {$\rho{=}0.72$ target};
+\addplot[fill=palSky!85, draw=palTeal, line width=0.5pt, postaction={pattern=north east lines, pattern color=white}] table[x=idx, y=val_rho] {figures/plot_rho.dat};
+\addplot[fill=palTeal, draw=palInk!80, line width=0.5pt] table[x=idx, y=test_rho] {figures/plot_rho.dat};
+\addplot[fill=palOlive!85, draw=palOliveDark, line width=0.5pt] table[x=idx, y=probe_rho] {figures/plot_rho.dat};
+\draw[palCoralDark, densely dashed, line width=0.85pt] (axis cs:0.35,0.72) -- (axis cs:4.65,0.72);
+\node[font=\scriptsize\sffamily\bfseries, text=palCoralDark, anchor=south west, inner sep=1pt] at (axis cs:0.52, 0.73) {$\rho{=}0.72$};
 \legend{Val, Test, Probe}
 \end{axis}
 \end{tikzpicture}
 \caption{Error-ranking correlation across signals.}
 \label{fig:calibration-rho}
 \end{subfigure}
-\caption{Short-horizon ($w{=}5$) calibration on \texttt{Walker2d-v5} ($n{=}151$ held-out test episodes). \textbf{(a)}~Per-stratum Mondrian PAC coverage with exact $95\%$ Clopper--Pearson confidence intervals against the $90\%$ PAC target (dashed) and pooled raw $1\sigma$ coverage ($51.7\%$, dotted, $68.3\%$ Gaussian target). \textbf{(b)}~Spearman error-ranking correlation on validation, held-out test, and combined probes (zero-based axis).}
+\caption{\textbf{Mondrian PAC calibration over normalized $L_2$ quadrature restores stratum coverage and ranks errors best on \texttt{Walker2d-v5} ($w{=}5$, $n{=}151$ test episodes).} \textbf{(a)}~Per-stratum coverage with exact $95\%$ Clopper--Pearson intervals exceeds the $90\%$ target (dashed), while uncalibrated $1\sigma$ intervals collapse to $51.7\%$ (dotted). \textbf{(b)}~Spearman error-ranking correlation across splits shows $L_2$ quadrature leading validation, test, and probe sets.}
 \label{fig:calibration}
 \end{figure}

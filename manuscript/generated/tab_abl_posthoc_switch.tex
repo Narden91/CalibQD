@@ -1,13 +1,13 @@
-\begin{table}[t]
+\begin{table}[!htbp]
 \centering
-\caption{\textbf{Post-hoc diagnostic} (non-confirmatory; evaluated on the locked 6-seed checkpoints without retraining): activating the existing dominance guard (\texttt{switch\_margin}${=}10^{-6}$) vs.\ the primary locked protocol (\texttt{switch\_margin}${=}0.0$). Pooled $N{=}24$ diagnostic deltas: pooled BC-norm.\ nominal $\Delta=+0.005$ vs.\ locked, pooled BC-norm.\ shift $\Delta=+0.007$ vs.\ locked, $-0.085$ vs.\ BC, $-0.062$ vs.\ DT.}
+\caption{Dominance-margin sensitivity check on the saved six-seed models without retraining: setting the Tier~2 switch margin to $\delta_{\text{sw}}{=}10^{-6}$ versus the default $\delta_{\text{sw}}{=}0.0$. Pooled $N{=}24$ deltas: pooled BC-norm.\ nominal $\Delta=+0.005$ vs.\ default, pooled BC-norm.\ shift $\Delta=+0.007$ vs.\ default, $-0.085$ vs.\ BC, $-0.062$ vs.\ DT.}
 \label{tab:abl-posthoc-switch}
 \footnotesize
 \resizebox{\textwidth}{!}{%
 \setlength{\tabcolsep}{3.2pt}
 \begin{tabular}{@{}lccccccc@{}}
 \toprule
-Task & Nom.\ (\%BC) & $\Delta$ Nom.\ vs.\ Lock & Shift Mean & $\Delta$ Shift ($p$) vs.\ Lock & Shift vs.\ DT & Lat.\ (ms) & Shift T3 (Sw.) \\
+Task & Nom.\ (\%BC) & $\Delta$ Nom.\ vs.\ Def. & Shift Mean & $\Delta$ Shift ($p$) vs.\ Def. & Shift vs.\ DT & Lat.\ (ms) & Shift T3 (Sw.) \\
 \midrule
 Walker2d & 4,164.1 (82.4\%) & $+98.1$ & 378.6 & $+23.8$ (0.062) & $-18.8$ & 1.48 & 7.0\% (0.67\%) \\
 Hopper & 1,681.4 (80.2\%) & $-0.6$ & 291.1 & $+18.8$ (0.625) & $-53.5$ & 1.30 & 7.1\% (0.97\%) \\

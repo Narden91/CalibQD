@@ -1,6 +1,6 @@
-\begin{figure}[t]
+\begin{figure}[!htbp]
 \centering
-\includegraphics[width=0.90\textwidth]{figures/fig1_architecture.pdf}
-\caption{CalibQD architecture (\Cref{sec:methods-offline,sec:methods-online}). \textbf{(a)}~Offline training of the value-predictive latent and detached state-delta ensembles, paired-horizon conformal tables ($w{=}5$ Mondrian PAC with normalized $L_2$ quadrature; $H{=}25$ split conformal), decoupled-prior CMA-MAE search, and single-actor distillation. \textbf{(b)}~Online stride-$w$ monitoring routing from the monitor to Tier~1 (reactive System~1), Tier~2 (zero-search backup switching scored by horizon-normalized $\hat{Q}_{\text{adapt}}$ at $L_{\text{sel}}{=}2w$), and Tier~3 (System~2, S2, diagonal-affine RA-MPPI). LCB: lower confidence bound; OOS: out-of-support; RMSE: root-mean-square error; UCB: upper confidence bound.}
+\includegraphics[width=\textwidth]{figures/fig1_architecture.pdf}
+\caption{\textbf{CalibQD trains a calibrated world model and backup repertoire offline, then routes online control across three compute tiers.} \textbf{(a)}~Offline synthesis pairs a value-predictive latent ensemble (solid teal) with a detached state-delta ensemble (dashed coral), builds paired-horizon conformal tables (double sand border), evolves a decoupled-prior CMA-MAE repertoire (olive), and distills one latent actor $\pi_\psi$ alongside nominal $\pi_{\text{nom}}$. \textbf{(b)}~Online control monitors stride-$w$ residuals to select Tier~1 reactive execution, Tier~2 backup switching scored by adapted return $\hat{Q}_{\text{adapt}}$, or Tier~3 residual-adapted MPPI (details in \Cref{sec:methods-wm,sec:methods-qd,sec:methods-online}).}
 \label{fig:architecture}
 \end{figure}

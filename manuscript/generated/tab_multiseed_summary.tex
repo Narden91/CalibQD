@@ -1,6 +1,6 @@
-\begin{table}[t]
+\begin{table}[!htbp]
 \centering
-\caption{Multi-seed cross-task benchmark summary under locked \texttt{configs/phase2\_pilot.json} (\texttt{Walker2d-v5}: development-task replication; \texttt{Hopper-v5}, \texttt{HalfCheetah-v5}, \texttt{AdroitHandPen-v2}: zero-tuning transfer; 3 evaluation episodes per seed per condition). Elites reports mean [min--max] evolved archive cells out of $100$ across seeds; brackets show percentile bootstrap $95\%$ CIs over seeds ($2{,}000$ resamples); Pers.\ separates persistent shifts from sudden $t{=}150/40$ faults (CalibQD / DT); Lat.\ (T3) reports CalibQD shifted latency (ms/step) and Tier~3 usage.}
+\caption{Multi-seed cross-task benchmark summary using one shared hyperparameter setting across four environments (\texttt{Walker2d-v5}: tuned task; \texttt{Hopper-v5}, \texttt{HalfCheetah-v5}, \texttt{AdroitHandPen-v2}: transfer without task-specific retuning; 3 episodes per seed per condition). Elites reports mean [min--max] evolved repertoire cells out of $100$; brackets show percentile bootstrap $95\%$ CIs over seeds ($2{,}000$ resamples); Pers.\ separates persistent shifts from sudden $t{=}150/40$ faults (CalibQD / DT); Lat.\ (T3) reports CalibQD shifted latency (ms/step) and Tier~3 usage.}
 \label{tab:multiseed-summary}
 \footnotesize
 \renewcommand{\arraystretch}{0.98}
@@ -10,10 +10,10 @@
 \toprule
 Environment & Role & Elites & CalibQD Nom.\ [CI] (\%BC) & CalibQD Shift [CI] & DT Shift & BC Shift & SODA Shift & Pers.\ (CQD/DT) & Lat.\ (T3) \\
 \midrule
-\texttt{Walker2d-v5} & Dev repl. ($S{=}6$) & 61.8 [49--70] & 4,066.0 [2,192, 5,864] (80.5\%) & 354.8 [305, 405] & 397.4 & 407.2 & 384.8 & 221.1 / 277.4 & 1.1 (6.0\%) \\
-\texttt{Hopper-v5} & Zero-shot ($S{=}6$) & 22.3 [2--34] & 1,682.0 [1,020, 2,460] (80.2\%) & 272.3 [222, 321] & 344.7 & 387.2 & 311.4 & 170.0 / 244.6 & 1.2 (2.0\%) \\
-\texttt{HalfCheetah-v5} & Zero-shot ($S{=}6$) & 59.0 [17--79] & 1,255.6 [77, 3,177] (104.3\%) & 175.4 [104, 242] & 441.0 & 532.9 & 531.1 & 146.7 / 415.0 & 1.8 (17.8\%) \\
-\texttt{AdroitHandPen-v2} & Zero-shot ($S{=}6$) & 5.0 [4--8] & 4,318.7 [3,285, 5,384] (100.7\%) & 3,388.0 [2,811, 3,900] & 3,448.8 & 3,419.1 & 2,738.2 & 2,945.8 / 3,008.2 & 0.9 (0.2\%) \\
+\texttt{Walker2d-v5} & Tuned ($S{=}6$) & 61.8 [49--70] & 4,066.0 [2,192, 5,864] (80.5\%) & 354.8 [305, 405] & 397.4 & 407.2 & 384.8 & 221.1 / 277.4 & 1.1 (6.0\%) \\
+\texttt{Hopper-v5} & Transfer ($S{=}6$) & 22.3 [2--34] & 1,682.0 [1,020, 2,460] (80.2\%) & 272.3 [222, 321] & 344.7 & 387.2 & 311.4 & 170.0 / 244.6 & 1.2 (2.0\%) \\
+\texttt{HalfCheetah-v5} & Transfer ($S{=}6$) & 59.0 [17--79] & 1,255.6 [77, 3,177] (104.3\%) & 175.4 [104, 242] & 441.0 & 532.9 & 531.1 & 146.7 / 415.0 & 1.8 (17.8\%) \\
+\texttt{AdroitHandPen-v2} & Transfer ($S{=}6$) & 5.0 [4--8] & 4,318.7 [3,285, 5,384] (100.7\%) & 3,388.0 [2,811, 3,900] & 3,448.8 & 3,419.1 & 2,738.2 & 2,945.8 / 3,008.2 & 0.9 (0.2\%) \\
 \bottomrule
 \end{tabular}%
 }

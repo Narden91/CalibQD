@@ -1,13 +1,13 @@
-\begin{table}[t]
+\begin{table}[!htbp]
 \centering
-\caption{Horizon-matched value spread and $\beta_v$ sensitivity on \texttt{Walker2d-v5} ($S{=}3$ seeds; mean $\pm$ SD [min, max]; no inferential $p$-values at $S{=}3$). Shifted Return reports closed-loop mean return across $1.5\times$ mass/$0.7\times$ actuator and $2.0\times$ mass shifts.}
+\caption{Horizon-matched value spread and $\beta_v$ sensitivity on \texttt{Walker2d-v5} ($S{=}3$ seeds; mean $\pm$ SD [min, max]; no $p$-values reported at $S{=}3$). Shifted Return reports closed-loop mean return across $1.5\times$ mass/$0.7\times$ actuator and $2.0\times$ mass shifts.}
 \label{tab:abl-horizon-beta}
 \footnotesize
 \resizebox{\textwidth}{!}{%
 \setlength{\tabcolsep}{2.8pt}
 \begin{tabular}{@{}lcccccc@{}}
 \toprule
-Configuration & Probe $\rho$ & Min Stratum Cov. & $H{=}25$ Scale & Archive Fill & Elite Gap Cut & Shifted Return \\
+Configuration & Probe $\rho$ & Min Stratum Cov. & $H{=}25$ Scale & Grid Fill & Elite Gap Cut & Shifted Return \\
 \midrule
 All-latent spread & 0.663$\pm$0.027 [0.639, 0.693] & 93.6$\pm$0.7\% [93.0, 94.3] & 6.02$\pm$2.73 [3.66, 9.00] & 62.7$\pm$11.8\% [49.0, 70.0] & 15.7$\pm$7.4\% [7.6, 22.3] & 240.4$\pm$59.5 [171.8, 277.9] \\
 All-state-anchored spread & 0.681$\pm$0.023 [0.658, 0.704] & 92.0$\pm$3.3\% [88.2, 94.3] & 28.13$\pm$2.35 [25.42, 29.70] & 50.3$\pm$34.1\% [11.0, 70.0] & 5.0$\pm$8.1\% [$-1.4$, 14.1] & 146.9$\pm$114.6 [27.2, 255.5] \\

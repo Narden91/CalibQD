@@ -46,14 +46,14 @@ BOOTSTRAP_RESAMPLES = 2000
 POOLED_PERM_RESAMPLES = 100_000
 DEFAULT_SEED = 42
 EXACT_SIGN_FLIP_MAX_N = 12
-PENDING_TEX = r"\textcolor{oiVerm}{\texttt{[PENDING]}}"
+PENDING_TEX = r"\textcolor{palCoralDark}{\texttt{[PENDING]}}"
 
 TASK_ORDER: tuple[str, ...] = ("walker2d", "hopper", "halfcheetah", "pen")
 TASK_META: dict[str, dict[str, str]] = {
-    "walker2d": {"label": r"\texttt{Walker2d-v5}", "short": "Walker2d", "role": "Dev repl.", "episodes": "3,022"},
-    "hopper": {"label": r"\texttt{Hopper-v5}", "short": "Hopper", "role": "Zero-shot", "episodes": "4,365"},
-    "halfcheetah": {"label": r"\texttt{HalfCheetah-v5}", "short": "HalfCheetah", "role": "Zero-shot", "episodes": "3,000"},
-    "pen": {"label": r"\texttt{AdroitHandPen-v2}", "short": "Pen", "role": "Zero-shot", "episodes": "3,736"},
+    "walker2d": {"label": r"\texttt{Walker2d-v5}", "short": "Walker2d", "role": "Tuned", "episodes": "3,022"},
+    "hopper": {"label": r"\texttt{Hopper-v5}", "short": "Hopper", "role": "Transfer", "episodes": "4,365"},
+    "halfcheetah": {"label": r"\texttt{HalfCheetah-v5}", "short": "HalfCheetah", "role": "Transfer", "episodes": "3,000"},
+    "pen": {"label": r"\texttt{AdroitHandPen-v2}", "short": "Pen", "role": "Transfer", "episodes": "3,736"},
 }
 
 METHOD_ORDER: tuple[str, ...] = (
@@ -628,21 +628,21 @@ def sync_single_init_validation(
 
     tab_val = rf"""\begin{{table}}[!htbp]
 \centering
-\caption{{Single-initialization validation criteria (C1--C4) and end-to-end checks on \texttt{{Walker2d-v5}} ({w2d['num_episodes']['train']:,} train, {w2d['num_episodes']['cal']:,} calibration, {w2d['num_episodes']['test']:,} test episodes; \texttt{{configs/walker2d\_validation.json}}). T3: Tier~3 (System~2); BC: Nominal BC; DT: Direct Takeover; MSE: mean squared error.}}
+\caption{{Single-seed diagnostic checks on \texttt{{Walker2d-v5}} ({w2d['num_episodes']['train']:,} train, {w2d['num_episodes']['cal']:,} calibration, {w2d['num_episodes']['test']:,} test episodes). T3: Tier~3 (System~2); BC: Nominal BC; DT: Direct Takeover; MSE: mean squared error.}}
 \label{{tab:validation-go}}
 \footnotesize
 \renewcommand{{\arraystretch}}{{0.98}}
 \setlength{{\tabcolsep}}{{3.5pt}}
 \begin{{tabular}}{{@{{}}>{{\raggedright\arraybackslash}}p{{3.45cm}}>{{\raggedright\arraybackslash}}p{{3.65cm}}>{{\raggedright\arraybackslash}}p{{7.1cm}}@{{}}}}
 \toprule
-Check & Target & Measured Outcome (Single Initialization) \\
+Check & Target & Measured Outcome (Single Seed) \\
 \midrule
-C1a: Stratum cov.\ ($w{{=}}5$) & $\min_g \widehat{{\mathrm{{cov}}}}_g \ge 0.89$ & ${ws['cov']:.3f}$ (${ws['k']}/{ws['n']}$, 95\% CI $[{ws['ci_lo']:.3f}, {ws['ci_hi']:.3f}]$); overall ${rms_eval['mondrian_overall_coverage']:.3f}$; pooled raw $1\sigma$: ${rms_eval['raw_1sigma_coverage']:.3f}$ ($68.3\%$ target) \\
-C1b: Error ranking & Probe Spearman $\rho \ge 0.72$ & ${w2d['combined_probe_spearman_rho']['rms']:.4f}$ (normalized $L_2$ quadrature; exceeds max, state-delta, value) \\
-C2a: Archive fill ($H{{=}}25$) & Fill $\ge 0.25$ & ${w2d['qd_penalized_fill']:.3f}$ (${w2d['qd_penalized_elites']}/100$ cells; distillation val.\ MSE ${w2d['distill_final_val_mse']:.4f}$) \\
-C2b: Elite gap cut & Gap reduction $\ge 35\%$ & ${gap_red_pct:.1f}\%$ (${w2d['unpenalized_elite_discounted_gap']:.1f} \to {w2d['penalized_elite_discounted_gap']:.1f}$ discounted gap vs.\ unpenalized search) \\
-C3: Shifted backup cells & $\ge 3$ cells beat top-1 by $\ge 15\%$ & ${w2d['shifted_winning_niches']}$ cells beat nominal top-1 (${w2d['nominal_top1_shifted_return']:.1f}$) on $1.5\times$ mass, $0.7\times$ act. \\
-C4: Severe RA-MPPI ($n{{=}}5$) & Gain $\ge 15\%$, $\le 25$\,ms/step & $+{ra_gain_pct:.1f}\%$ (${ra_ret:.1f}$ vs.\ ${un_ret:.1f}$ Unadapted DT; ${ra_ms:.2f}$\,ms; driven by ep.\ 5: ${ra_ep5:.1f}$ vs.\ ${un_ep5:.1f}$) \\
+Stratum cov.\ ($w{{=}}5$) & $\min_g \widehat{{\mathrm{{cov}}}}_g \ge 0.89$ & ${ws['cov']:.3f}$ (${ws['k']}/{ws['n']}$, 95\% CI $[{ws['ci_lo']:.3f}, {ws['ci_hi']:.3f}]$); overall ${rms_eval['mondrian_overall_coverage']:.3f}$; pooled raw $1\sigma$: ${rms_eval['raw_1sigma_coverage']:.3f}$ ($68.3\%$ target) \\
+Error ranking & Probe Spearman $\rho \ge 0.72$ & ${w2d['combined_probe_spearman_rho']['rms']:.4f}$ (normalized $L_2$ quadrature; exceeds max, state-delta, value) \\
+Grid fill ($H{{=}}25$) & Fill $\ge 0.25$ & ${w2d['qd_penalized_fill']:.3f}$ (${w2d['qd_penalized_elites']}/100$ cells; distillation val.\ MSE ${w2d['distill_final_val_mse']:.4f}$) \\
+Elite gap cut & Gap reduction $\ge 35\%$ & ${gap_red_pct:.1f}\%$ (${w2d['unpenalized_elite_discounted_gap']:.1f} \to {w2d['penalized_elite_discounted_gap']:.1f}$ discounted gap vs.\ unpenalized search) \\
+Shifted backup cells & $\ge 3$ cells beat top-1 by $\ge 15\%$ & ${w2d['shifted_winning_niches']}$ cells beat nominal top-1 (${w2d['nominal_top1_shifted_return']:.1f}$) on $1.5\times$ mass, $0.7\times$ act. \\
+Severe RA-MPPI ($n{{=}}5$) & Gain $\ge 15\%$, $\le 25$\,ms/step & $+{ra_gain_pct:.1f}\%$ (${ra_ret:.1f}$ vs.\ ${un_ret:.1f}$ Unadapted DT; ${ra_ms:.2f}$\,ms; driven by ep.\ 5: ${ra_ep5:.1f}$ vs.\ ${un_ep5:.1f}$) \\
 \midrule
 End-to-end nominal ($n{{=}}3$) & Parity with BC (${_fmt_math_num(bc_nom, 1)}$) & ${_fmt_math_num(cq_nom, 1)}$ (${nom_parity_pct:.2f}\%$ parity; eps.\ ${cq_nom_eps}$; ${cq_nom_ms:.2f}$\,ms; ${cq_nom_s2:.2f}\%$ T3) \\
 End-to-end shifted ($n{{=}}3$) & Compare vs.\ BC (${bc_sh:.1f}$) \& DT (${dt_sh:.1f}$) & CalibQD ${cq_sh:.1f}$ (${cq_sh_eps}$; ${cq_sh_ms:.2f}$\,ms, ${cq_sh_s2:.1f}\%$ T3) vs.\ DT (${dt_sh_eps}$; ${dt_sh_ms:.2f}$\,ms, ${dt_sh_s2:.1f}\%$ T3) \\
@@ -691,7 +691,7 @@ End-to-end shifted ($n{{=}}3$) & Compare vs.\ BC (${bc_sh:.1f}$) \& DT (${dt_sh:
         )
 
     tab_unc = (
-        "\\begin{table}[t]\n"
+        "\\begin{table}[!htbp]\n"
         "\\centering\n"
         f"\\caption{{Short-horizon ($w{{=}}5$) uncertainty signals on \\texttt{{Walker2d-v5}} under Mondrian PAC calibration ($\\alpha{{=}}0.10$, $\\delta_{{\\text{{PAC}}}}{{=}}0.10$, $G{{=}}4$, $n{{=}}{n_test}$; pooled raw $1\\sigma$ coverage ${rms_eval['raw_1sigma_coverage'] * 100.0:.1f}\\%$ [${raw_lo * 100.0:.1f}\\%, {raw_hi * 100.0:.1f}\\%$] against $68.3\\%$ Gaussian target). Coverage brackets give exact $95\\%$ Clopper--Pearson CIs; bold marks best per column.}}\n"
         "\\label{tab:uncertainty-ablation}\n"
@@ -774,7 +774,7 @@ End-to-end shifted ($n{{=}}3$) & Compare vs.\ BC (${bc_sh:.1f}$) \& DT (${dt_sh:
         + "\n\\bottomrule\n"
         "\\end{tabular}\n"
         "\\vspace{3pt}\n"
-        "\\parbox{\\textwidth}{\\scriptsize Protocol notes (\\Cref{sec:methods-eval}): $^\\dagger$Retains backup switching with adaptation off (conflating stale $V_{\\text{nom}}$ and unadapted MPPI). $^\\ddagger$Omits \\Cref{eq:horizon-norm} and $\\delta_r$ in Tier~2 elite selection, fast-surprise, single-window severe-dynamics/extreme-TD triggers, adapted post-switch TD checks, and reactive Tier~3 initialization. $^\\S$Raw-spread penalty proxy (no conformal ellipsoids or reachability fallback). $^\\parallel$Updates residual adapter on $97.2\\%$ of nominal steps. 8-Shift ex.\\ $2\\times$M excludes $2.0\\times$ mass; W/T/L vs.\\ BC counts wins/ties/losses across the nine perturbations (tie: $|\\Delta| \\le 1.0$).}\n"
+        "\\parbox{\\textwidth}{\\scriptsize Baseline notes (\\Cref{sec:methods-eval}): $^\\dagger$Retains backup switching with adaptation off (conflating stale $V_{\\text{nom}}$ and unadapted MPPI). $^\\ddagger$Omits \\Cref{eq:horizon-norm} and $\\delta_r$ in Tier~2 elite selection, fast-surprise, single-window severe-dynamics/extreme-TD triggers, adapted post-switch TD checks, and reactive Tier~3 initialization. $^\\S$Raw-spread penalty proxy (no conformal ellipsoids or reachability fallback). $^\\parallel$Updates residual adapter on $97.2\\%$ of nominal steps. 8-Shift ex.\\ $2\\times$M excludes $2.0\\times$ mass; W/T/L vs.\\ BC counts wins/ties/losses across the nine perturbations (tie: $|\\Delta| \\le 1.0$).}\n"
         "\\end{table}\n"
     )
     (gen_dir / "tab_spot_check.tex").write_text(tab_spot, encoding="utf-8")
@@ -796,9 +796,9 @@ End-to-end shifted ($n{{=}}3$) & Compare vs.\ BC (${bc_sh:.1f}$) \& DT (${dt_sh:
         det_rows.append(f"{lbl} & " + " & ".join(cells) + " \\\\")
 
     tab_detail = (
-        "\\begin{table}[t]\n"
+        "\\begin{table}[!htbp]\n"
         "\\centering\n"
-        "\\caption{Per-condition mean episode returns across all ten \\texttt{Walker2d-v5} physics conditions (single initialization, $n{=}2$ episodes per condition, rounded to nearest integer). Bold marks the highest return per row; column abbreviations match \\Cref{fig:pareto-shifts} and superscripts match \\Cref{tab:ten-condition-summary}.}\n"
+        "\\caption{Per-condition mean episode returns across all ten \\texttt{Walker2d-v5} physics conditions (single seed, $n{=}2$ episodes per condition, rounded to nearest integer). Bold marks the highest return per row; column abbreviations match \\Cref{fig:pareto-shifts} and superscripts match \\Cref{tab:ten-condition-summary}.}\n"
         "\\label{tab:ten-condition-returns}\n"
         "\\footnotesize\n"
         "\\renewcommand{\\arraystretch}{0.98}\n"
@@ -1257,9 +1257,9 @@ def _write_multiseed_tables_and_plots(
         )
 
     tab_ms = (
-        "\\begin{table}[t]\n"
+        "\\begin{table}[!htbp]\n"
         "\\centering\n"
-        "\\caption{Multi-seed cross-task benchmark summary under locked \\texttt{configs/phase2\\_pilot.json} (\\texttt{Walker2d-v5}: development-task replication; \\texttt{Hopper-v5}, \\texttt{HalfCheetah-v5}, \\texttt{AdroitHandPen-v2}: zero-tuning transfer; 3 evaluation episodes per seed per condition). Elites reports mean [min--max] evolved archive cells out of $100$ across seeds; brackets show percentile bootstrap $95\\%$ CIs over seeds ($2{,}000$ resamples); Pers.\\ separates persistent shifts from sudden $t{=}150/40$ faults (CalibQD / DT); Lat.\\ (T3) reports CalibQD shifted latency (ms/step) and Tier~3 usage.}\n"
+        "\\caption{Multi-seed cross-task benchmark summary using one shared hyperparameter setting across four environments (\\texttt{Walker2d-v5}: tuned task; \\texttt{Hopper-v5}, \\texttt{HalfCheetah-v5}, \\texttt{AdroitHandPen-v2}: transfer without task-specific retuning; 3 episodes per seed per condition). Elites reports mean [min--max] evolved repertoire cells out of $100$; brackets show percentile bootstrap $95\\%$ CIs over seeds ($2{,}000$ resamples); Pers.\\ separates persistent shifts from sudden $t{=}150/40$ faults (CalibQD / DT); Lat.\\ (T3) reports CalibQD shifted latency (ms/step) and Tier~3 usage.}\n"
         "\\label{tab:multiseed-summary}\n"
         "\\footnotesize\n"
         "\\renewcommand{\\arraystretch}{0.98}\n"
@@ -1303,9 +1303,9 @@ def _write_multiseed_tables_and_plots(
                 )
 
     tab_conf = (
-        "\\begin{table}[t]\n"
+        "\\begin{table}[!htbp]\n"
         "\\centering\n"
-        "\\caption{Pre-specified primary confirmatory inference across pooled task-seed blocks ($N = \\sum_t S_t$; exact $2^N$ sign-flip enumeration when $N \\le 12$, otherwise $100{,}000$ paired sign-flip resamples with Phipson--Smyth $p$-values; Holm--Bonferroni adjustment across $m{=}9$ primary tests at $\\alpha{=}0.05$; bottom block reports sensitivity checks on BC-normalized IQM and persistent-only shifts adjusted under a separate $m{=}6$ Holm--Bonferroni family). Positive $\\Delta$ favors CalibQD on returns; negative $\\Delta$ favors CalibQD on latency (ms/step); PoI reports the paired probability that CalibQD improves on the comparator (higher return or lower latency). Asterisk marks $p_{\\text{Holm}} < 0.05$.}\n"
+        "\\caption{Pooled cross-task paired comparisons across task-seed blocks ($N = \\sum_t S_t$; exact $2^N$ sign-flip enumeration when $N \\le 12$, otherwise $100{,}000$ paired sign-flip resamples with Phipson--Smyth $p$-values; Holm--Bonferroni adjustment across $m{=}9$ main comparisons at $\\alpha{=}0.05$; bottom block reports sensitivity checks on BC-normalized IQM and persistent-only shifts adjusted separately across $m{=}6$ tests). Positive $\\Delta$ favors CalibQD on returns; negative $\\Delta$ favors CalibQD on latency (ms/step); PoI reports the paired probability that CalibQD improves on the comparator (higher return or lower latency). Asterisk marks $p_{\\text{Holm}} < 0.05$.}\n"
         "\\label{tab:confirmatory-tests}\n"
         "\\footnotesize\n"
         "\\renewcommand{\\arraystretch}{0.98}\n"
@@ -1361,9 +1361,9 @@ def _write_multiseed_tables_and_plots(
     m_fdr = len(families["per_task_fdr"].get("all_shift_mean", [])) or 12
 
     tab_pt = (
-        "\\begin{table}[t]\n"
+        "\\begin{table}[!htbp]\n"
         "\\centering\n"
-        f"\\caption{{Per-task aggregate inference ({s_desc} and BH-FDR $q$-values across $m{{=}}{m_fdr}$ task $\\times$ comparator tests) and sensitivity bounds. LOCO and LOSO report CalibQD shift-mean ranges when dropping any single shift condition or single seed; parentheses report CalibQD between-seed SD / mean within-seed episode SD.}}\n"
+        f"\\caption{{Per-task aggregate comparisons ({s_desc} and BH-FDR $q$-values across $m{{=}}{m_fdr}$ task $\\times$ comparator tests) and sensitivity bounds. LOCO and LOSO report CalibQD shift-mean ranges when dropping any single shift condition or single seed; parentheses report CalibQD between-seed SD / mean within-seed episode SD.}}\n"
         "\\label{tab:pertask-inference}\n"
         "\\footnotesize\n"
         "\\renewcommand{\\arraystretch}{0.98}\n"
@@ -1392,7 +1392,7 @@ def _write_multiseed_tables_and_plots(
             continue
         ta = task_analyses[t]
         cell_sections.append(
-            f"\\multicolumn{{9}}{{l}}{{\\textbf{{{meta['label']}}} ($S{{=}}{ta['n_seeds']}$ seeds; exploratory per-cell exact $2^{{{ta['n_seeds']}}}$ sign-flip tests)}} \\\\"
+            f"\\multicolumn{{9}}{{l}}{{\\textbf{{{meta['label']}}} ($S{{=}}{ta['n_seeds']}$ seeds; per-cell exact $2^{{{ta['n_seeds']}}}$ sign-flip tests)}} \\\\"
         )
         perts_ordered = ["nominal"] + ta["persistent_perts"] + ta["sudden_perts"]
         for p in perts_ordered:
@@ -1408,9 +1408,9 @@ def _write_multiseed_tables_and_plots(
             cell_sections.append(r"\midrule")
 
     tab_cells = (
-        "\\begin{table}[t]\n"
+        "\\begin{table}[!htbp]\n"
         "\\centering\n"
-        "\\caption{Exploratory per-condition multi-seed mean $\\pm$ between-seed SD episode returns across all four benchmarks (\\texttt{configs/phase2\\_pilot.json}; 3 episodes per seed). Bold marks the highest mean per row. Exact $2^S$ sign-flip $p$-values and BH-FDR $q$-values per cell are recorded in \\texttt{sync\\_audit\\_summary.json}; at $S{=}6$, Holm--Bonferroni cannot reach $<0.05$ on individual cells ($p_{\\min}{=}0.03125$).}\n"
+        "\\caption{Per-condition multi-seed mean $\\pm$ between-seed SD episode returns across all four benchmarks ($3$ episodes per seed). Bold marks the highest mean per row. At $S{=}6$, Holm--Bonferroni cannot reach $<0.05$ on individual cells because the exact sign-flip floor is $p_{\\min}{=}0.03125$.}\n"
         "\\label{tab:multiseed-cells}\n"
         "\\scriptsize\n"
         "\\renewcommand{\\arraystretch}{0.95}\n"
@@ -1612,7 +1612,13 @@ def _sync_ablation_calibration(abl_dir: Path, gen_dir: Path) -> dict[str, Any]:
             pac_comp = _metric_val(s, "pac_simultaneous_ge_90", "simultaneous_90_compliance_rate", "pac_compliance_rate")
             bnd = _metric_val(s, "pac_mean_bound")
             rho = _metric_val(s, "probe_rho", "combined_probe_spearman_rho", "test_rho")
-            lbl = r"\textbf{rms}" if src == "rms" else src.replace("_", r"\_")
+            sig_display = {
+                "value": "Value",
+                "state_delta": "State-delta",
+                "max": "Max",
+                "rms": r"\textbf{$L_2$ quad.}",
+            }
+            lbl = sig_display.get(src, src.replace("_", r"\_"))
             comp_str = (
                 f"{sp_comp * 100.0:.0f}\\% / {pac_comp * 100.0:.0f}\\%"
                 if sp_comp is not None and pac_comp is not None
@@ -1637,8 +1643,8 @@ def _sync_ablation_calibration(abl_dir: Path, gen_dir: Path) -> dict[str, Any]:
         if t_idx + 1 < len(present_tasks):
             rows.append(r"\midrule")
     tab = (
-        "\\begin{table}[t]\n\\centering\n"
-        "\\caption{Cross-task offline calibration at $w{=}5$ across four environments ($S{=}5$ seeds; Proposition~1 verification). Raw $1\\sigma$ targets $68.3\\%$; Raw G90 ($1.645\\sigma$), Split ($\\alpha{=}0.10$), and PAC ($\\alpha{=}0.10, \\delta{=}0.10$) target $90\\%$. Column $\\min_g{\\ge}0.90$ shows the fraction of seeds achieving simultaneous per-stratum coverage (Split / PAC); Bound gives the mean PAC half-width (bold marks tightest per task).}\n"
+        "\\begin{table}[!htbp]\n\\centering\n"
+        "\\caption{Cross-task offline calibration at $w{=}5$ across four environments ($S{=}5$ seeds; Proposition~1 check). Raw $1\\sigma$ targets $68.3\\%$; Raw G90 ($1.645\\sigma$), Split ($\\alpha{=}0.10$), and PAC ($\\alpha{=}0.10, \\delta{=}0.10$) target $90\\%$. Column $\\min_g{\\ge}0.90$ shows the fraction of seeds achieving simultaneous per-stratum coverage (Split / PAC); Bound gives the mean PAC half-width (bold marks tightest per task).}\n"
         "\\label{tab:abl-calibration-4tasks}\n\\footnotesize\n"
         "\\resizebox{\\textwidth}{!}{%\n"
         "\\setlength{\\tabcolsep}{3.0pt}\n"
@@ -1698,12 +1704,12 @@ def _sync_ablation_decoupled_prior(abl_dir: Path, gen_dir: Path) -> dict[str, An
         if t_idx + 1 < len(present_tasks):
             rows.append(r"\midrule")
     tab = (
-        "\\begin{table}[t]\n\\centering\n"
-        "\\caption{Decoupled-prior ablation ($S{=}3$ seeds; mean $\\pm$ SD [min, max]; no inferential $p$-values at $S{=}3$ because $p_{\\min}{=}0.25$).}\n"
+        "\\begin{table}[!htbp]\n\\centering\n"
+        "\\caption{Decoupled-prior ablation ($S{=}3$ seeds; mean $\\pm$ SD [min, max]; no $p$-values reported at $S{=}3$ because $p_{\\min}{=}0.25$).}\n"
         "\\label{tab:abl-decoupled-prior}\n\\footnotesize\n"
         "\\resizebox{\\textwidth}{!}{%\n"
         "\\begin{tabular}{@{}llcccc@{}}\n\\toprule\n"
-        "Task & Variant & Archive Fill & Elite Gap Cut & Nominal Return & Shifted Return \\\\\n\\midrule\n"
+        "Task & Variant & Grid Fill & Elite Gap Cut & Nominal Return & Shifted Return \\\\\n\\midrule\n"
         + "\n".join(rows)
         + "\n\\bottomrule\n\\end{tabular}%\n}\n\\end{table}\n"
     )
@@ -1776,13 +1782,13 @@ def _sync_ablation_horizon_beta(abl_dir: Path, gen_dir: Path, fig_dir: Path) -> 
         (fig_dir / "plot_abl_beta.dat").write_text("\n".join(dat_lines) + "\n", encoding="utf-8")
 
     tab = (
-        "\\begin{table}[t]\n\\centering\n"
-        "\\caption{Horizon-matched value spread and $\\beta_v$ sensitivity on \\texttt{Walker2d-v5} ($S{=}3$ seeds; mean $\\pm$ SD [min, max]; no inferential $p$-values at $S{=}3$). Shifted Return reports closed-loop mean return across $1.5\\times$ mass/$0.7\\times$ actuator and $2.0\\times$ mass shifts.}\n"
+        "\\begin{table}[!htbp]\n\\centering\n"
+        "\\caption{Horizon-matched value spread and $\\beta_v$ sensitivity on \\texttt{Walker2d-v5} ($S{=}3$ seeds; mean $\\pm$ SD [min, max]; no $p$-values reported at $S{=}3$). Shifted Return reports closed-loop mean return across $1.5\\times$ mass/$0.7\\times$ actuator and $2.0\\times$ mass shifts.}\n"
         "\\label{tab:abl-horizon-beta}\n\\footnotesize\n"
         "\\resizebox{\\textwidth}{!}{%\n"
         "\\setlength{\\tabcolsep}{2.8pt}\n"
         "\\begin{tabular}{@{}lcccccc@{}}\n\\toprule\n"
-        "Configuration & Probe $\\rho$ & Min Stratum Cov. & $H{=}25$ Scale & Archive Fill & Elite Gap Cut & Shifted Return \\\\\n\\midrule\n"
+        "Configuration & Probe $\\rho$ & Min Stratum Cov. & $H{=}25$ Scale & Grid Fill & Elite Gap Cut & Shifted Return \\\\\n\\midrule\n"
         + "\n".join(rows)
         + "\n\\bottomrule\n\\end{tabular}%\n}\n\\end{table}\n"
     )
@@ -1877,8 +1883,8 @@ def _sync_ablation_niche_scoring(abl_dir: Path, gen_dir: Path, fig_dir: Path) ->
         (fig_dir / "plot_abl_eta.dat").write_text("\n".join(dat_lines) + "\n", encoding="utf-8")
 
     tab = (
-        "\\begin{table}[t]\n\\centering\n"
-        "\\caption{Adapted niche scoring sensitivity to stale nominal terminal weight $\\eta$ across three severe faults per task (\\texttt{Walker2d-v5}: $1.5\\times$ mass/$0.7\\times$ act., $2.0\\times$ mass, locked knee; \\texttt{Hopper-v5}: $1.5\\times$ mass/$0.7\\times$ act., $2.0\\times$ mass, locked leg; Proposition~2 verification; $S{=}3$ seeds; mean $\\pm$ SD [min, max]; no inferential $p$-values at $S{=}3$). All severe-fault episodes fall below $50\\%$ of nominal BC return ($100\\%$ nominal-relative crash rate), so mean episode length tracks survival.}\n"
+        "\\begin{table}[!htbp]\n\\centering\n"
+        "\\caption{Backup-skill scoring sensitivity to stale nominal terminal weight $\\eta$ across three severe faults per task (\\texttt{Walker2d-v5}: $1.5\\times$ mass/$0.7\\times$ act., $2.0\\times$ mass, locked knee; \\texttt{Hopper-v5}: $1.5\\times$ mass/$0.7\\times$ act., $2.0\\times$ mass, locked leg; Proposition~2 check; $S{=}3$ seeds; mean $\\pm$ SD [min, max]; no $p$-values reported at $S{=}3$). All severe-fault episodes fall below $50\\%$ of nominal BC return ($100\\%$ nominal-relative crash rate), so mean episode length tracks survival.}\n"
         "\\label{tab:abl-niche-scoring}\n\\footnotesize\n"
         "\\resizebox{\\textwidth}{!}{%\n"
         "\\begin{tabular}{@{}llcccc@{}}\n\\toprule\n"
@@ -1951,27 +1957,27 @@ def _sync_ablation_posthoc_switch(abl_dir: Path, gen_dir: Path) -> dict[str, Any
         parts = []
         if "delta_mean" in p_nom_l:
             parts.append(
-                f"pooled BC-norm.\\ nominal $\\Delta={_fmt_signed_math(float(p_nom_l['delta_mean']), 3, False)}$ vs.\\ locked"
+                f"pooled BC-norm.\\ nominal $\\Delta={_fmt_signed_math(float(p_nom_l['delta_mean']), 3, False)}$ vs.\\ default"
             )
         if "delta_mean" in p_sh_l:
             parts.append(
-                f"pooled BC-norm.\\ shift $\\Delta={_fmt_signed_math(float(p_sh_l['delta_mean']), 3, False)}$ vs.\\ locked"
+                f"pooled BC-norm.\\ shift $\\Delta={_fmt_signed_math(float(p_sh_l['delta_mean']), 3, False)}$ vs.\\ default"
             )
         if "delta_mean" in p_sh_bc:
             parts.append(f"${_fmt_signed_math(float(p_sh_bc['delta_mean']), 3, False)}$ vs.\\ BC")
         if "delta_mean" in p_sh_dt:
             parts.append(f"${_fmt_signed_math(float(p_sh_dt['delta_mean']), 3, False)}$ vs.\\ DT")
         if parts:
-            pooled_note = " Pooled $N{=}24$ diagnostic deltas: " + ", ".join(parts) + "."
+            pooled_note = " Pooled $N{=}24$ deltas: " + ", ".join(parts) + "."
 
     tab = (
-        "\\begin{table}[t]\n\\centering\n"
-        f"\\caption{{\\textbf{{Post-hoc diagnostic}} (non-confirmatory; evaluated on the locked 6-seed checkpoints without retraining): activating the existing dominance guard (\\texttt{{switch\\_margin}}${{=}}10^{{-6}}$) vs.\\ the primary locked protocol (\\texttt{{switch\\_margin}}${{=}}0.0$).{pooled_note}}}\n"
+        "\\begin{table}[!htbp]\n\\centering\n"
+        f"\\caption{{Dominance-margin sensitivity check on the saved six-seed models without retraining: setting the Tier~2 switch margin to $\\delta_{{\\text{{sw}}}}{{=}}10^{{-6}}$ versus the default $\\delta_{{\\text{{sw}}}}{{=}}0.0$.{pooled_note}}}\n"
         "\\label{tab:abl-posthoc-switch}\n\\footnotesize\n"
         "\\resizebox{\\textwidth}{!}{%\n"
         "\\setlength{\\tabcolsep}{3.2pt}\n"
         "\\begin{tabular}{@{}lccccccc@{}}\n\\toprule\n"
-        "Task & Nom.\\ (\\%BC) & $\\Delta$ Nom.\\ vs.\\ Lock & Shift Mean & $\\Delta$ Shift ($p$) vs.\\ Lock & Shift vs.\\ DT & Lat.\\ (ms) & Shift T3 (Sw.) \\\\\n\\midrule\n"
+        "Task & Nom.\\ (\\%BC) & $\\Delta$ Nom.\\ vs.\\ Def. & Shift Mean & $\\Delta$ Shift ($p$) vs.\\ Def. & Shift vs.\\ DT & Lat.\\ (ms) & Shift T3 (Sw.) \\\\\n\\midrule\n"
         + "\n".join(rows)
         + "\n\\bottomrule\n\\end{tabular}%\n}\n\\end{table}\n"
     )

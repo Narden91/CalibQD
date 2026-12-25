@@ -219,7 +219,7 @@
 
 \draw[darr] (11.18, 5.38) -- (11.18, 4.68);
 \drawPadlock{11.18}{5.14}
-\node[font=\fontsize{5.8}{6.6}\selectfont, text=inkMuted, anchor=west] at (11.36, 5.14) {Archive $\mathcal{A}$};
+\node[font=\fontsize{6.0}{6.8}\selectfont, text=inkMuted, anchor=west] at (11.36, 5.14) {Repertoire $\mathcal{A}$};
 
 \draw[darr] (14.45, 5.38) -- (14.45, 4.84) -- (7.75, 4.84) -- (7.75, 4.68);
 \drawPadlock{14.45}{5.14}
@@ -231,8 +231,8 @@
 \filldraw[fill=panelBg, draw=lineGray!55, line width=0.5pt, rounded corners=3pt]
   (0.0, 0.62) rectangle (16.0, 4.68);
 
-\node[anchor=west, font=\fontsize{8.5}{9.3}\selectfont\bfseries, text=inkDark] at (0.18, 4.42) {(b)};
-\node[anchor=west, font=\fontsize{8.0}{8.8}\selectfont\bfseries, text=inkDark] at (0.68, 4.42) {Online Three-Tier Deployment};
+\node[anchor=west, font=\fontsize{8.5}{9.3}\selectfont\bfseries, text=inkDark] at (0.18, 4.48) {(b)};
+\node[anchor=west, font=\fontsize{8.0}{8.8}\selectfont\bfseries, text=inkDark] at (0.68, 4.48) {Online Three-Tier Deployment};
 
 % --- B1: Environment + Rolling Buffer (x = 0.25 .. 2.35, y = 1.62 .. 3.74) ---
 \filldraw[fill=white, draw=inkDark!75, line width=0.8pt, rounded corners=2.5pt]
@@ -302,7 +302,7 @@
 % --- B5: Tier 3 RA-MPPI (x = 13.30 .. 15.75, y = 1.62 .. 3.74) ---
 \filldraw[fill=palCoralBg, draw=palCoralDark, line width=0.95pt, densely dashed, rounded corners=2.5pt]
   (13.30, 1.62) rectangle (15.75, 3.74);
-\node[font=\fontsize{6.6}{7.4}\selectfont\bfseries, text=palCoralDark] at (14.52, 3.50) {Tier 3 (S2): RA-MPPI};
+\node[font=\fontsize{6.6}{7.4}\selectfont\bfseries, text=palCoralDark] at (14.52, 3.50) {Tier 3: RA-MPPI};
 
 \filldraw[fill=white, draw=palCoralDark!70, line width=0.5pt, rounded corners=1.5pt]
   (13.50, 2.30) rectangle (15.55, 3.22);
@@ -317,12 +317,12 @@
 % --- Online Routing Arrows ---
 \draw[arr] (2.35, 2.74) -- node[above=1pt, font=\fontsize{5.9}{6.7}\selectfont, text=inkDark]{$s_t, r_t$} (3.00, 2.74);
 \draw[arr] (5.65, 2.74) -- node[above=1pt, font=\fontsize{5.9}{6.7}\selectfont\bfseries, text=palTeal]{ok} (6.45, 2.74);
-\draw[arr, draw=palOliveDark] (5.15, 3.74) -- (5.15, 3.94) -- (10.55, 3.94) -- (10.55, 3.74);
-\node[font=\fontsize{5.4}{6.0}\selectfont\bfseries, text=palOliveDark, fill=panelBg, inner sep=1.2pt] at (7.85, 3.94) {alarm ($\le\!\tau_{\text{OOS}}$)};
-\draw[oarr] (12.50, 2.74) -- node[above=1pt, font=\fontsize{5.8}{6.5}\selectfont\bfseries, text=palCoralDark]{OOS} node[below=1pt, font=\fontsize{5.5}{6.1}\selectfont, text=inkMuted]{or fail} (13.30, 2.74);
+\draw[arr, draw=palOliveDark] (5.30, 3.74) -- (5.30, 3.94) -- (10.55, 3.94) -- (10.55, 3.74);
+\node[font=\fontsize{5.9}{6.5}\selectfont\bfseries, text=palOliveDark, fill=panelBg, inner sep=1.2pt] at (7.92, 3.94) {alarm ($\le\!\tau_{\text{OOS}}$)};
+\draw[oarr] (12.50, 2.74) -- node[above=1pt, font=\fontsize{5.9}{6.5}\selectfont\bfseries, text=palCoralDark]{OOS} node[below=1pt, font=\fontsize{5.8}{6.4}\selectfont, text=inkMuted]{or fail} (13.30, 2.74);
 
-\draw[darr, draw=palOliveDark] (11.55, 3.74) -- (11.55, 4.30) -- (4.32, 4.30) -- (4.32, 3.74);
-\node[font=\fontsize{5.5}{6.1}\selectfont\bfseries, text=palOliveDark, fill=panelBg, inner sep=1.2pt] at (7.85, 4.30) {adapted check \& rollback};
+\draw[darr, draw=palOliveDark] (11.55, 3.74) -- (11.55, 4.24) -- (4.85, 4.24) -- (4.85, 3.74);
+\node[font=\fontsize{5.9}{6.5}\selectfont\bfseries, text=palOliveDark, fill=panelBg, inner sep=1.2pt] at (8.20, 4.24) {adapted check \& rollback};
 
 \draw[oarr, densely dashed] (1.30, 1.62) -- (1.30, 1.28) -- (14.52, 1.28) -- (14.52, 1.62);
 \draw[oarr, densely dashed] (11.18, 1.28) -- (11.18, 1.62);

@@ -1,90 +1,106 @@
-\begin{figure}[t]
+\begin{figure}[!htbp]
 \centering
 \begin{subfigure}[t]{0.48\textwidth}
 \centering
-\begin{tikzpicture}
+\begin{tikzpicture}[font=\sffamily]
 \begin{axis}[
-    width=0.95\linewidth,
-    height=4.8cm,
-    xlabel={Stale nominal terminal-value weight $\eta$},
+    width=0.96\linewidth,
+    height=4.7cm,
+    axis lines*=left,
+    axis line style={palMuted, line width=0.6pt},
+    tick style={palMuted, line width=0.5pt},
+    xlabel={Stale nominal value weight $\eta$},
     ylabel={Mean severe-fault return},
-    xmin=-0.05, xmax=1.05,
-    ymin=0, ymax=260,
+    xmin=-0.06, xmax=1.06,
+    ymin=0, ymax=255,
     xtick={0.0, 0.25, 0.5, 1.0},
+    ytick={0, 50, 100, 150, 200, 250},
     ymajorgrids=true,
-    grid style={dashed, gray!35},
-    tick label style={font=\scriptsize},
-    label style={font=\footnotesize},
-    legend style={at={(0.5,1.03)}, anchor=south, legend columns=2, column sep=6pt, draw=none, font=\scriptsize},
+    grid style={solid, palSlate!28, line width=0.4pt},
+    tick label style={font=\scriptsize\sffamily, text=palInk},
+    label style={font=\footnotesize\sffamily, text=palInk},
+    legend style={at={(0.5,1.03)}, anchor=south, legend columns=2, column sep=8pt, draw=none, font=\scriptsize\sffamily},
 ]
 \addplot[
-    color=oiBlue, thick, mark=*, mark size=2.3pt,
+    color=palTeal, line width=1.1pt, mark=*, mark size=2.5pt,
+    mark options={fill=palTeal, draw=palInk, line width=0.45pt},
     restrict expr to domain={\thisrow{task_id}}{0:0},
     error bars/.cd, y dir=both, y explicit,
-    error bar style={line width=0.7pt, color=oiBlue!80}
+    error bar style={line width=0.7pt, color=palTeal!80}
 ] table[x=eta, y=mean_return, y error=sd_return] {figures/plot_abl_eta.dat};
 
 \addplot[
-    color=oiTeal, thick, dashed, mark=square*, mark size=2.2pt,
+    color=palCoralDark, line width=1.1pt, densely dashed, mark=square*, mark size=2.3pt,
+    mark options={fill=palCoral, draw=palCoralDark, line width=0.55pt},
     restrict expr to domain={\thisrow{task_id}}{1:1},
     error bars/.cd, y dir=both, y explicit,
-    error bar style={line width=0.7pt, color=oiTeal!80}
+    error bar style={line width=0.7pt, color=palCoralDark!80}
 ] table[x=eta, y=mean_return, y error=sd_return] {figures/plot_abl_eta.dat};
 
-\legend{\texttt{Walker2d-v5}, \texttt{Hopper-v5}}
+\legend{Walker2d-v5, Hopper-v5}
 \end{axis}
 \end{tikzpicture}
-\caption{Proposition~2: stale $V_{\text{nom}}$ collapse vs.\ $\eta$.}
+\caption{Severe-fault collapse under stale $V_{\text{nom}}$.}
 \label{fig:abl-eta}
 \end{subfigure}
 \hfill
 \begin{subfigure}[t]{0.48\textwidth}
 \centering
-\begin{tikzpicture}
+\begin{tikzpicture}[font=\sffamily]
 \begin{axis}[
     width=0.84\linewidth,
-    height=4.8cm,
+    height=4.7cm,
+    axis x line*=bottom,
+    axis y line*=left,
+    axis line style={palMuted, line width=0.6pt},
+    y axis line style={palTeal, line width=0.7pt},
+    tick style={palMuted, line width=0.5pt},
     xlabel={LCB penalty weight $\beta_v$},
     ylabel={Elite gap cut (\%)},
+    ylabel style={color=palTeal, font=\footnotesize\sffamily},
+    yticklabel style={font=\scriptsize\sffamily, color=palTeal},
+    xticklabel style={font=\scriptsize\sffamily, color=palInk},
+    xlabel style={font=\footnotesize\sffamily, color=palInk},
     xmin=0.85, xmax=3.15,
-    ymin=0, ymax=48,
+    ymin=0, ymax=46,
     xtick={1.0, 1.5, 2.0, 2.5, 3.0},
+    ytick={0, 10, 20, 30, 40},
     ymajorgrids=true,
-    grid style={dashed, gray!35},
-    tick label style={font=\scriptsize},
-    label style={font=\footnotesize},
-    axis y line*=left,
-    legend style={at={(0.5,1.03)}, anchor=south, legend columns=2, column sep=5pt, draw=none, font=\scriptsize},
+    grid style={solid, palSlate!28, line width=0.4pt},
 ]
 \addplot[
-    color=oiBlue, thick, mark=*, mark size=2.3pt,
+    color=palTeal, line width=1.1pt, mark=*, mark size=2.5pt,
+    mark options={fill=palTeal, draw=palInk, line width=0.45pt},
     error bars/.cd, y dir=both, y explicit,
-    error bar style={line width=0.7pt, color=oiBlue!80}
+    error bar style={line width=0.7pt, color=palTeal!80}
 ] table[x=beta, y=gap_red_mean, y error=gap_red_sd] {figures/plot_abl_beta.dat};
 \label{plot:beta-gap}
 \end{axis}
 \begin{axis}[
     width=0.84\linewidth,
-    height=4.8cm,
+    height=4.7cm,
     xmin=0.85, xmax=3.15,
     ymin=0, ymax=12,
     axis y line*=right,
     axis x line=none,
+    y axis line style={palCoralDark, line width=0.7pt},
     ylabel={Shifted winning cells},
-    ylabel style={color=oiVerm, font=\footnotesize},
-    tick label style={font=\scriptsize, color=oiVerm},
-    legend style={at={(0.5,1.03)}, anchor=south, legend columns=2, column sep=5pt, draw=none, font=\scriptsize},
+    ylabel style={color=palCoralDark, font=\footnotesize\sffamily},
+    tick label style={font=\scriptsize\sffamily, color=palCoralDark},
+    ytick={0, 3, 6, 9, 12},
+    legend style={at={(0.5,1.03)}, anchor=south, legend columns=2, column sep=8pt, draw=none, font=\scriptsize\sffamily},
 ]
 \addlegendimage{/pgfplots/refstyle=plot:beta-gap}\addlegendentry{Gap cut (\%)}
 \addplot[
-    color=oiVerm, thick, dashed, mark=triangle*, mark size=2.6pt,
+    color=palCoralDark, line width=1.1pt, densely dashed, mark=triangle*, mark size=2.7pt,
+    mark options={fill=palCoral, draw=palCoralDark, line width=0.5pt},
 ] table[x=beta, y=win_niches_mean] {figures/plot_abl_beta.dat};
 \addlegendentry{Winning cells}
 \end{axis}
 \end{tikzpicture}
-\caption{$\beta_v$ sensitivity on \texttt{Walker2d-v5} ($S{=}3$).}
+\caption{Penalty $\beta_v$ trade-off on \texttt{Walker2d-v5}.}
 \label{fig:abl-beta}
 \end{subfigure}
-\caption{Controlled three-seed ($S{=}3$) component ablations reusing locked checkpoints. \textbf{(a)}~Adding any positive weight $\eta > 0$ on stale nominal $V_{\text{nom}}$ during adapted Tier~2 scoring collapses severe-fault return monotonically on both \texttt{Walker2d-v5} and \texttt{Hopper-v5} (error bars show $\pm 1$\,SD across seeds), confirming \Cref{prop:stale-v}. \textbf{(b)}~Sweeping $\beta_v \in \{1.0, \dots, 3.0\}$ monotonically strengthens elite hallucination gap reduction while peaking shifted winning backup cells near $\beta_v \in \{1.5, 2.0\}$.}
+\caption{\textbf{Retaining stale nominal values collapses severe-fault recovery, while $\beta_v \in \{1.5, 2.0\}$ balances hallucination control against shifted repertoire quality ($S{=}3$ seeds; error bars $\pm 1$\,SD).} \textbf{(a)}~Adding any weight $\eta > 0$ on $V_{\text{nom}}$ reduces severe-fault return monotonically on \texttt{Walker2d-v5} and \texttt{Hopper-v5} (\Cref{prop:stale-v}). \textbf{(b)}~Larger $\beta_v$ strengthens gap reduction, whereas shifted winning cells peak near $\beta_v{=}1.5$--$2.0$.}
 \label{fig:ablations}
 \end{figure}

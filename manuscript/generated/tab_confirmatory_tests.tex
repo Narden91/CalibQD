@@ -1,6 +1,6 @@
-\begin{table}[t]
+\begin{table}[!htbp]
 \centering
-\caption{Pre-specified primary confirmatory inference across pooled task-seed blocks ($N = \sum_t S_t$; exact $2^N$ sign-flip enumeration when $N \le 12$, otherwise $100{,}000$ paired sign-flip resamples with Phipson--Smyth $p$-values; Holm--Bonferroni adjustment across $m{=}9$ primary tests at $\alpha{=}0.05$; bottom block reports sensitivity checks on BC-normalized IQM and persistent-only shifts adjusted under a separate $m{=}6$ Holm--Bonferroni family). Positive $\Delta$ favors CalibQD on returns; negative $\Delta$ favors CalibQD on latency (ms/step); PoI reports the paired probability that CalibQD improves on the comparator (higher return or lower latency). Asterisk marks $p_{\text{Holm}} < 0.05$.}
+\caption{Pooled cross-task paired comparisons across task-seed blocks ($N = \sum_t S_t$; exact $2^N$ sign-flip enumeration when $N \le 12$, otherwise $100{,}000$ paired sign-flip resamples with Phipson--Smyth $p$-values; Holm--Bonferroni adjustment across $m{=}9$ main comparisons at $\alpha{=}0.05$; bottom block reports sensitivity checks on BC-normalized IQM and persistent-only shifts adjusted separately across $m{=}6$ tests). Positive $\Delta$ favors CalibQD on returns; negative $\Delta$ favors CalibQD on latency (ms/step); PoI reports the paired probability that CalibQD improves on the comparator (higher return or lower latency). Asterisk marks $p_{\text{Holm}} < 0.05$.}
 \label{tab:confirmatory-tests}
 \footnotesize
 \renewcommand{\arraystretch}{0.98}

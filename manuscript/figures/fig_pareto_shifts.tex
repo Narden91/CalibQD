@@ -1,84 +1,102 @@
-\begin{figure}[t]
+\begin{figure}[!htbp]
 \centering
 \begin{subfigure}[t]{0.47\textwidth}
 \centering
-\begin{tikzpicture}
+\begin{tikzpicture}[font=\sffamily]
 \begin{axis}[
     width=\linewidth,
-    height=5.0cm,
-    xlabel={Shifted latency (ms/step)},
+    height=4.8cm,
+    xmode=log,
+    axis lines*=left,
+    axis line style={palMuted, line width=0.6pt},
+    tick style={palMuted, line width=0.5pt},
+    xlabel={Shifted latency (ms/step, log scale)},
     ylabel={9-shift mean return},
-    xmin=0, xmax=51,
-    ymin=220, ymax=428,
-    grid=both,
-    grid style={dashed, gray!30},
-    tick label style={font=\scriptsize},
-    label style={font=\footnotesize},
-    legend style={at={(0.5,1.03)}, anchor=south, legend columns=1, draw=none, font=\scriptsize, cells={anchor=west}},
+    xmin=1.5, xmax=88,
+    ymin=220, ymax=420,
+    xtick={2, 5, 10, 20, 50},
+    xticklabels={2, 5, 10, 20, 50},
+    ytick={250, 300, 350, 400},
+    ymajorgrids=true,
+    grid style={solid, palSlate!28, line width=0.4pt},
+    tick label style={font=\scriptsize\sffamily, text=palInk},
+    label style={font=\footnotesize\sffamily, text=palInk},
+    legend style={at={(0.5,1.03)}, anchor=south, legend columns=3, column sep=5pt, draw=none, font=\scriptsize\sffamily},
 ]
-% Subtle shaded region marking always-on nominal collapse
-\fill[oiVerm!10, draw=oiVerm!45, dashed, rounded corners=2pt]
-    (axis cs:25.0,324) rectangle (axis cs:48.5,404);
-\node[font=\tiny, text=oiVerm!85!black, align=center, anchor=north, fill=white, fill opacity=0.88, text opacity=1, inner sep=1.2pt] at (axis cs:36.8, 321)
-    {Nominal collapse: 737--1,374\\($-74.9\%$ to $-86.5\%$ vs.\ BC)};
+\fill[palCoralBg, draw=palCoralDark!60, densely dashed, rounded corners=2pt]
+    (axis cs:21.5, 322) rectangle (axis cs:76.0, 404);
+\node[font=\scriptsize\sffamily\bfseries, text=palCoralDark, anchor=north east] at (axis cs:76.0, 316) {Nominal collapse};
 
-% Fast nominal-preserving controllers (nominal return > 5,200)
-\addplot[only marks, mark=*, mark size=2.6pt, color=oiBlue, restrict expr to domain={\thisrow{grp}}{0:0}]
-    table[x=shift_ms, y=shift_mean] {figures/plot_pareto.dat};
-% CalibQD highlighted
-\addplot[only marks, mark=star, mark size=4.2pt, color=oiTeal, line width=1pt, restrict expr to domain={\thisrow{grp}}{1:1}]
-    table[x=shift_ms, y=shift_mean] {figures/plot_pareto.dat};
-% Always-on MPPI controllers (nominal return < 1,400)
-\addplot[only marks, mark=triangle*, mark size=3pt, color=oiVerm, restrict expr to domain={\thisrow{grp}}{2:2}]
-    table[x=shift_ms, y=shift_mean] {figures/plot_pareto.dat};
-\node[font=\scriptsize, anchor=west] at (axis cs:2.9, 334.8) {BC};
-\node[font=\scriptsize\bfseries, text=oiTeal!85!black, anchor=south west] at (axis cs:7.4, 356.0) {CalibQD};
-\node[font=\scriptsize, anchor=west] at (axis cs:13.3, 338.3) {DT};
-\node[font=\scriptsize, anchor=west] at (axis cs:7.6, 304.5) {U-MPPI};
-\node[font=\scriptsize, anchor=west] at (axis cs:6.9, 240.6) {MPR};
-\node[font=\scriptsize, anchor=east] at (axis cs:43.8, 361.0) {AO-MPC};
-\node[font=\scriptsize, anchor=south] at (axis cs:28.91, 384.5) {SODA};
-\node[font=\scriptsize, anchor=west] at (axis cs:32.1, 337.3) {AO-RA};
-\legend{Fast baselines (nom.\ $>5{,}200$), \textbf{CalibQD} (nom.\ $5{,}314$), Always-on MPPI (nom.\ $<1{,}400$)}
+\addplot[
+    only marks, mark=*, mark size=2.5pt, color=palSky!85!black,
+    mark options={fill=palSky, draw=palTeal, line width=0.55pt},
+    restrict expr to domain={\thisrow{grp}}{0:0}
+] table[x=shift_ms, y=shift_mean] {figures/plot_pareto.dat};
+
+\addplot[
+    only marks, mark=star, mark size=4.4pt, color=palTeal, line width=1.1pt,
+    restrict expr to domain={\thisrow{grp}}{1:1}
+] table[x=shift_ms, y=shift_mean] {figures/plot_pareto.dat};
+
+\addplot[
+    only marks, mark=triangle*, mark size=2.9pt, color=palCoralDark,
+    mark options={fill=palCoral, draw=palCoralDark, line width=0.55pt},
+    restrict expr to domain={\thisrow{grp}}{2:2}
+] table[x=shift_ms, y=shift_mean] {figures/plot_pareto.dat};
+
+\node[font=\scriptsize\sffamily, text=palInk, anchor=west] at (axis cs:2.25, 334.8) {BC};
+\node[font=\scriptsize\sffamily\bfseries, text=palTeal, anchor=south] at (axis cs:6.66, 360.0) {CalibQD};
+\node[font=\scriptsize\sffamily, text=palInk, anchor=west] at (axis cs:13.6, 338.3) {DT};
+\node[font=\scriptsize\sffamily, text=palMuted, anchor=north east] at (axis cs:6.4, 299.0) {U-MPPI};
+\node[font=\scriptsize\sffamily, text=palMuted, anchor=west] at (axis cs:6.7, 240.6) {MPR};
+\node[font=\scriptsize\sffamily, text=palCoralDark, anchor=south] at (axis cs:46.5, 372.5) {AO-MPC};
+\node[font=\scriptsize\sffamily, text=palCoralDark, anchor=south east] at (axis cs:30.5, 385.5) {SODA};
+\node[font=\scriptsize\sffamily, text=palCoralDark, anchor=west] at (axis cs:34.0, 336.5) {AO-RA};
+
+\legend{Fast, \textbf{CalibQD}, Always-on}
 \end{axis}
 \end{tikzpicture}
-\caption{Latency versus 9-shift mean return.}
+\caption{Latency vs.\ 9-shift mean return.}
 \label{fig:pareto-scatter}
 \end{subfigure}
 \hfill
 \begin{subfigure}[t]{0.49\textwidth}
 \centering
-\begin{tikzpicture}
+\begin{tikzpicture}[font=\sffamily]
 \begin{axis}[
-    ybar,
-    bar width=3.1pt,
+    ybar=0.9pt,
+    bar width=3.2pt,
     width=\linewidth,
-    height=5.0cm,
-    ymin=-40, ymax=840,
+    height=4.8cm,
+    axis lines*=left,
+    axis line style={palMuted, line width=0.6pt},
+    tick style={palMuted, line width=0.5pt},
+    ymin=-40, ymax=820,
     ylabel={Mean episode return},
-    xlabel={Persistent shift / fault condition},
+    xlabel={Persistent shift condition},
     xtick={1,2,3,4,5,6},
     xticklabels={{Mass\\$0.5\times$},{Mass\\$1.5\times$},{Mass\\$2\times$},{Fric.\\$0.5\times$},{Leg\\$0.2\times$},{Knee\\lock}},
-    xticklabel style={align=center, font=\scriptsize},
+    xticklabel style={align=center, font=\scriptsize\sffamily, text=palInk},
+    ytick={0, 200, 400, 600, 800},
     ymajorgrids=true,
-    grid style={dashed, gray!35},
-    legend style={at={(0.5,1.03)}, anchor=south, legend columns=5, column sep=0.8pt, draw=none, font=\tiny},
-    tick label style={font=\scriptsize},
-    label style={font=\footnotesize},
+    grid style={solid, palSlate!28, line width=0.4pt},
+    legend style={at={(0.5,1.03)}, anchor=south, legend columns=5, column sep=2pt, draw=none, font=\scriptsize\sffamily},
+    tick label style={font=\scriptsize\sffamily, text=palInk},
+    label style={font=\footnotesize\sffamily, text=palInk},
     enlarge x limits=0.11,
 ]
-\draw[black!60, thin] (axis cs:0.35,0) -- (axis cs:6.65,0);
-\addplot[fill=oiGrey!65, draw=black!70] table[x=idx, y=bc] {figures/plot_shifts.dat};
-\addplot[fill=oiTeal!85, draw=black!80] table[x=idx, y=calibqd] {figures/plot_shifts.dat};
-\addplot[fill=oiBlue!75, draw=black!75] table[x=idx, y=dt] {figures/plot_shifts.dat};
-\addplot[fill=oiOrange!75, draw=black!75] table[x=idx, y=mpr] {figures/plot_shifts.dat};
-\addplot[fill=oiVerm!75, draw=black!75] table[x=idx, y=soda] {figures/plot_shifts.dat};
+\draw[palMuted, thin] (axis cs:0.35,0) -- (axis cs:6.65,0);
+\addplot[fill=palSlate!55, draw=palMuted, line width=0.4pt] table[x=idx, y=bc] {figures/plot_shifts.dat};
+\addplot[fill=palTeal, draw=palInk!85, line width=0.45pt] table[x=idx, y=calibqd] {figures/plot_shifts.dat};
+\addplot[fill=palSky!90, draw=palTeal, line width=0.4pt, postaction={pattern=north east lines, pattern color=white}] table[x=idx, y=dt] {figures/plot_shifts.dat};
+\addplot[fill=palSand, draw=palSandDark, line width=0.4pt] table[x=idx, y=mpr] {figures/plot_shifts.dat};
+\addplot[fill=palCoral!85, draw=palCoralDark, line width=0.4pt, postaction={pattern=north west lines, pattern color=white}] table[x=idx, y=soda] {figures/plot_shifts.dat};
 \legend{BC, \textbf{CalibQD}, DT, MPR, SODA}
 \end{axis}
 \end{tikzpicture}
-\caption{Balanced persistent-shift comparison ($n{=}2$).}
+\caption{Persistent-shift returns ($n{=}2$).}
 \label{fig:pareto-bars}
 \end{subfigure}
-\caption{Eight-controller comparison on \texttt{Walker2d-v5} (single initialization, $n{=}2$ episodes per condition; see \Cref{tab:ten-condition-returns} for all ten conditions including sudden $t{=}150$ faults and baseline protocol notes). \textbf{(a)}~Unweighted nine-shift latency versus mean return, marking the nominal collapse of always-on MPPI. \textbf{(b)}~Mean return across six persistent shifts and faults spanning CalibQD wins ($2.0\times$ mass, locked knee), a shared detection miss ($1.5\times$ mass), and CalibQD losses ($0.5\times$ mass crash, $0.5\times$ friction, weak right leg). BC: Nominal BC; DT: Direct Takeover; U-MPPI: Unadapted 3-Tier; MPR: Multi-Policy Router; AO-MPC: Always-On MPC; SODA: SODA-MPC Style; AO-RA: Always-On RA-MPPI.}
+\caption{\textbf{Single-seed \texttt{Walker2d-v5} runs show low-latency severe-fault wins alongside nominal collapse in always-on MPPI ($n{=}2$ episodes/condition).} \textbf{(a)}~Nine-shift latency versus return; the shaded region marks always-on planners whose nominal return drops to $737$--$1{,}374$ ($-74.9\%$ to $-86.5\%$ vs.\ BC). \textbf{(b)}~Per-condition returns across six persistent shifts (\Cref{tab:ten-condition-returns} gives all ten conditions).}
 \label{fig:pareto-shifts}
 \end{figure}
