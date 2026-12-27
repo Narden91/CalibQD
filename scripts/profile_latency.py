@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
+import os
 import platform
 import time
 from dataclasses import replace
@@ -264,6 +266,7 @@ def _profile_backend(
         state_dim=wm_meta["state_dim"],
         action_dim=wm_meta["action_dim"],
         desc_dim=wm_meta["desc_dim"],
+        aux_dim=wm_meta["aux_dim"],
         config=cfg.world_model,
     ).to(device)
     wm.load_state_dict(wm_state)
@@ -439,13 +442,30 @@ def _profile_backend(
     return out
 
 
+def _apply_torch_thread_env() -> None:
+    """Honor TORCH_NUM_THREADS and TORCH_NUM_INTEROP_THREADS when exported by shell launchers."""
+    raw_intra = os.environ.get("TORCH_NUM_THREADS")
+    if raw_intra:
+        n_intra = int(raw_intra)
+        if n_intra >= 1:
+            torch.set_num_threads(n_intra)
+    raw_interop = os.environ.get("TORCH_NUM_INTEROP_THREADS")
+    if raw_interop:
+        n_interop = int(raw_interop)
+        if n_interop >= 1:
+            with contextlib.suppress(RuntimeError):
+                torch.set_num_interop_threads(n_interop)
+
+
 def main() -> None:
+    _apply_torch_thread_env()
     parser = argparse.ArgumentParser(description="Profile CalibQD GPU + CPU end-to-end latency.")
     parser.add_argument("--config", type=str, default="configs/positive_eval_locked.json")
     parser.add_argument("--task", type=str, default="walker2d", choices=sorted(TASK_DATASETS))
     parser.add_argument("--checkpoint-root", type=str, default="outputs/benchmarks_heldout")
     parser.add_argument("--dataset-cache-dir", type=str, default="outputs/benchmarks_heldout/.dataset_cache")
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--uncertainty-source", type=str, default="auto", choices=["auto", "value", "state_delta", "max", "rms"])
     parser.add_argument("--warmup-steps", type=int, default=120)
     parser.add_argument("--steps", type=int, default=300)
     parser.add_argument("--cpu-threads", type=int, nargs="+", default=[1, 4])
@@ -482,7 +502,10 @@ def main() -> None:
     wm_train_eps = [split.train[int(i)] for i in perm[n_val:]]
 
     ck_dir = Path(args.checkpoint_root) / args.task / f"checkpoints/seed_{args.seed}"
-    wm_fp = torch.load(ck_dir / "world_model.pt", map_location=train_dev, weights_only=False)["fingerprint"]
+    wm_ckpt = ck_dir / "world_model.pt"
+    if not wm_ckpt.is_file():
+        raise FileNotFoundError(f"Missing cached world_model checkpoint: {wm_ckpt}")
+    wm_fp = torch.load(wm_ckpt, map_location=train_dev, weights_only=False)["fingerprint"]
     wm = load_world_model_stage(ck_dir, wm_fp, train_dev)
     assert wm is not None
     wm.eval()
@@ -519,16 +542,19 @@ def main() -> None:
         gamma=cfg.world_model.gamma,
     )
     val_td = compute_bootstrapped_td_targets(wm, val_sl, cfg.world_model.gamma)
-    rhos = {
-        s_k: float(
-            evaluate_uncertainty_ranking(
-                wm, c_obj, horizon=w, slices=val_sl, gamma=cfg.world_model.gamma, uncertainty_source=s_k, precomputed_td=val_td
-            )["spearman_rho"][s_k]
-            or -1.0
-        )
-        for s_k, c_obj in cals.items()
-    }
-    src = max(rhos, key=lambda k: rhos[k])
+    if args.uncertainty_source == "auto":
+        rhos = {
+            s_k: float(
+                evaluate_uncertainty_ranking(
+                    wm, c_obj, horizon=w, slices=val_sl, gamma=cfg.world_model.gamma, uncertainty_source=s_k, precomputed_td=val_td
+                )["spearman_rho"][s_k]
+                or -1.0
+            )
+            for s_k, c_obj in cals.items()
+        }
+        src = max(rhos, key=lambda k: rhos[k])
+    else:
+        src = args.uncertainty_source
     cal = cals[src]
 
     nom_pol = None
@@ -685,13 +711,18 @@ def main() -> None:
     shifted_pert = next((p for p in perts if p.name == "actuator_0.7x"), perts[1])
 
     wm_state = {k: v.detach().cpu() for k, v in wm.state_dict().items()}
-    wm_meta = {"state_dim": wm.state_dim, "action_dim": wm.action_dim, "desc_dim": wm.desc_dim}
+    wm_meta = {
+        "state_dim": wm.state_dim,
+        "action_dim": wm.action_dim,
+        "desc_dim": wm.desc_dim,
+        "aux_dim": wm.aux_dim,
+    }
     actor_state = {k: v.detach().cpu() for k, v in actor.state_dict().items()}
     nom_pol_state = {k: v.detach().cpu() for k, v in nom_pol.state_dict().items()}
     nom_pol_meta = {
         "latent_dim": nom_pol.latent_dim,
         "action_dim": nom_pol.action_dim,
-        "hidden_dim": 256,
+        "hidden_dim": int(nom_pol.net[0].out_features),
         "action_scale": nom_pol.action_scale,
         "state_dim": nom_pol.state_dim,
     }
@@ -699,7 +730,7 @@ def main() -> None:
     prior_pol_meta = {
         "latent_dim": prior_pol.latent_dim,
         "action_dim": prior_pol.action_dim,
-        "hidden_dim": 256,
+        "hidden_dim": int(prior_pol.net[0].out_features),
         "action_scale": prior_pol.action_scale,
         "state_dim": prior_pol.state_dim,
     }

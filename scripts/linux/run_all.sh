@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Master end-to-end launcher for CalibQD pre-registered Linux confirmation.
+# Master end-to-end launcher for CalibQD Linux held-out confirmation.
 # Usage:
 #   bash scripts/linux/run_all.sh --tmux --parallel --threads 4 --cpu
 #   bash scripts/linux/run_all.sh --tmux --sequential --cuda cu124 --skip-setup
@@ -29,8 +29,9 @@ while [[ $# -gt 0 ]]; do
         --threads) CALIBQD_THREADS="$2"; shift 2 ;;
         --tasks) CALIBQD_TASKS="$2"; shift 2 ;;
         --seeds) CALIBQD_SEEDS="$2"; shift 2 ;;
+        --uncertainty-source) CALIBQD_UNCERTAINTY_SOURCE="$2"; shift 2 ;;
         -h|--help)
-            echo "Usage: $0 [--tmux] [--parallel|--sequential] [--threads 4] [--cpu|--cuda cu124] [--skip-setup] [--skip-latency] [--skip-sync] [--tasks '...'] [--seeds '...']"
+            echo "Usage: $0 [--tmux] [--parallel|--sequential] [--threads 4] [--cpu|--cuda cu124] [--skip-setup] [--skip-latency] [--skip-sync] [--tasks '...'] [--seeds '...'] [--uncertainty-source auto]"
             exit 0
             ;;
         *) echo "Unknown arg: $1" >&2; exit 2 ;;
@@ -48,14 +49,46 @@ if [[ "${USE_TMUX}" -eq 1 ]]; then
         echo "  Status: bash scripts/linux/launch_status.sh"
         exit 0
     fi
-    FORWARD_ARGS=(--"${MODE}" --threads "${CALIBQD_THREADS}")
+    FORWARD_ARGS=(--"${MODE}" --threads "${CALIBQD_THREADS}" --uncertainty-source "${CALIBQD_UNCERTAINTY_SOURCE}")
     if [[ "${SKIP_SETUP}" -eq 1 ]]; then FORWARD_ARGS+=(--skip-setup); fi
     if [[ "${SKIP_LATENCY}" -eq 1 ]]; then FORWARD_ARGS+=(--skip-latency); fi
     if [[ "${SKIP_SYNC}" -eq 1 ]]; then FORWARD_ARGS+=(--skip-sync); fi
     if [[ ${#SETUP_ARGS[@]} -gt 0 ]]; then FORWARD_ARGS+=("${SETUP_ARGS[@]}"); fi
 
-    CMD="cd '${REPO_ROOT}' && CALIBQD_TASKS='${CALIBQD_TASKS}' CALIBQD_SEEDS='${CALIBQD_SEEDS}' CALIBQD_THREADS='${CALIBQD_THREADS}' bash scripts/linux/run_all.sh ${FORWARD_ARGS[*]} 2>&1 | tee -a '${CALIBQD_LOG_DIR}/master.log'"
-    tmux new-session -d -s "${CALIBQD_TMUX_SESSION}" "bash -lc \"${CMD}\""
+    LAUNCH_SCRIPT="${CALIBQD_LOG_DIR}/tmux_launch.sh"
+    {
+        echo "#!/usr/bin/env bash"
+        echo "set -euo pipefail"
+        printf 'cd %q\n' "${REPO_ROOT}"
+        for var_name in \
+            CALIBQD_CONFIG \
+            CALIBQD_OUT_BENCH \
+            CALIBQD_OUT_ABL \
+            CALIBQD_CACHE_DIR \
+            CALIBQD_LOG_DIR \
+            CALIBQD_TASKS \
+            CALIBQD_SEEDS \
+            CALIBQD_EVAL_EPISODES \
+            CALIBQD_SUITE \
+            CALIBQD_THREADS \
+            CALIBQD_EXTENDED \
+            CALIBQD_UNCERTAINTY_SOURCE \
+            CALIBQD_CAUSAL_SEEDS \
+            CALIBQD_CAL_SEEDS \
+            CALIBQD_CAUSAL_EPISODES \
+            MUJOCO_GL; do
+            if [[ -n "${!var_name+x}" ]]; then
+                printf 'export %s=%q\n' "${var_name}" "${!var_name}"
+            fi
+        done
+        printf 'bash scripts/linux/run_all.sh'
+        for arg in "${FORWARD_ARGS[@]}"; do
+            printf ' %q' "${arg}"
+        done
+        printf ' 2>&1 | tee -a %q\n' "${CALIBQD_LOG_DIR}/master.log"
+    } > "${LAUNCH_SCRIPT}"
+    chmod +x "${LAUNCH_SCRIPT}"
+    tmux new-session -d -s "${CALIBQD_TMUX_SESSION}" "bash '${LAUNCH_SCRIPT}'"
     echo "Started detached tmux session '${CALIBQD_TMUX_SESSION}'."
     echo "  Monitor : bash scripts/linux/launch_status.sh"
     echo "  Attach  : tmux attach -t ${CALIBQD_TMUX_SESSION}"
@@ -64,26 +97,26 @@ if [[ "${USE_TMUX}" -eq 1 ]]; then
 fi
 
 if [[ "${SKIP_SETUP}" -eq 0 ]]; then
-    bash "${SCRIPT_DIR}/setup_env.sh" "${SETUP_ARGS[@]}" --prefetch-datasets
+    bash "${SCRIPT_DIR}/setup_env.sh" ${SETUP_ARGS[@]+"${SETUP_ARGS[@]}"} --prefetch-datasets
 fi
 
 activate_venv
 verify_locked_config
-log_ts "=== CalibQD Master Run Starting (mode=${MODE}, threads=${CALIBQD_THREADS}) ==="
+log_ts "=== CalibQD Master Run Starting (mode=${MODE}, threads=${CALIBQD_THREADS}, src=${CALIBQD_UNCERTAINTY_SOURCE}) ==="
 log_ts "Tasks: ${CALIBQD_TASKS}"
 log_ts "Seeds: ${CALIBQD_SEEDS}"
 log_ts "Bench output: ${CALIBQD_OUT_BENCH}"
 log_ts "Ablation output: ${CALIBQD_OUT_ABL}"
 
 bash "${SCRIPT_DIR}/launch_benchmark.sh" "--${MODE}" --threads "${CALIBQD_THREADS}"
-bash "${SCRIPT_DIR}/launch_ablations.sh" "--${MODE}"
+bash "${SCRIPT_DIR}/launch_ablations.sh" "--${MODE}" --threads "${CALIBQD_THREADS}"
 
 if [[ "${SKIP_LATENCY}" -eq 0 ]]; then
     LAT_FLAGS=()
-    if [[ " ${SETUP_ARGS[*]} " == *" --cpu "* ]]; then
+    if [[ " ${SETUP_ARGS[*]:-} " == *" --cpu "* ]]; then
         LAT_FLAGS=(--skip-gpu)
     fi
-    bash "${SCRIPT_DIR}/launch_latency.sh" "${LAT_FLAGS[@]}"
+    bash "${SCRIPT_DIR}/launch_latency.sh" ${LAT_FLAGS[@]+"${LAT_FLAGS[@]}"}
 fi
 
 if [[ "${SKIP_SYNC}" -eq 0 ]]; then

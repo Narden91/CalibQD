@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import gc
 import json
 import math
+import os
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -513,12 +515,13 @@ def run_calibration_4tasks_leakfree(
     output_dir: Path,
     device: torch.device,
 ) -> Path:
-    """Verify leak-free D_val calibration (w=5 TD and H=25 MC targets) across all 4 tasks."""
-    out: dict[str, Any] = {"tasks": {}}
+    """Verify leak-free D_val calibration (w=5 TD and H=25 MC targets) across all evaluated tasks."""
+    out: dict[str, Any] = {"seeds": [int(s) for s in seeds], "tasks": {}}
     w = cfg.world_model.online_window
     h = cfg.world_model.horizon
     gamma = cfg.world_model.gamma
     splits_cfg = raw_cfg.get("splits", {"train_frac": 0.80, "cal_frac": 0.15})
+    wm_val_frac = float(raw_cfg.get("training_priors", {}).get("wm_val_frac", 0.10))
 
     for task in tasks:
         ds_ids = raw_cfg.get("datasets", {}).get(task, DEFAULT_DATASETS[task])
@@ -537,11 +540,14 @@ def run_calibration_4tasks_leakfree(
                 seed=seed,
             )
             rng_sp = np.random.default_rng(seed)
-            n_val = max(1, round(0.10 * len(split.train)))
+            n_val = max(1, round(wm_val_frac * len(split.train)))
             perm = rng_sp.permutation(len(split.train))
             wm_val_eps = [split.train[int(i)] for i in perm[:n_val]]
             ck_dir = checkpoint_root / task / f"checkpoints/seed_{seed}"
-            wm_fp = torch.load(ck_dir / "world_model.pt", map_location=device, weights_only=False)["fingerprint"]
+            wm_ckpt = ck_dir / "world_model.pt"
+            if not wm_ckpt.is_file():
+                raise FileNotFoundError(f"Missing cached world_model checkpoint: {wm_ckpt}")
+            wm_fp = torch.load(wm_ckpt, map_location=device, weights_only=False)["fingerprint"]
             wm = load_world_model_stage(ck_dir, wm_fp, device)
             assert wm is not None
             wm.eval()
@@ -645,6 +651,7 @@ def run_causal_suite(
     run_eta: bool,
     run_qd_cal: bool = True,
     perturbation_suite: str = "all",
+    uncertainty_source: str = "auto",
 ) -> dict[str, Path]:
     """Run detector_4way, mpr_distillation, online_adapter_cmp, td3bc_plugin, eta_with_refs, and offline QD cal ablation."""
     det_res: dict[str, Any] = {"tasks": {}}
@@ -673,12 +680,14 @@ def run_causal_suite(
                 checkpoint_root=checkpoint_root,
                 dataset_cache_dir=dataset_cache_dir,
                 device=device,
+                uncertainty_source=uncertainty_source,
             )
             ag_cfg = b["cfg"].agent
             wm = b["wm"]
             delta_std = wm.state_delta_anchor.delta_std if wm.state_delta_anchor is not None else None
 
-            # 1) Combined suite: CalibQD (combined, rmse_only, conformal_dyn, conformal_only), MPR-matched, CoupledRidge, OnlineSGD
+            # 1) Single-factor suite: 4-way detector (holding adapter fixed), explicit-elite vs distilled
+            #    (holding detector+adapter fixed), and 3-way adapter (holding detector fixed).
             controllers = {
                 "bc": SingleElitePolicyAgent(wm, b["zero_param"], b["policy_spec"], niche_index=0, base_policy=b["nom_pol"]),
                 "direct_takeover": DirectTakeoverBaseline(
@@ -705,6 +714,10 @@ def run_causal_suite(
                     wm, b["elites_with_bc"], b["descs_with_bc"], b["policy_spec"], b["cal"],
                     config=ag_cfg, uncertainty_source=b["src"], base_policy=b["prior_pol"], nominal_policy=b["nom_pol"],
                 ),
+                "calibqd_diagonal": DualProcessAgent(
+                    b["actor"], wm, b["cal"], b["arch_descs"], config=replace(ag_cfg, adapter_type="diagonal_affine"),
+                    uncertainty_source=b["src"], nominal_policy=b["nom_pol"],
+                ),
                 "calibqd_coupled_ridge": DualProcessAgent(
                     b["actor"], wm, b["cal"], b["arch_descs"], config=ag_cfg,
                     uncertainty_source=b["src"], nominal_policy=b["nom_pol"],
@@ -725,14 +738,23 @@ def run_causal_suite(
                 ),
             }
             ev = _eval_controller_suite(b, controllers, perts_all, eval_episodes=eval_episodes, device=device)
+            locked_det_key = f"calibqd_{ag_cfg.detector_mode}"
+            locked_distilled = ev.get(locked_det_key, ev["calibqd_conformal_dyn"])
             det_seeds[str(seed)] = {
                 k: ev[k]
                 for k in ("bc", "calibqd_combined", "calibqd_rmse_only", "calibqd_conformal_dyn", "calibqd_conformal_only")
             }
-            mpr_seeds[str(seed)] = {k: ev[k] for k in ("bc", "calibqd_combined", "mpr_matched")}
+            mpr_seeds[str(seed)] = {
+                "bc": ev["bc"],
+                "calibqd_distilled": locked_distilled,
+                "calibqd_combined": ev["calibqd_combined"],
+                "mpr_matched": ev["mpr_matched"],
+            }
             adp_seeds[str(seed)] = {
-                k: ev[k]
-                for k in ("bc", "calibqd_combined", "calibqd_coupled_ridge", "calibqd_online_sgd")
+                "bc": ev["bc"],
+                "calibqd_diagonal": ev["calibqd_diagonal"],
+                "calibqd_coupled_ridge": ev["calibqd_coupled_ridge"],
+                "calibqd_online_sgd": ev["calibqd_online_sgd"],
             }
 
             if run_qd_cal:
@@ -844,13 +866,14 @@ def run_causal_suite(
                     ),
                 }
                 ev_td3 = _eval_controller_suite(b, td3_ctrls, perts_all, eval_episodes=eval_episodes, device=device)
-                td3_seeds[str(seed)] = {"bc": ev["bc"], "calibqd_bc": ev["calibqd_combined"], **ev_td3}
+                td3_seeds[str(seed)] = {"bc": ev["bc"], "calibqd_bc": locked_distilled, **ev_td3}
 
             print(
-                f"[M3 {task} seed={seed}] src={b['src']} elites={b['num_elites']} "
+                f"[causal {task} seed={seed}] src={b['src']} elites={b['num_elites']} "
+                f"cdyn={ev['calibqd_conformal_dyn']['persistent_return']:.1f} "
                 f"comb={ev['calibqd_combined']['persistent_return']:.1f} "
-                f"rmse={ev['calibqd_rmse_only']['persistent_return']:.1f} "
-                f"conf={ev['calibqd_conformal_only']['persistent_return']:.1f} "
+                f"diag={ev['calibqd_diagonal']['persistent_return']:.1f} "
+                f"cr={ev['calibqd_coupled_ridge']['persistent_return']:.1f} "
                 f"mpr={ev['mpr_matched']['persistent_return']:.1f} "
                 f"sgd={ev['calibqd_online_sgd']['persistent_return']:.1f}",
                 flush=True,
@@ -895,11 +918,13 @@ def run_causal_suite(
         det_res["tasks"][task] = _agg(
             det_seeds,
             ["bc", "calibqd_combined", "calibqd_rmse_only", "calibqd_conformal_dyn", "calibqd_conformal_only"],
-            "calibqd_combined",
+            "calibqd_conformal_dyn",
         )
-        mpr_res["tasks"][task] = _agg(mpr_seeds, ["bc", "calibqd_combined", "mpr_matched"], "mpr_matched")
+        mpr_res["tasks"][task] = _agg(
+            mpr_seeds, ["bc", "calibqd_distilled", "calibqd_combined", "mpr_matched"], "mpr_matched"
+        )
         adp_res["tasks"][task] = _agg(
-            adp_seeds, ["bc", "calibqd_combined", "calibqd_coupled_ridge", "calibqd_online_sgd"], "calibqd_combined"
+            adp_seeds, ["bc", "calibqd_diagonal", "calibqd_coupled_ridge", "calibqd_online_sgd"], "calibqd_diagonal"
         )
         if run_eta:
             eta_res["tasks"][task] = _agg(
@@ -938,7 +963,23 @@ def run_causal_suite(
     return paths
 
 
+def _apply_torch_thread_env() -> None:
+    """Honor TORCH_NUM_THREADS and TORCH_NUM_INTEROP_THREADS when exported by shell launchers."""
+    raw_intra = os.environ.get("TORCH_NUM_THREADS")
+    if raw_intra:
+        n_intra = int(raw_intra)
+        if n_intra >= 1:
+            torch.set_num_threads(n_intra)
+    raw_interop = os.environ.get("TORCH_NUM_INTEROP_THREADS")
+    if raw_interop:
+        n_interop = int(raw_interop)
+        if n_interop >= 1:
+            with contextlib.suppress(RuntimeError):
+                torch.set_num_interop_threads(n_interop)
+
+
 def main(argv: list[str] | None = None) -> int:
+    _apply_torch_thread_env()
     parser = argparse.ArgumentParser(description="Run causal ablations, offline QD calibration, and leak-free calibration checks.")
     parser.add_argument("--config", type=Path, default=Path("configs/positive_eval_locked.json"))
     parser.add_argument("--tasks", nargs="+", default=["walker2d", "hopper", "halfcheetah", "pen"])
@@ -948,6 +989,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--dataset-cache-dir", type=Path, default=Path("outputs/benchmarks_heldout/.dataset_cache"))
     parser.add_argument("--output-dir", type=Path, default=Path("outputs/ablations_heldout"))
     parser.add_argument("--perturbation-suite", type=str, default="full", choices=["standard", "moderate", "faults", "all", "full"])
+    parser.add_argument("--uncertainty-source", type=str, default="auto", choices=["auto", "value", "state_delta", "max", "rms"])
     parser.add_argument("--skip-calibration", action="store_true")
     parser.add_argument("--skip-causal", action="store_true")
     parser.add_argument("--skip-td3bc", action="store_true")
@@ -987,8 +1029,9 @@ def main(argv: list[str] | None = None) -> int:
             run_eta=not args.skip_eta,
             run_qd_cal=not args.skip_qd_cal,
             perturbation_suite=args.perturbation_suite,
+            uncertainty_source=args.uncertainty_source,
         )
-        print("Saved Milestone 3 causal reports:", {k: str(v) for k, v in paths.items()}, flush=True)
+        print("Saved causal ablation reports:", {k: str(v) for k, v in paths.items()}, flush=True)
     return 0
 
 

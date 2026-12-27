@@ -21,9 +21,10 @@ while [[ $# -gt 0 ]]; do
         --cal-seeds) CAL_SEEDS="$2"; shift 2 ;;
         --causal-seeds) CAUSAL_SEEDS="$2"; shift 2 ;;
         --eval-episodes) CAUSAL_EPISODES="$2"; shift 2 ;;
+        --uncertainty-source) CALIBQD_UNCERTAINTY_SOURCE="$2"; shift 2 ;;
         --threads) CALIBQD_THREADS="$2"; shift 2 ;;
         -h|--help)
-            echo "Usage: $0 [--parallel|--sequential] [--tasks '...'] [--cal-seeds '16..25'] [--causal-seeds '16..20'] [--eval-episodes 5]"
+            echo "Usage: $0 [--parallel|--sequential] [--tasks '...'] [--cal-seeds '16..25'] [--causal-seeds '16..20'] [--eval-episodes 5] [--uncertainty-source auto] [--threads 4]"
             exit 0
             ;;
         *) echo "Unknown arg: $1" >&2; exit 2 ;;
@@ -49,6 +50,7 @@ run_calibration_stage() {
         --config "${CALIBQD_CONFIG}" \
         --tasks "${TASKS[@]}" \
         --seeds "${CAL_S[@]}" \
+        --uncertainty-source "${CALIBQD_UNCERTAINTY_SOURCE}" \
         --checkpoint-root "${CALIBQD_OUT_BENCH}" \
         --dataset-cache-dir "${CALIBQD_CACHE_DIR}" \
         --output-dir "${CALIBQD_OUT_ABL}" \
@@ -68,13 +70,14 @@ run_causal_task() {
     local log_file="${CALIBQD_LOG_DIR}/ablation_causal_${task}.log"
     mkdir -p "${sub_out}"
     update_stage_status "abl:causal:${task}" "running" "seeds=${CAUSAL_SEEDS}"
-    log_ts "[abl:causal:${task}] starting (seeds=${CAUSAL_SEEDS}, eps=${CAUSAL_EPISODES})"
+    log_ts "[abl:causal:${task}] starting (seeds=${CAUSAL_SEEDS}, eps=${CAUSAL_EPISODES}, src=${CALIBQD_UNCERTAINTY_SOURCE})"
     if python -u scripts/run_causal_ablations.py \
         --config "${CALIBQD_CONFIG}" \
         --tasks "${task}" \
         --seeds "${CAU_S[@]}" \
         --eval-episodes "${CAUSAL_EPISODES}" \
         --perturbation-suite "${CALIBQD_SUITE}" \
+        --uncertainty-source "${CALIBQD_UNCERTAINTY_SOURCE}" \
         --checkpoint-root "${CALIBQD_OUT_BENCH}" \
         --dataset-cache-dir "${CALIBQD_CACHE_DIR}" \
         --output-dir "${sub_out}" \
@@ -151,6 +154,7 @@ else
         --seeds "${CAU_S[@]}" \
         --eval-episodes "${CAUSAL_EPISODES}" \
         --perturbation-suite "${CALIBQD_SUITE}" \
+        --uncertainty-source "${CALIBQD_UNCERTAINTY_SOURCE}" \
         --checkpoint-root "${CALIBQD_OUT_BENCH}" \
         --dataset-cache-dir "${CALIBQD_CACHE_DIR}" \
         --output-dir "${CALIBQD_OUT_ABL}" \

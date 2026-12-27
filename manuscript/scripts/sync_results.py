@@ -59,6 +59,16 @@ TASK_META: dict[str, dict[str, str]] = {
     "ant": {"label": r"\texttt{Ant-v5}", "short": "Ant", "role": "Redundant", "episodes": "3,000"},
 }
 
+CORE_METHOD_ORDER: tuple[str, ...] = (
+    "bc_base",
+    "calibqd",
+    "direct_takeover",
+    "unadapted_oos_mppi",
+    "multi_policy_router",
+    "always_on_mpc",
+    "soda_mpc_style",
+    "always_on_ra_mppi",
+)
 METHOD_ORDER: tuple[str, ...] = (
     "bc_base",
     "calibqd",
@@ -611,16 +621,17 @@ def sync_single_init_validation(
     gap_red_pct = w2d["elite_gap_reduction"] * 100.0
     nom_parity_pct = cq_nom / bc_nom * 100.0
 
+    spot_methods = tuple(m for m in CORE_METHOD_ORDER if m in spot_m)
     spot_sh_means = {
-        m: _mean([spot_m[m][p]["mean_return"] for p in SINGLE_INIT_SHIFT_ORDER]) for m in METHOD_ORDER
+        m: _mean([spot_m[m][p]["mean_return"] for p in SINGLE_INIT_SHIFT_ORDER]) for m in spot_methods
     }
     spot_ex2x_order = [p for p in SINGLE_INIT_SHIFT_ORDER if p != "mass_2.0x"]
     spot_ex2x_means = {
-        m: _mean([spot_m[m][p]["mean_return"] for p in spot_ex2x_order]) for m in METHOD_ORDER
+        m: _mean([spot_m[m][p]["mean_return"] for p in spot_ex2x_order]) for m in spot_methods
     }
-    spot_sh_ms = {m: _mean([spot_m[m][p]["mean_step_ms"] for p in SINGLE_INIT_SHIFT_ORDER]) for m in METHOD_ORDER}
+    spot_sh_ms = {m: _mean([spot_m[m][p]["mean_step_ms"] for p in SINGLE_INIT_SHIFT_ORDER]) for m in spot_methods}
     spot_sh_s2 = {
-        m: _mean([spot_m[m][p]["s2_rate"] for p in SINGLE_INIT_SHIFT_ORDER]) * 100.0 for m in METHOD_ORDER
+        m: _mean([spot_m[m][p]["s2_rate"] for p in SINGLE_INIT_SHIFT_ORDER]) * 100.0 for m in spot_methods
     }
 
     # Table: Single-init validation summary (tab:validation-go).
@@ -715,15 +726,15 @@ End-to-end shifted ($n{{=}}3$) & Compare vs.\ BC (${bc_sh:.1f}$) \& DT (${dt_sh:
     (gen_dir / "tab_uncertainty.tex").write_text(tab_unc, encoding="utf-8")
 
     # Table: Single-init 8-controller summary (tab:ten-condition-summary).
-    best_nom = max(spot_m[m]["nominal"]["mean_return"] for m in METHOD_ORDER)
-    best_nom_ms = min(spot_m[m]["nominal"]["mean_step_ms"] for m in METHOD_ORDER)
+    best_nom = max(spot_m[m]["nominal"]["mean_return"] for m in spot_methods)
+    best_nom_ms = min(spot_m[m]["nominal"]["mean_step_ms"] for m in spot_methods)
     best_sh = max(spot_sh_means.values())
     best_ex2x = max(spot_ex2x_means.values())
     best_sh_ms = min(spot_sh_ms.values())
     best_sh_s2 = min(spot_sh_s2.values())
 
     wtl_vs_bc: dict[str, tuple[int, int, int]] = {}
-    for m in METHOD_ORDER:
+    for m in spot_methods:
         if m == "bc_base":
             continue
         wins = ties = losses = 0
@@ -739,7 +750,7 @@ End-to-end shifted ($n{{=}}3$) & Compare vs.\ BC (${bc_sh:.1f}$) \& DT (${dt_sh:
     best_wins = max(v[0] for v in wtl_vs_bc.values())
 
     sum_rows: list[str] = []
-    for m in METHOD_ORDER:
+    for m in spot_methods:
         nom = spot_m[m]["nominal"]["mean_return"]
         nom_ms = spot_m[m]["nominal"]["mean_step_ms"]
         sh_m = spot_sh_means[m]
@@ -787,7 +798,7 @@ End-to-end shifted ($n{{=}}3$) & Compare vs.\ BC (${bc_sh:.1f}$) \& DT (${dt_sh:
     # Table: Single-init 10-condition per-condition returns (tab:ten-condition-returns).
     det_rows: list[str] = []
     for p in ("nominal", *SINGLE_INIT_SHIFT_ORDER):
-        vals = [spot_m[m][p]["mean_return"] for m in METHOD_ORDER]
+        vals = [spot_m[m][p]["mean_return"] for m in spot_methods]
         best = max(vals)
         cells: list[str] = []
         for v in vals:
@@ -843,7 +854,7 @@ End-to-end shifted ($n{{=}}3$) & Compare vs.\ BC (${bc_sh:.1f}$) \& DT (${dt_sh:
 
     # Group id: 0 = fast baseline, 1 = calibqd, 2 = always-on MPPI (enables data-driven scatter in fig_pareto_shifts.tex).
     pareto_lines = ["method short_label shift_ms nom_ret shift_mean s2_pct grp"]
-    for m in METHOD_ORDER:
+    for m in spot_methods:
         grp = 1 if m == "calibqd" else (2 if m in ("always_on_mpc", "soda_mpc_style", "always_on_ra_mppi") else 0)
         pareto_lines.append(
             f"{m} {METHOD_SHORT[m]} {spot_sh_ms[m]:.2f} {spot_m[m]['nominal']['mean_return']:.1f} "
@@ -936,13 +947,7 @@ def _analyze_task_multiseed(task_key: str, raw: dict[str, Any], task_dir: Path |
     for p in all_perts:
         per_condition[p] = {}
         cq_vals = np.array([r["methods"]["calibqd"][p]["mean_return"] for r in seed_runs], dtype=np.float64)
-        # BC shifted persistent scale for equal-weight shift-scale cross-task normalization.
-    bc_pers_seed_means = np.array(
-        [_mean([r["methods"]["bc_base"][p]["mean_return"] for p in persistent_perts]) for r in seed_runs],
-        dtype=np.float64,
-    )
-    shift_bc_denom = max(abs(float(np.mean(bc_pers_seed_means))), 1.0)
-    for m in methods:
+        for m in methods:
             runs_pm = [r["methods"][m][p] for r in seed_runs]
             vals = np.array([x["mean_return"] for x in runs_pm], dtype=np.float64)
             within_sds = np.array([x.get("std_return", 0.0) for x in runs_pm], dtype=np.float64)
@@ -1572,10 +1577,16 @@ def _write_multiseed_tables_and_plots(
         )
         perts_ordered = ["nominal"] + ta["persistent_perts"] + ta["sudden_perts"]
         for p in perts_ordered:
-            vals = [ta["per_condition"][p][m]["mean"] for m in METHOD_ORDER]
-            best = max(vals)
+            present_vals = [
+                ta["per_condition"][p][m]["mean"] for m in CORE_METHOD_ORDER if m in ta["per_condition"][p]
+            ]
+            best = max(present_vals) if present_vals else float("-inf")
             row_cells: list[str] = []
-            for m, v in zip(METHOD_ORDER, vals, strict=True):
+            for m in CORE_METHOD_ORDER:
+                if m not in ta["per_condition"][p]:
+                    row_cells.append("---")
+                    continue
+                v = ta["per_condition"][p][m]["mean"]
                 sd = ta["per_condition"][p][m]["sd"]
                 s = f"{_fmt(v, 0)}$\\pm${sd:.0f}"
                 row_cells.append(f"\\textbf{{{s}}}" if abs(v - best) <= 0.5 else s)
@@ -2338,6 +2349,8 @@ def _sync_causal_ablations(causal_dir: Path, gen_dir: Path) -> dict[str, Any]:
             al_mean = float(np.mean([src_map[t]["summary"][key]["nominal_alarm_rate"]["mean"] * 100.0 for t in present_tasks]))
             return f"{block} & {label} & " + " & ".join(cells) + f" & {al_mean:.1f}\\% \\\\"
 
+        dist_key = "calibqd_distilled" if all("calibqd_distilled" in mpr_d[t]["summary"] for t in present_tasks) else "calibqd_combined"
+        diag_key = "calibqd_diagonal" if all("calibqd_diagonal" in adp_d[t]["summary"] for t in present_tasks) else "calibqd_combined"
         candidates = [
             ("Detector", "Conformal dynamics CUSUM", det_d, "calibqd_conformal_dyn"),
             ("Detector", "Combined (TD + dynamics)", det_d, "calibqd_combined"),
@@ -2345,10 +2358,10 @@ def _sync_causal_ablations(causal_dir: Path, gen_dir: Path) -> dict[str, Any]:
             ("Detector", "Conformal TD/CUSUM only", det_d, "calibqd_conformal_only"),
             None,
             ("Representation", "Explicit elite bank (matched)", mpr_d, "mpr_matched"),
-            ("Representation", "Distilled LatentActor", mpr_d, "calibqd_combined"),
+            ("Representation", "Distilled LatentActor", mpr_d, dist_key),
             None,
             ("Adapter", "Coupled random-feature ridge", adp_d, "calibqd_coupled_ridge"),
-            ("Adapter", "Diagonal-affine ridge", adp_d, "calibqd_combined"),
+            ("Adapter", "Diagonal-affine ridge", adp_d, diag_key),
             ("Adapter", "Online residual-MLP SGD", adp_d, "calibqd_online_sgd"),
             None,
             ("System 1 RL", "TD3+BC (System 1 only)", td3_d, "td3bc"),
@@ -2465,9 +2478,16 @@ def generate_all(
 
     nonfinite_issues: list[str] = []
 
-    # 1. Single-init validation.
-    val_summary = sync_single_init_validation(val_json, spot_json, gen_dir, fig_dir)
-    nonfinite_issues.extend(scan_nonfinite(val_summary, "single_init"))
+    # 1. Single-init validation (optional on fresh server runs where outputs/walker2d_validation is absent).
+    if val_json.is_file() and spot_json.is_file():
+        val_summary = sync_single_init_validation(val_json, spot_json, gen_dir, fig_dir)
+        nonfinite_issues.extend(scan_nonfinite(val_summary, "single_init"))
+    else:
+        val_summary = {
+            "status": "skipped_missing",
+            "val_json": str(val_json),
+            "spot_json": str(spot_json),
+        }
 
     # 2. Multi-seed benchmark sweeps.
     task_analyses: dict[str, dict[str, Any]] = {}
@@ -2532,7 +2552,10 @@ def generate_all(
     print("=== CalibQD Manuscript Sync Report ===")
     print(f"Generated dir : {gen_dir}")
     print(f"Figures dir   : {fig_dir}")
-    print(f"Single-init   : OK (n_test={val_summary['n_test']}, 9-shift CalibQD={val_summary['spot_shift_means']['calibqd']:.1f})")
+    if val_summary.get("status") == "skipped_missing":
+        print("Single-init   : SKIPPED (validation JSONs not present in this checkout)")
+    else:
+        print(f"Single-init   : OK (n_test={val_summary['n_test']}, 9-shift CalibQD={val_summary['spot_shift_means']['calibqd']:.1f})")
     print(f"Multi-seed    : {len(task_analyses)}/{len(TASK_ORDER)} tasks loaded {list(task_analyses.keys())} | pending={pending_tasks}")
     abl_ok = [k for k, v in ablation_status.items() if v["status"] == "ok"]
     abl_pend = [k for k, v in ablation_status.items() if v["status"] != "ok"]
@@ -2549,7 +2572,7 @@ def generate_all(
     if nonfinite_issues:
         print("ERROR: Non-finite values detected:", nonfinite_issues[:10], file=sys.stderr)
         return 1
-    if strict and (pending_tasks or abl_pend or pending_tex_files):
+    if strict and (val_summary.get("status") == "skipped_missing" or pending_tasks or abl_pend or pending_tex_files):
         print("ERROR: --strict failed because pending artifacts remain.", file=sys.stderr)
         return 1
     if strict and tex_check is not None and (

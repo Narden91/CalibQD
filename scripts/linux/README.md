@@ -6,7 +6,7 @@ Resumable bash launchers (`LF` line endings) for running the locked configuratio
 
 | Script | Purpose |
 |---|---|
-| `setup_env.sh` | Create `.venv`, install PyTorch (CPU or CUDA) + `.[dev,env]`, verify core isolation & `pytest`, prefetch Minari datasets |
+| `setup_env.sh` | Create Python 3.12+ `.venv`, install PyTorch (CPU or CUDA) + `.[mujoco,dev]`, verify core isolation & `pytest`, prefetch horizon-matched Minari datasets |
 | `launch_benchmark.sh` | Run 5-task × 10-seed (`16..25`) confirmation with `--resume`, `full` perturbation suite, and extended baselines |
 | `launch_ablations.sh` | Run leak-free calibration (`16..25`) + causal ablations (`16..20`): 4-way detector, 3-way adapter, explicit-elite vs distilled, Pillar-1 QD calibration, TD3+BC, `eta` |
 | `launch_latency.sh` | Profile warmed GPU CUDA Graphs + CPU 1t/4t latency loading locked stage checkpoints |

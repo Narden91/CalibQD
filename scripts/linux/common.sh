@@ -17,10 +17,10 @@ export CALIBQD_EVAL_EPISODES="${CALIBQD_EVAL_EPISODES:-10}"
 export CALIBQD_SUITE="${CALIBQD_SUITE:-full}"
 export CALIBQD_THREADS="${CALIBQD_THREADS:-4}"
 export CALIBQD_EXTENDED="${CALIBQD_EXTENDED:-1}"
+export CALIBQD_UNCERTAINTY_SOURCE="${CALIBQD_UNCERTAINTY_SOURCE:-auto}"
 export CALIBQD_TMUX_SESSION="${CALIBQD_TMUX_SESSION:-calibqd}"
 
-# Headless MuJoCo rendering & unbuffered Python stdout
-export MUJOCO_GL="${MUJOCO_GL:-egl}"
+# Unbuffered Python stdout and compact glibc arena count (avoid forcing MUJOCO_GL on headless CPU servers)
 export PYTHONUNBUFFERED=1
 export MALLOC_ARENA_MAX="${MALLOC_ARENA_MAX:-2}"
 

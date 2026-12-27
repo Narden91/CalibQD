@@ -34,7 +34,7 @@ log_ts "[sync] Running manuscript/scripts/sync_results.py ..."
 python -u manuscript/scripts/sync_results.py \
     --multiseed-dir "${CALIBQD_OUT_BENCH}" \
     --causal-dir "${CALIBQD_OUT_ABL}" \
-    "${STRICT_FLAG[@]}" 2>&1 | tee "${log_file}"
+    ${STRICT_FLAG[@]+"${STRICT_FLAG[@]}"} 2>&1 | tee "${log_file}"
 
 if [[ "${COMPILE_PDF}" -eq 1 ]]; then
     if command -v latexmk >/dev/null 2>&1; then

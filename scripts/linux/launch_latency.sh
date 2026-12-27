@@ -20,8 +20,9 @@ while [[ $# -gt 0 ]]; do
         --skip-gpu) SKIP_GPU=1; shift ;;
         --steps) STEPS="$2"; shift 2 ;;
         --warmup-steps) WARMUP="$2"; shift 2 ;;
+        --uncertainty-source) CALIBQD_UNCERTAINTY_SOURCE="$2"; shift 2 ;;
         -h|--help)
-            echo "Usage: $0 [--task walker2d] [--seed 16] [--skip-gpu] [--steps 300] [--warmup-steps 120]"
+            echo "Usage: $0 [--task walker2d] [--seed 16] [--skip-gpu] [--steps 300] [--warmup-steps 120] [--uncertainty-source auto]"
             exit 0
             ;;
         *) echo "Unknown arg: $1" >&2; exit 2 ;;
@@ -48,19 +49,20 @@ fi
 
 log_file="${CALIBQD_LOG_DIR}/latency_${TASK}_s${SEED}.log"
 update_stage_status "latency" "running" "task=${TASK} seed=${SEED}"
-log_ts "[latency] profiling ${TASK} seed=${SEED} (warmup=${WARMUP}, steps=${STEPS})"
+log_ts "[latency] profiling ${TASK} seed=${SEED} (warmup=${WARMUP}, steps=${STEPS}, src=${CALIBQD_UNCERTAINTY_SOURCE})"
 
 python -u scripts/profile_latency.py \
     --config "${CALIBQD_CONFIG}" \
     --task "${TASK}" \
     --seed "${SEED}" \
+    --uncertainty-source "${CALIBQD_UNCERTAINTY_SOURCE}" \
     --checkpoint-root "${CALIBQD_OUT_BENCH}" \
     --dataset-cache-dir "${CALIBQD_CACHE_DIR}" \
     --warmup-steps "${WARMUP}" \
     --steps "${STEPS}" \
     --cpu-threads 1 4 \
     --output "${CALIBQD_OUT_ABL}/latency_profile.json" \
-    "${GPU_FLAG[@]}" > "${log_file}" 2>&1
+    ${GPU_FLAG[@]+"${GPU_FLAG[@]}"} > "${log_file}" 2>&1
 
 update_stage_status "latency" "done" "${CALIBQD_OUT_ABL}/latency_profile.json"
 log_ts "[latency] DONE -> ${CALIBQD_OUT_ABL}/latency_profile.json"

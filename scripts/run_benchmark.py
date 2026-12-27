@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import gc
 import hashlib
 import inspect
 import json
 import math
+import os
 from collections.abc import Mapping
 from dataclasses import asdict, replace
 from pathlib import Path
@@ -944,7 +946,23 @@ def _sanitize_json(obj: Any) -> Any:
     return obj
 
 
+def _apply_torch_thread_env() -> None:
+    """Honor TORCH_NUM_THREADS and TORCH_NUM_INTEROP_THREADS when exported by shell launchers."""
+    raw_intra = os.environ.get("TORCH_NUM_THREADS")
+    if raw_intra:
+        n_intra = int(raw_intra)
+        if n_intra >= 1:
+            torch.set_num_threads(n_intra)
+    raw_interop = os.environ.get("TORCH_NUM_INTEROP_THREADS")
+    if raw_interop:
+        n_interop = int(raw_interop)
+        if n_interop >= 1:
+            with contextlib.suppress(RuntimeError):
+                torch.set_num_interop_threads(n_interop)
+
+
 def main(argv: list[str] | None = None) -> int:
+    _apply_torch_thread_env()
     parser = argparse.ArgumentParser(description="Run multi-seed CalibQD benchmark experiments.")
     parser.add_argument("--config", type=Path, default=Path("configs/positive_eval_locked.json"))
     parser.add_argument("--task", type=str, default="walker2d", choices=sorted(DEFAULT_TASK_DATASETS))
