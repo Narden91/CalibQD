@@ -385,6 +385,17 @@ class MondrianEnsembleCalibrator:
             stratum_ids = np.searchsorted(edges_arr, preds, side="left")
             groups = [np.flatnonzero(stratum_ids == g_idx) for g_idx in range(num_strata)]
             resolved_bin_edges = edges_arr.astype(np.float64, copy=True)
+            # Guard external bin_edges symmetrically (identical for PAC and split) against empty or
+            # under-populated strata whenever preds has enough episodes to satisfy min_stratum_episodes.
+            has_empty = any(g.size == 0 for g in groups)
+            has_sparse = preds.size >= self.config.min_stratum_episodes and any(
+                g.size < self.config.min_stratum_episodes for g in groups
+            )
+            if (has_empty or has_sparse) and len(groups) > 1:
+                num_strata = _select_stratum_count(preds.size, self.config)
+                order = np.argsort(preds, kind="mergesort")
+                groups = list(np.array_split(order, num_strata))
+                resolved_bin_edges = np.array([preds[g[-1]] for g in groups[:-1]], dtype=np.float64)
         else:
             num_strata = _select_stratum_count(preds.size, self.config)
             # Rank-split sorted predictions so every stratum keeps >= min_stratum_episodes even with ties.
@@ -519,6 +530,25 @@ class MondrianEnsembleCalibrator:
         if p_td is not None and p_dyn is not None:
             return float(min(1.0, 2.0 * min(p_td, p_dyn)))
         return p_td if p_td is not None else p_dyn
+
+    def conformal_dyn_p_value(
+        self,
+        horizon: int,
+        pred_return: float,
+        dyn_rmse: float,
+    ) -> float | None:
+        """Compute policy-invariant split-conformal p-value using dynamics RMSE only."""
+        table = self.get_table(horizon)
+        pred_f = float(pred_return)
+        dyn_f = float(dyn_rmse)
+        if not (math.isfinite(pred_f) and math.isfinite(dyn_f)) or dyn_f < 0.0:
+            raise ValueError(f"pred_return must be finite and dyn_rmse >= 0; got ({pred_return}, {dyn_rmse}).")
+        ref_dyn_errs = table.dyn_errs_for_pred(pred_f)
+        if ref_dyn_errs is None or ref_dyn_errs.size == 0:
+            return None
+        m_dyn = ref_dyn_errs.size
+        idx = int(np.searchsorted(ref_dyn_errs, dyn_f, side="left"))
+        return float((1 + (m_dyn - idx)) / (m_dyn + 1))
 
     def combine_spreads(
         self,

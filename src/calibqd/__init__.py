@@ -1,23 +1,20 @@
 """CalibQD: Conformal Value-Predictive Quality-Diversity for Fast-Slow Control."""
 
+from calibqd.adapters import (
+    CoupledFeatureRidgeAdapter,
+    OnlineSGDDynamicsAdapter,
+    ResidualDynamicsAdapter,
+    compute_state_delta_residual,
+)
 from calibqd.agent import (
     DualProcessAgent,
-    ResidualDynamicsAdapter,
-    ShiftDetector,
     StepInfo,
-    Tier2Selector,
-    compute_state_delta_residual,
-    compute_window_td_residual,
-    run_mppi_plan,
-    score_mppi_batch,
-    select_ucb_index,
 )
 from calibqd.baselines import (
     AlwaysOnMPCBaseline,
     DirectTakeoverBaseline,
     MatchedMultiPolicyRouterBaseline,
     MultiPolicyRouterBaseline,
-    OnlineSGDDynamicsAdapter,
     SingleElitePolicyAgent,
     UnadaptedOOSMPPIBaseline,
 )
@@ -37,6 +34,7 @@ from calibqd.datasets import (
     Episode,
     EpisodeSplit,
     FastHorizonSampler,
+    ant_descriptor,
     compute_mc_returns,
     compute_train_desc_ranges,
     extract_aux_targets,
@@ -54,7 +52,14 @@ from calibqd.datasets import (
     sample_uniform_transitions,
     split_episodes,
 )
+from calibqd.detector import (
+    ShiftDetector,
+    Tier2Selector,
+    compute_window_td_residual,
+    select_ucb_index,
+)
 from calibqd.environments import (
+    MODERATE_PERTURBATIONS,
     STANDARD_PERTURBATIONS,
     DynamicsPerturbation,
     PerturbedMuJoCoWrapper,
@@ -72,6 +77,10 @@ from calibqd.metrics import (
     paired_permutation_pvalue,
     positive_median,
     spearman_rho,
+)
+from calibqd.mppi import (
+    run_mppi_plan,
+    score_mppi_batch,
 )
 from calibqd.policy import (
     BaseBCPolicy,
@@ -98,7 +107,6 @@ from calibqd.world_model import (
     RolloutStats,
     StateDeltaEnsemble,
     ValueEnsemble,
-    fit_value_sensitivity_weights,
     load_checkpoint,
     resolve_device,
     save_checkpoint,
@@ -107,12 +115,14 @@ from calibqd.world_model import (
 )
 
 __all__ = [
+    "MODERATE_PERTURBATIONS",
     "STANDARD_PERTURBATIONS",
     "AgentConfig",
     "AlwaysOnMPCBaseline",
     "BaseBCPolicy",
     "CalibQDConfig",
     "ConformalConfig",
+    "CoupledFeatureRidgeAdapter",
     "DirectTakeoverBaseline",
     "DualProcessAgent",
     "DynamicsPerturbation",
@@ -142,6 +152,7 @@ __all__ = [
     "UncertaintyCMAMAE",
     "ValueEnsemble",
     "WorldModelConfig",
+    "ant_descriptor",
     "apply_mujoco_perturbation",
     "batched_policy_actions",
     "bootstrap_ci",
@@ -161,7 +172,6 @@ __all__ = [
     "extract_aux_targets",
     "filter_admissible",
     "fit_calibrators",
-    "fit_value_sensitivity_weights",
     "flatten_observation",
     "get_task_hooks",
     "get_tensor_descriptor_fn",

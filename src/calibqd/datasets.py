@@ -33,7 +33,7 @@ DescriptorFn = Callable[[Float32Array, Float32Array], Float32Array]
 AuxFn = Callable[[Float32Array], Float32Array]
 
 _DICT_OBS_KEY_ORDER: tuple[str, ...] = ("observation", "achieved_goal", "desired_goal")
-_SUPPORTED_TASKS: tuple[str, ...] = ("walker2d", "hopper", "halfcheetah", "pen")
+_SUPPORTED_TASKS: tuple[str, ...] = ("walker2d", "hopper", "halfcheetah", "pen", "ant")
 _DEPRECATED_ENV_ID_MAP: dict[str, str] = {"AdroitHandPen-v1": "AdroitHandPen-v2"}
 _DISK_CACHE_SCHEMA_VERSION: int = 1
 _EPISODE_MEM_CACHE: dict[
@@ -225,7 +225,7 @@ def locomotion_descriptor(states: ArrayLike, actions: ArrayLike) -> Float32Array
 
 
 def pen_descriptor(states: ArrayLike, actions: ArrayLike) -> Float32Array:
-    """Compute [normalized pen velocity magnitude, normalized action effort] in [0, 1]^2."""
+    """Compute [non-saturating log pen velocity, normalized action effort] in [0, 1]^2."""
     s, a = _validate_state_action_pair(states, actions)
     if s.shape[1] >= 33:
         s_steps = s[: a.shape[0]] if s.shape[0] == a.shape[0] + 1 else s
@@ -235,9 +235,32 @@ def pen_descriptor(states: ArrayLike, actions: ArrayLike) -> Float32Array:
         motion = float(np.mean(np.linalg.norm(np.diff(s, axis=0), axis=-1)))
     else:
         motion = float(np.linalg.norm(s[0]))
-    motion_norm = math.tanh(motion / 3.0)
+    motion_norm = 0.5 * (1.0 + math.tanh((math.log1p(max(motion, 0.0)) - 1.5) / 0.65))
     effort = float(np.sqrt(np.mean(np.square(a))))
     return np.clip(np.array([motion_norm, effort], dtype=np.float32), 0.0, 1.0)
+
+
+def ant_descriptor(states: ArrayLike, actions: ArrayLike) -> Float32Array:
+    """Compute limb-asymmetric [front/back torque share, left/right torque share] in [0, 1]^2.
+
+    Verified MuJoCo Ant-v5 actuator order: (0,1)=leg4 back-right, (2,3)=leg1 front-left,
+    (4,5)=leg2 front-right, (6,7)=leg3 back-left.
+    """
+    _s, a = _validate_state_action_pair(states, actions)
+    if a.shape[1] >= 8:
+        front = float(np.sqrt(np.mean(np.square(a[:, 2:6])) + 1e-12))
+        back = float(np.sqrt(np.mean(np.square(a[:, (0, 1, 6, 7)])) + 1e-12))
+        left = float(np.sqrt(np.mean(np.square(a[:, (2, 3, 6, 7)])) + 1e-12))
+        right = float(np.sqrt(np.mean(np.square(a[:, (0, 1, 4, 5)])) + 1e-12))
+        fb = front / (front + back + 1e-6)
+        lr = left / (left + right + 1e-6)
+    else:
+        half = max(1, a.shape[1] // 2)
+        left = float(np.sqrt(np.mean(np.square(a[:, :half])) + 1e-12))
+        right = float(np.sqrt(np.mean(np.square(a[:, half:])) + 1e-12))
+        fb = left / (left + right + 1e-6)
+        lr = float(np.clip(np.sqrt(np.mean(np.square(a))), 0.0, 1.0))
+    return np.clip(np.array([fb, lr], dtype=np.float32), 0.0, 1.0)
 
 
 def extract_aux_targets(states: ArrayLike, task: str) -> Float32Array:
@@ -250,6 +273,11 @@ def extract_aux_targets(states: ArrayLike, task: str) -> Float32Array:
     if task_key in {"walker2d", "hopper", "halfcheetah"}:
         height = s[:, 0]
         velocity = s[:, s.shape[1] // 2]
+        return np.stack([height, velocity], axis=-1).astype(np.float32)
+    if task_key == "ant":
+        height = s[:, 0]
+        vel_idx = 13 if s.shape[1] > 13 else s.shape[1] // 2
+        velocity = s[:, vel_idx]
         return np.stack([height, velocity], axis=-1).astype(np.float32)
     if task_key == "pen":
         if s.shape[1] >= 33:
@@ -266,6 +294,8 @@ def get_task_hooks(task: str) -> tuple[DescriptorFn, AuxFn]:
     task_key = task.strip().lower()
     if task_key in {"walker2d", "hopper", "halfcheetah"}:
         return locomotion_descriptor, partial(extract_aux_targets, task=task_key)
+    if task_key == "ant":
+        return ant_descriptor, partial(extract_aux_targets, task=task_key)
     if task_key == "pen":
         return pen_descriptor, partial(extract_aux_targets, task=task_key)
     raise ValueError(f"Unsupported task {task!r}. Expected one of {_SUPPORTED_TASKS}.")
@@ -283,13 +313,35 @@ def get_tensor_descriptor_fn(task: str) -> Callable[[Tensor, Tensor], Tensor]:
             return torch.clamp(torch.stack([pitch_norm, effort_norm], dim=-1), 0.0, 1.0)
         _loco_tensor.requires_state_space = True  # type: ignore[attr-defined]
         return _loco_tensor
+    if task_key == "ant":
+        def _ant_tensor(states: Tensor, actions: Tensor) -> Tensor:
+            del states
+            if actions.shape[-1] >= 8:
+                front = torch.sqrt(torch.mean(actions[..., 2:6] ** 2, dim=(-2, -1)) + 1e-12)
+                back_a = torch.cat([actions[..., 0:2], actions[..., 6:8]], dim=-1)
+                back = torch.sqrt(torch.mean(back_a * back_a, dim=(-2, -1)) + 1e-12)
+                left_a = torch.cat([actions[..., 2:4], actions[..., 6:8]], dim=-1)
+                left = torch.sqrt(torch.mean(left_a * left_a, dim=(-2, -1)) + 1e-12)
+                right_a = torch.cat([actions[..., 0:2], actions[..., 4:6]], dim=-1)
+                right = torch.sqrt(torch.mean(right_a * right_a, dim=(-2, -1)) + 1e-12)
+                fb = front / (front + back + 1e-6)
+                lr = left / (left + right + 1e-6)
+            else:
+                half = max(1, actions.shape[-1] // 2)
+                left = torch.sqrt(torch.mean(actions[..., :half] ** 2, dim=(-2, -1)) + 1e-12)
+                right = torch.sqrt(torch.mean(actions[..., half:] ** 2, dim=(-2, -1)) + 1e-12)
+                fb = left / (left + right + 1e-6)
+                lr = torch.clamp(torch.sqrt(torch.mean(actions * actions, dim=(-2, -1)) + 1e-12), 0.0, 1.0)
+            return torch.clamp(torch.stack([fb, lr], dim=-1), 0.0, 1.0)
+        _ant_tensor.requires_state_space = True  # type: ignore[attr-defined]
+        return _ant_tensor
     if task_key == "pen":
         def _pen_tensor(states: Tensor, actions: Tensor) -> Tensor:
             if states.shape[-1] >= 33:
                 motion = torch.linalg.norm(states[..., :-1, 27:33], dim=-1).mean(dim=-1)
             else:
                 motion = torch.linalg.norm(states[..., 1:, :] - states[..., :-1, :], dim=-1).mean(dim=-1)
-            motion_norm = torch.tanh(motion / 3.0)
+            motion_norm = 0.5 * (1.0 + torch.tanh((torch.log1p(torch.clamp(motion, min=0.0)) - 1.5) / 0.65))
             effort = torch.sqrt(torch.mean(actions * actions, dim=(-2, -1)) + 1e-12)
             return torch.clamp(torch.stack([motion_norm, effort], dim=-1), 0.0, 1.0)
         _pen_tensor.requires_state_space = True  # type: ignore[attr-defined]
@@ -813,15 +865,45 @@ def compute_train_desc_ranges(
     pad_frac: float = 0.05,
     min_span: float = 0.05,
     clip_bounds: tuple[float, float] = (0.0, 1.0),
+    horizon: int | None = None,
+    descriptor_fn: DescriptorFn | None = None,
+    rng: np.random.Generator | None = None,
+    samples_per_episode: int = 2,
 ) -> tuple[tuple[float, float], ...]:
-    """Fit QD archive descriptor ranges strictly from training-split episode quantiles."""
+    """Fit QD archive descriptor ranges strictly from training-split quantiles.
+
+    When ``horizon`` and ``descriptor_fn`` are provided, computes quantiles over matched
+    H-step trajectory slices (both t=0 and mid-episode starts) so grid bounds match online QD
+    rollouts instead of full-episode averages.
+    """
     if not episodes:
         raise ValueError("episodes must be non-empty.")
     if not (0.0 <= q_lo < q_hi <= 1.0):
         raise ValueError(f"Require 0 <= q_lo < q_hi <= 1; got ({q_lo}, {q_hi}).")
     if min_span <= 0.0 or not math.isfinite(min_span):
         raise ValueError(f"min_span must be finite and positive; got {min_span}.")
-    descs = np.stack([np.asarray(ep.descriptor, dtype=np.float64) for ep in episodes], axis=0)
+    if horizon is not None and descriptor_fn is not None:
+        h = int(horizon)
+        gen = rng if rng is not None else np.random.default_rng(0)
+        slice_descs: list[np.ndarray] = []
+        for ep in episodes:
+            t_len = int(ep.actions.shape[0])
+            if t_len < h:
+                slice_descs.append(np.asarray(ep.descriptor, dtype=np.float64))
+                continue
+            # Always include t=0 plus random mid-episode H-step slices matching mixed-start QD rollouts.
+            starts = [0]
+            max_start = t_len - h
+            if max_start > 0 and samples_per_episode > 1:
+                extra = gen.integers(1, max_start + 1, size=samples_per_episode - 1)
+                starts.extend(int(st) for st in extra)
+            for st in starts:
+                s_sl = ep.states[st : st + h]
+                a_sl = ep.actions[st : st + h]
+                slice_descs.append(np.asarray(descriptor_fn(s_sl, a_sl), dtype=np.float64))
+        descs = np.stack(slice_descs, axis=0)
+    else:
+        descs = np.stack([np.asarray(ep.descriptor, dtype=np.float64) for ep in episodes], axis=0)
     lo_clip, hi_clip = float(clip_bounds[0]), float(clip_bounds[1])
     ranges: list[tuple[float, float]] = []
     for d_idx in range(descs.shape[1]):

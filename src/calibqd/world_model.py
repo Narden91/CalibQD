@@ -929,68 +929,6 @@ def train_world_model(
     return history
 
 
-def fit_value_sensitivity_weights(
-    world_model: ValueEnsemble,
-    states: Tensor,
-    descriptors: Tensor,
-    *,
-    min_weight_frac: float = 0.10,
-    max_samples: int = 4096,
-    seed: int = 42,
-) -> Tensor:
-    """Compute train-only value-gradient state weights E[|dV/ds_j| * obs_std_j] for StateDeltaEnsemble."""
-    anchor = world_model.state_delta_anchor
-    if anchor is None:
-        raise ValueError("fit_value_sensitivity_weights requires world_model.state_delta_anchor.")
-    if states.ndim != 2 or states.shape[0] < 1 or states.shape[1] != world_model.state_dim:
-        raise ValueError(f"states must have shape [N, {world_model.state_dim}]; got {tuple(states.shape)}.")
-    if descriptors.ndim != 2 or descriptors.shape[0] != states.shape[0] or descriptors.shape[1] != world_model.desc_dim:
-        raise ValueError(
-            f"descriptors must have shape [{states.shape[0]}, {world_model.desc_dim}]; got {tuple(descriptors.shape)}."
-        )
-    if not (0.0 <= min_weight_frac <= 1.0):
-        raise ValueError(f"min_weight_frac must lie in [0, 1]; got {min_weight_frac}.")
-
-    param = next(world_model.parameters())
-    device, dtype = param.device, param.dtype
-    n_total = int(states.shape[0])
-    if n_total > max_samples:
-        gen = torch.Generator(device="cpu").manual_seed(int(seed))
-        idx = torch.randperm(n_total, generator=gen)[:max_samples]
-        s_sub = states[idx]
-        c_sub = descriptors[idx]
-    else:
-        s_sub = states
-        c_sub = descriptors
-
-    was_training = world_model.training
-    world_model.eval()
-    with torch.enable_grad():
-        s_req = s_sub.detach().to(device=device, dtype=dtype).requires_grad_(True)
-        c_t = c_sub.detach().to(device=device, dtype=dtype)
-        z_t = world_model.encode(s_req, detach=False)
-        k = world_model.config.ensemble_size
-        v_mean = world_model.predict_values_k(
-            z_t.unsqueeze(0).expand(k, -1, -1),
-            c_t.unsqueeze(0).expand(k, -1, -1),
-        ).mean(dim=0)
-        grad_s = torch.autograd.grad(v_mean.sum(), s_req)[0].detach()
-    world_model.train(was_training)
-
-    obs_std = anchor.obs_std.to(device=device, dtype=dtype)
-    raw_w = (grad_s.abs() * obs_std.unsqueeze(0)).mean(dim=0)
-    raw_sum = float(raw_w.sum().item())
-    unif = torch.full((world_model.state_dim,), 1.0 / float(world_model.state_dim), device=device, dtype=dtype)
-    if not math.isfinite(raw_sum) or raw_sum <= 1e-12:
-        weights = unif
-    else:
-        weights = (1.0 - float(min_weight_frac)) * (raw_w / raw_sum) + float(min_weight_frac) * unif
-        weights = weights / weights.sum()
-    anchor.set_spread_weights(weights)
-    world_model._graph_version += 1
-    return anchor.spread_weights.detach().clone()
-
-
 def save_checkpoint(world_model: ValueEnsemble, path: str | Path) -> Path:
     """Save ValueEnsemble architecture metadata and CPU state dict safely."""
     target = Path(path)

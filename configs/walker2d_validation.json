@@ -63,7 +63,6 @@
     "confirm_windows": 2,
     "switch_margin": 0.0,
     "rollback_clean_windows": 3,
-    "cusum_dyn_rmse_gate_ratio": 0.75,
     "conformal_cusum_kappa": 0.30,
     "conformal_cusum_drift": 0.10,
     "conformal_cusum_threshold": 2.8,

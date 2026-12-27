@@ -2,7 +2,7 @@
 
 Conformal value-predictive quality-diversity repertoires for fast-slow continuous control.
 
-`calibqd` trains a value-predictive latent world model and a detached state-delta ensemble offline, fits leak-free Mondrian conformal uncertainty tables strictly on a validation split, evolves a return-weighted decoupled-prior CMA-MAE skill repertoire, and distills the repertoire into one latent actor. Online, it routes across fast System 1 execution, uncertainty-scaled backup switching with two-niche adapted nominal probing, and brief Tier-3-first residual-adapted MPPI (`RA-MPPI`).
+`calibqd` trains a value-predictive latent world model and a detached state-delta ensemble offline, fits leak-free Mondrian conformal uncertainty tables strictly on a validation split, evolves a return-weighted decoupled-prior CMA-MAE skill repertoire, and supports both an explicit elite bank (`MatchedMultiPolicyRouterBaseline`) and a distilled latent actor (`LatentActor`). Online, it runs a three-tier controller combining conformal dynamics CUSUM detection, horizon-normalized adapted backup selection, and CUDA-Graphed coupled random-feature ridge RA-MPPI.
 
 ## Installation
 
@@ -50,18 +50,20 @@ calibqd verify-config --config configs/positive_eval_locked.json
 Run locked held-out multi-seed benchmarks, causal ablations, or GPU/CPU latency profiling:
 
 ```bash
-python -u scripts/run_benchmark.py --config configs/positive_eval_locked.json --task walker2d --seeds 6 7 8 9 10 11 --uncertainty-source auto --perturbation-suite all --eval-episodes 10 --resume --output-dir outputs/benchmarks_v3_heldout
-python -u scripts/run_m3_ablations.py --config configs/positive_eval_locked.json --output-dir outputs/m3_ablations
-python -u scripts/profile_latency.py --config configs/positive_eval_locked.json --output outputs/m3_ablations/latency_profile.json
+python -u scripts/run_benchmark.py --config configs/positive_eval_locked.json --task walker2d --seeds 16 17 18 19 20 21 22 23 24 25 --uncertainty-source rms --perturbation-suite full --eval-episodes 10 --resume --include-extended-baselines --output-dir outputs/benchmarks_heldout
+python -u scripts/run_causal_ablations.py --config configs/positive_eval_locked.json --output-dir outputs/ablations_heldout
+python -u scripts/profile_latency.py --config configs/positive_eval_locked.json --output outputs/ablations_heldout/latency_profile.json
 ```
+
+For headless Linux servers, see [LINUX_CPU_RUNS.md](LINUX_CPU_RUNS.md) and [scripts/linux/README.md](scripts/linux/README.md).
 
 ## Repository Layout
 
-- [doc/overview.md](doc/overview.md) — Plain-language walkthrough and module map.
+- [doc/overview.md](doc/overview.md) — Plain-language walkthrough and decoupled module map.
 - [doc/design.md](doc/design.md) — Locked technical design, datasets, and held-out benchmark summary.
-- `src/calibqd/` — Core package (`config`, `conformal`, `world_model`, `qd`, `policy`, `agent`, `checkpoints`, `datasets`, `environments`, `metrics`, `baselines`, `cli`).
-- `configs/` — Pinned experiment configs (`positive_eval_locked.json`, `phase2_pilot.json`, `walker2d_validation.json`).
-- `scripts/` — Benchmark, ablation, validation, and latency profiling runners.
+- `src/calibqd/` — Decoupled core package (`config`, `conformal`, `world_model`, `_runtime`, `qd`, `policy`, `adapters`, `mppi`, `detector`, `agent`, `baselines`, `checkpoints`, `datasets`, `environments`, `metrics`, `cli`).
+- `configs/` — Pinned experiment configs (`positive_eval_locked.json`, `walker2d_validation.json`).
+- `scripts/` — Benchmark, causal ablation, controlled ablation, validation, latency profiling, and Linux server launchers (`scripts/linux/`).
 - `manuscript/` — Springer *Machine Learning* LaTeX source (`main.tex`), BibTeX (`references.bib`), and table sync script (`scripts/sync_results.py`).
 - `tests/` — MuJoCo-free unit tests (`test_core.py`) and end-to-end integration tests (`test_integration.py`).
 

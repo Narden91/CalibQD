@@ -1,4 +1,4 @@
-"""Run Milestone 3 causal ablations and leak-free calibration verification."""
+"""Run causal ablations, offline QD calibration checks, and leak-free calibration verification."""
 
 from __future__ import annotations
 
@@ -13,14 +13,20 @@ from typing import Any
 import numpy as np
 import torch
 
+from calibqd.adapters import CoupledFeatureRidgeAdapter, OnlineSGDDynamicsAdapter
 from calibqd.agent import DualProcessAgent
 from calibqd.baselines import (
     DirectTakeoverBaseline,
     MatchedMultiPolicyRouterBaseline,
-    OnlineSGDDynamicsAdapter,
     SingleElitePolicyAgent,
 )
-from calibqd.checkpoints import load_world_model_stage
+from calibqd.checkpoints import (
+    load_actor_stage,
+    load_archive_stage,
+    load_calibrators_stage,
+    load_priors_stage,
+    load_world_model_stage,
+)
 from calibqd.config import CalibQDConfig
 from calibqd.datasets import (
     compute_train_desc_ranges,
@@ -31,6 +37,7 @@ from calibqd.datasets import (
     measure_descriptor_coverage,
     sample_calibration_slices,
     sample_initial_states,
+    sample_mixed_states,
     sample_return_weighted_state_actions,
     sample_uniform_state_actions,
     sample_uniform_states,
@@ -65,7 +72,39 @@ DEFAULT_DATASETS: dict[str, list[str]] = {
         "mujoco/halfcheetah/expert-v0",
     ],
     "pen": ["D4RL/pen/cloned-v2"],
+    "ant": [
+        "mujoco/ant/simple-v0",
+        "mujoco/ant/medium-v0",
+        "mujoco/ant/expert-v0",
+    ],
 }
+
+
+def _holm_bonferroni(p_values: list[float]) -> list[float]:
+    m = len(p_values)
+    if m == 0:
+        return []
+    order = sorted(range(m), key=lambda i: p_values[i])
+    adjusted = [0.0] * m
+    running = 0.0
+    for rank, idx in enumerate(order):
+        running = max(running, (m - rank) * float(p_values[idx]))
+        adjusted[idx] = min(1.0, running)
+    return adjusted
+
+
+def _benjamini_hochberg(p_values: list[float]) -> list[float]:
+    m = len(p_values)
+    if m == 0:
+        return []
+    order = sorted(range(m), key=lambda i: p_values[i])
+    adjusted = [0.0] * m
+    running = 1.0
+    for rev_rank, idx in enumerate(reversed(order)):
+        rank = m - rev_rank
+        running = min(running, float(p_values[idx]) * m / rank)
+        adjusted[idx] = min(1.0, running)
+    return adjusted
 
 
 def _sanitize(obj: Any) -> Any:
@@ -146,20 +185,32 @@ def _build_seed_bundle(
     assert wm is not None
     wm.eval()
 
-    cals = fit_calibrators(
-        wm,
-        split.cal,
-        cfg_s,
-        np.random.default_rng(seed + 3),
-        device,
-        desc_fn,
-        sources=("value", "state_delta", "max", "rms"),
-        val_episodes=wm_val_eps,
-        use_mc_targets_for_horizon=True,
-    )
     w = cfg_s.world_model.online_window
     h = cfg_s.world_model.horizon
     gamma = cfg_s.world_model.gamma
+
+    # Load locked stage calibrators if available to guarantee zero drift vs run_benchmark.py.
+    cals = None
+    cal_file = ck_dir / "calibrators.json"
+    if cal_file.is_file():
+        try:
+            cal_meta = json.loads(cal_file.read_text(encoding="utf-8"))
+            if isinstance(cal_meta, dict) and "fingerprint" in cal_meta:
+                cals = load_calibrators_stage(ck_dir, str(cal_meta["fingerprint"]))
+        except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError):
+            cals = None
+    if cals is None:
+        cals = fit_calibrators(
+            wm,
+            split.cal,
+            cfg_s,
+            np.random.default_rng(seed + 3),
+            device,
+            desc_fn,
+            sources=("value", "state_delta", "max", "rms"),
+            val_episodes=wm_val_eps,
+            use_mc_targets_for_horizon=True,
+        )
     val_sl = sample_calibration_slices(
         wm_val_eps, horizon=w, rng=np.random.default_rng(seed + 5), device=device, descriptor_fn=desc_fn, gamma=gamma
     )
@@ -179,119 +230,186 @@ def _build_seed_bundle(
         src_resolved = uncertainty_source
     cal = cals[src_resolved]
 
-    # Train nominal BC + prior BC using exact config priors.
-    nom_top_q = float(priors_cfg.get("nom_bc_top_quantile", 0.20))
-    nom_max_samples = int(priors_cfg.get("nom_bc_max_samples", 200_000))
-    nom_epochs = int(priors_cfg.get("nom_bc_epochs", 60))
-    nom_hidden = int(priors_cfg.get("nom_bc_hidden_dim", 256))
-    prior_max_samples = int(priors_cfg.get("prior_bc_max_samples", 80_000))
-    prior_epochs = int(priors_cfg.get("prior_bc_epochs", 30))
-    prior_hidden = int(priors_cfg.get("prior_bc_hidden_dim", 128))
-    prior_beta = float(priors_cfg.get("prior_return_weighted_beta", 0.0))
-    cond_cov = float(priors_cfg.get("conditional_decouple_coverage", 1.0))
-    prior_use_raw = bool(priors_cfg.get("prior_use_raw_state", False))
+    # Load locked Stage-3b priors checkpoint when available (eliminates retrain drift vs run_benchmark.py).
+    nom_pol = None
+    prior_pol = None
+    priors_file = ck_dir / "priors.pt"
+    if priors_file.is_file():
+        try:
+            p_raw = torch.load(priors_file, map_location=device, weights_only=True)
+            if isinstance(p_raw, dict) and "fingerprint" in p_raw:
+                loaded_p = load_priors_stage(ck_dir, str(p_raw["fingerprint"]), device)
+                if loaded_p is not None:
+                    nom_pol, prior_pol = loaded_p
+        except (OSError, RuntimeError, KeyError, TypeError, ValueError):
+            nom_pol = prior_pol = None
+    if nom_pol is None or prior_pol is None:
+        nom_top_q = float(priors_cfg.get("nom_bc_top_quantile", 0.20))
+        nom_max_samples = int(priors_cfg.get("nom_bc_max_samples", 200_000))
+        nom_epochs = int(priors_cfg.get("nom_bc_epochs", 60))
+        nom_hidden = int(priors_cfg.get("nom_bc_hidden_dim", 256))
+        prior_max_samples = int(priors_cfg.get("prior_bc_max_samples", 80_000))
+        prior_epochs = int(priors_cfg.get("prior_bc_epochs", 30))
+        prior_hidden = int(priors_cfg.get("prior_bc_hidden_dim", 128))
+        prior_beta = float(priors_cfg.get("prior_return_weighted_beta", 0.0))
+        cond_cov = float(priors_cfg.get("conditional_decouple_coverage", 1.0))
+        prior_use_raw = bool(priors_cfg.get("prior_use_raw_state", False))
+
+        bc_eps = filter_top_return_episodes(wm_train_eps, top_quantile=nom_top_q)
+        bc_s, bc_a = sample_uniform_state_actions(bc_eps, max_samples=nom_max_samples, rng=np.random.default_rng(seed + 7))
+        nom_pol, _ = train_base_bc_policy(
+            wm,
+            torch.as_tensor(bc_s, dtype=torch.float32, device=device),
+            torch.as_tensor(bc_a, dtype=torch.float32, device=device),
+            hidden_dim=nom_hidden,
+            epochs=nom_epochs,
+            batch_size=512,
+            seed=seed,
+            use_raw_state=True,
+            cosine_lr=True,
+            fit_obs_norm_from_data=True,
+        )
+
+        prior_eps = wm_train_eps
+        if cond_cov < 1.0 and measure_descriptor_coverage(bc_eps, wm_train_eps) >= cond_cov:
+            prior_eps = filter_top_return_episodes(wm_train_eps, top_quantile=0.50)
+        if prior_beta > 0.0:
+            pr_s, pr_a, pr_w = sample_return_weighted_state_actions(
+                prior_eps, max_samples=prior_max_samples, rng=np.random.default_rng(seed + 17), beta=prior_beta
+            )
+        else:
+            pr_s, pr_a = sample_uniform_state_actions(
+                prior_eps, max_samples=prior_max_samples, rng=np.random.default_rng(seed + 17)
+            )
+            pr_w = None
+        prior_pol, _ = train_base_bc_policy(
+            wm,
+            torch.as_tensor(pr_s, dtype=torch.float32, device=device),
+            torch.as_tensor(pr_a, dtype=torch.float32, device=device),
+            hidden_dim=prior_hidden,
+            epochs=prior_epochs,
+            batch_size=512,
+            seed=seed + 1,
+            sample_weights=pr_w,
+            use_raw_state=prior_use_raw,
+            cosine_lr=True,
+            fit_obs_norm_from_data=prior_use_raw,
+        )
+
+    # Load locked Stage-4 archive checkpoint when available.
     qd_starts = int(priors_cfg.get("qd_start_states_count", 16))
-
-    bc_eps = filter_top_return_episodes(wm_train_eps, top_quantile=nom_top_q)
-    bc_s, bc_a = sample_uniform_state_actions(bc_eps, max_samples=nom_max_samples, rng=np.random.default_rng(seed + 7))
-    nom_pol, _ = train_base_bc_policy(
-        wm,
-        torch.as_tensor(bc_s, dtype=torch.float32, device=device),
-        torch.as_tensor(bc_a, dtype=torch.float32, device=device),
-        hidden_dim=nom_hidden,
-        epochs=nom_epochs,
-        batch_size=512,
-        seed=seed,
-        use_raw_state=True,
-        cosine_lr=True,
-        fit_obs_norm_from_data=True,
-    )
-
-    prior_eps = wm_train_eps
-    if cond_cov < 1.0 and measure_descriptor_coverage(bc_eps, wm_train_eps) >= cond_cov:
-        prior_eps = filter_top_return_episodes(wm_train_eps, top_quantile=0.50)
-    if prior_beta > 0.0:
-        pr_s, pr_a, pr_w = sample_return_weighted_state_actions(
-            prior_eps, max_samples=prior_max_samples, rng=np.random.default_rng(seed + 17), beta=prior_beta
-        )
-    else:
-        pr_s, pr_a = sample_uniform_state_actions(
-            prior_eps, max_samples=prior_max_samples, rng=np.random.default_rng(seed + 17)
-        )
-        pr_w = None
-    prior_pol, _ = train_base_bc_policy(
-        wm,
-        torch.as_tensor(pr_s, dtype=torch.float32, device=device),
-        torch.as_tensor(pr_a, dtype=torch.float32, device=device),
-        hidden_dim=prior_hidden,
-        epochs=prior_epochs,
-        batch_size=512,
-        seed=seed + 1,
-        sample_weights=pr_w,
-        use_raw_state=prior_use_raw,
-        cosine_lr=True,
-        fit_obs_norm_from_data=prior_use_raw,
-    )
-
+    qd_use_mid = bool(priors_cfg.get("use_mid_states", False))
+    qd_mid_count = int(priors_cfg.get("qd_mid_states_count", qd_starts))
+    horizon_matched_ranges = bool(priors_cfg.get("horizon_matched_desc_ranges", False))
     qd_cfg = cfg_s.qd
     if qd_cfg.auto_desc_ranges:
-        qd_cfg = replace(qd_cfg, desc_ranges=compute_train_desc_ranges(wm_train_eps))
-    policy_spec = PolicySpec(
-        cfg_s.world_model.latent_dim,
-        8,
-        int(episodes[0].actions.shape[1]),
-        action_scale=1.0,
-        residual_scale=qd_cfg.residual_scale,
-    )
-    start_states = torch.as_tensor(
-        sample_initial_states(wm_train_eps, count=qd_starts, rng=np.random.default_rng(seed + 8)),
-        dtype=torch.float32,
-        device=device,
-    )
-    qd, hist = evolve_repertoire(
-        wm,
-        cal,
-        start_states,
-        policy_spec,
-        tensor_desc_fn,
-        qd_cfg,
-        h,
-        seed=seed,
-        uncertainty_source=src_resolved,
-        require_state_anchor=True,
-        base_policy=prior_pol,
-        nominal_policy=nom_pol,
-    )
-    sols, descs, objs = qd.elites()
-    if sols.shape[0] > 0:
-        order = np.argsort(objs)[::-1]
-        sols, descs, objs = sols[order], descs[order], objs[order]
-    c_bc = hist.get("bc_descriptor")
-    if c_bc is None:
-        c_bc = compute_bc_descriptor(wm, cal, start_states, policy_spec, tensor_desc_fn, h, src_resolved, nom_pol)
-    c_bc_np = np.asarray(c_bc, dtype=np.float32).reshape(-1)
-    c_bc_t = torch.as_tensor(c_bc_np, dtype=torch.float32, device=device)
+        if horizon_matched_ranges:
+            qd_cfg = replace(
+                qd_cfg,
+                desc_ranges=compute_train_desc_ranges(
+                    wm_train_eps, horizon=h, descriptor_fn=desc_fn, rng=np.random.default_rng(seed + 19)
+                ),
+            )
+        else:
+            qd_cfg = replace(qd_cfg, desc_ranges=compute_train_desc_ranges(wm_train_eps))
 
-    actor = LatentActor(
-        cfg_s.world_model.latent_dim,
-        int(c_bc_t.shape[0]),
-        int(episodes[0].actions.shape[1]),
-        hidden_dim=cfg_s.world_model.hidden_dim,
-        base_policy=prior_pol,
-        residual_scale=qd_cfg.residual_scale,
-    ).to(device)
-    if sols.shape[0] > 0:
-        distill_s = torch.as_tensor(
-            sample_uniform_states(wm_train_eps, max_states=20_000, rng=np.random.default_rng(seed + 6)),
+    arch_loaded = None
+    arch_meta_file = ck_dir / "archive_meta.json"
+    if arch_meta_file.is_file():
+        try:
+            a_meta = json.loads(arch_meta_file.read_text(encoding="utf-8"))
+            if isinstance(a_meta, dict) and "fingerprint" in a_meta:
+                arch_loaded = load_archive_stage(ck_dir, str(a_meta["fingerprint"]))
+        except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError):
+            arch_loaded = None
+
+    if arch_loaded is not None:
+        sols = arch_loaded["solutions"]
+        descs = arch_loaded["descriptors"]
+        objs = arch_loaded["objectives"]
+        c_bc_np = np.asarray(arch_loaded["bc_descriptor"], dtype=np.float32).reshape(-1)
+        policy_spec = arch_loaded["policy_spec"]
+    else:
+        policy_spec = PolicySpec(
+            cfg_s.world_model.latent_dim,
+            8,
+            int(episodes[0].actions.shape[1]),
+            action_scale=1.0,
+            residual_scale=qd_cfg.residual_scale,
+        )
+        start_states = torch.as_tensor(
+            sample_initial_states(wm_train_eps, count=qd_starts, rng=np.random.default_rng(seed + 8)),
             dtype=torch.float32,
             device=device,
         )
-        distill_archive(
-            actor, wm, sols, descs, distill_s, policy_spec, cfg_s.train, seed=seed, base_policy=prior_pol
+        mid_states_t = (
+            torch.as_tensor(
+                sample_mixed_states(wm_train_eps, count=qd_mid_count, horizon=h, rng=np.random.default_rng(seed + 9)),
+                dtype=torch.float32,
+                device=device,
+            )
+            if qd_use_mid
+            else None
         )
-        arch_descs = torch.cat([c_bc_t.unsqueeze(0), torch.as_tensor(descs, dtype=torch.float32, device=device)], dim=0)
+        qd, hist = evolve_repertoire(
+            wm,
+            cal,
+            start_states,
+            policy_spec,
+            tensor_desc_fn,
+            qd_cfg,
+            h,
+            seed=seed,
+            uncertainty_source=src_resolved,
+            require_state_anchor=True,
+            base_policy=prior_pol,
+            nominal_policy=nom_pol,
+            mid_states=mid_states_t,
+        )
+        sols, descs, objs = qd.elites()
+        if sols.shape[0] > 0:
+            order = np.argsort(objs)[::-1]
+            sols, descs, objs = sols[order], descs[order], objs[order]
+        c_bc = hist.get("bc_descriptor")
+        if c_bc is None:
+            c_bc = compute_bc_descriptor(wm, cal, start_states, policy_spec, tensor_desc_fn, h, src_resolved, nom_pol)
+        c_bc_np = np.asarray(c_bc, dtype=np.float32).reshape(-1)
+    c_bc_t = torch.as_tensor(c_bc_np, dtype=torch.float32, device=device)
+
+    # Load locked Stage-5 actor checkpoint when available.
+    actor_loaded = None
+    actor_file = ck_dir / "actor.pt"
+    if actor_file.is_file():
+        try:
+            act_raw = torch.load(actor_file, map_location=device, weights_only=True)
+            if isinstance(act_raw, dict) and "fingerprint" in act_raw:
+                actor_loaded = load_actor_stage(ck_dir, str(act_raw["fingerprint"]), device, base_policy=prior_pol)
+        except (OSError, RuntimeError, KeyError, TypeError, ValueError):
+            actor_loaded = None
+    if actor_loaded is not None:
+        actor, arch_descs = actor_loaded
     else:
-        arch_descs = c_bc_t.unsqueeze(0)
+        actor = LatentActor(
+            cfg_s.world_model.latent_dim,
+            int(c_bc_t.shape[0]),
+            int(episodes[0].actions.shape[1]),
+            hidden_dim=cfg_s.world_model.hidden_dim,
+            base_policy=prior_pol,
+            residual_scale=qd_cfg.residual_scale,
+        ).to(device)
+        if sols.shape[0] > 0:
+            distill_s = torch.as_tensor(
+                sample_uniform_states(wm_train_eps, max_states=20_000, rng=np.random.default_rng(seed + 6)),
+                dtype=torch.float32,
+                device=device,
+            )
+            distill_archive(
+                actor, wm, sols, descs, distill_s, policy_spec, cfg_s.train, seed=seed, base_policy=prior_pol
+            )
+            arch_descs = torch.cat([c_bc_t.unsqueeze(0), torch.as_tensor(descs, dtype=torch.float32, device=device)], dim=0)
+        else:
+            arch_descs = c_bc_t.unsqueeze(0)
+    actor.eval()
 
     zero_param = np.zeros(policy_spec.param_dim, dtype=np.float32)
     elites_with_bc = (
@@ -309,6 +427,7 @@ def _build_seed_bundle(
         "task": task,
         "seed": seed,
         "cfg": cfg_s,
+        "qd_cfg": qd_cfg,
         "env_id": env_id,
         "env_kwargs": env_kwargs,
         "max_steps": 200 if task == "pen" else 1000,
@@ -316,6 +435,7 @@ def _build_seed_bundle(
         "wm_train_eps": wm_train_eps,
         "wm_val_eps": wm_val_eps,
         "desc_fn": desc_fn,
+        "tensor_desc_fn": tensor_desc_fn,
         "wm": wm,
         "cals": cals,
         "cal": cal,
@@ -523,22 +643,26 @@ def run_causal_suite(
     eval_episodes: int,
     run_td3bc: bool,
     run_eta: bool,
+    run_qd_cal: bool = True,
+    perturbation_suite: str = "all",
 ) -> dict[str, Path]:
-    """Run detector_3way, mpr_distillation, online_adapter_cmp, td3bc_plugin, and eta_with_refs sharing per-seed artifacts."""
+    """Run detector_4way, mpr_distillation, online_adapter_cmp, td3bc_plugin, eta_with_refs, and offline QD cal ablation."""
     det_res: dict[str, Any] = {"tasks": {}}
     mpr_res: dict[str, Any] = {"tasks": {}}
     adp_res: dict[str, Any] = {"tasks": {}}
     td3_res: dict[str, Any] = {"tasks": {}}
-    eta_res: dict[str, Any] = {"tasks": {}}
+    eta_res: dict[str, Any] = {"tasks": {}, "parameter_swept": "adapted_niche_value_weight (Lemma 1 stale-V_nom weight eta)"}
+    qd_cal_res: dict[str, Any] = {"tasks": {}}
 
     for task in tasks:
-        perts_all = get_task_perturbations(task, "all")
-        severe_perts = [p for p in perts_all if p.name in {"actuator_0.7x", "mass_1.5x", "friction_0.5x", "sudden_actuator_0.7x"}]
+        perts_all = get_task_perturbations(task, perturbation_suite)
+        severe_perts = [p for p in perts_all if p.name in {"actuator_0.7x", "mass_1.5x", "friction_0.5x"}]
         det_seeds: dict[str, Any] = {}
         mpr_seeds: dict[str, Any] = {}
         adp_seeds: dict[str, Any] = {}
         td3_seeds: dict[str, Any] = {}
         eta_seeds: dict[str, Any] = {}
+        qd_cal_seeds: dict[str, Any] = {}
 
         for seed in seeds:
             b = _build_seed_bundle(
@@ -554,7 +678,7 @@ def run_causal_suite(
             wm = b["wm"]
             delta_std = wm.state_delta_anchor.delta_std if wm.state_delta_anchor is not None else None
 
-            # 1) Combined suite: CalibQD (combined), rmse_only, conformal_only, MPR-matched, OnlineSGD
+            # 1) Combined suite: CalibQD (combined, rmse_only, conformal_dyn, conformal_only), MPR-matched, CoupledRidge, OnlineSGD
             controllers = {
                 "bc": SingleElitePolicyAgent(wm, b["zero_param"], b["policy_spec"], niche_index=0, base_policy=b["nom_pol"]),
                 "direct_takeover": DirectTakeoverBaseline(
@@ -569,6 +693,10 @@ def run_causal_suite(
                     b["actor"], wm, b["cal"], b["arch_descs"], config=replace(ag_cfg, detector_mode="rmse_only"),
                     uncertainty_source=b["src"], nominal_policy=b["nom_pol"],
                 ),
+                "calibqd_conformal_dyn": DualProcessAgent(
+                    b["actor"], wm, b["cal"], b["arch_descs"], config=replace(ag_cfg, detector_mode="conformal_dyn"),
+                    uncertainty_source=b["src"], nominal_policy=b["nom_pol"],
+                ),
                 "calibqd_conformal_only": DualProcessAgent(
                     b["actor"], wm, b["cal"], b["arch_descs"], config=replace(ag_cfg, detector_mode="conformal_only"),
                     uncertainty_source=b["src"], nominal_policy=b["nom_pol"],
@@ -576,6 +704,15 @@ def run_causal_suite(
                 "mpr_matched": MatchedMultiPolicyRouterBaseline(
                     wm, b["elites_with_bc"], b["descs_with_bc"], b["policy_spec"], b["cal"],
                     config=ag_cfg, uncertainty_source=b["src"], base_policy=b["prior_pol"], nominal_policy=b["nom_pol"],
+                ),
+                "calibqd_coupled_ridge": DualProcessAgent(
+                    b["actor"], wm, b["cal"], b["arch_descs"], config=ag_cfg,
+                    uncertainty_source=b["src"], nominal_policy=b["nom_pol"],
+                    residual_adapter=CoupledFeatureRidgeAdapter(
+                        state_dim=wm.state_dim, action_dim=wm.action_dim,
+                        buffer_size=ag_cfg.residual_buffer_size, min_steps=ag_cfg.residual_min_steps,
+                        ridge_lambda=ag_cfg.ridge_lambda, delta_std=delta_std, seed=seed,
+                    ),
                 ),
                 "calibqd_online_sgd": DualProcessAgent(
                     b["actor"], wm, b["cal"], b["arch_descs"], config=ag_cfg,
@@ -588,9 +725,79 @@ def run_causal_suite(
                 ),
             }
             ev = _eval_controller_suite(b, controllers, perts_all, eval_episodes=eval_episodes, device=device)
-            det_seeds[str(seed)] = {k: ev[k] for k in ("bc", "calibqd_combined", "calibqd_rmse_only", "calibqd_conformal_only")}
+            det_seeds[str(seed)] = {
+                k: ev[k]
+                for k in ("bc", "calibqd_combined", "calibqd_rmse_only", "calibqd_conformal_dyn", "calibqd_conformal_only")
+            }
             mpr_seeds[str(seed)] = {k: ev[k] for k in ("bc", "calibqd_combined", "mpr_matched")}
-            adp_seeds[str(seed)] = {k: ev[k] for k in ("bc", "calibqd_combined", "calibqd_online_sgd")}
+            adp_seeds[str(seed)] = {
+                k: ev[k]
+                for k in ("bc", "calibqd_combined", "calibqd_coupled_ridge", "calibqd_online_sgd")
+            }
+
+            if run_qd_cal:
+                # Pillar-1 causal ablation: raw 1-sigma (unpenalized) vs split conformal vs PAC Mondrian in offline CMA-MAE.
+                h_qd = b["cfg"].world_model.horizon
+                qd_starts = int(raw_cfg.get("training_priors", {}).get("qd_start_states_count", 16))
+                st_t = torch.as_tensor(
+                    sample_initial_states(b["wm_train_eps"], count=qd_starts, rng=np.random.default_rng(seed + 8)),
+                    dtype=torch.float32,
+                    device=device,
+                )
+                cal_split = fit_calibrators(
+                    wm,
+                    b["split"].cal,
+                    replace(b["cfg"], conformal=replace(b["cfg"].conformal, pac_delta=None)),
+                    np.random.default_rng(seed + 3),
+                    device,
+                    b["desc_fn"],
+                    sources=(b["src"],),
+                    val_episodes=b["wm_val_eps"],
+                    use_mc_targets_for_horizon=True,
+                )[b["src"]]
+                qd_variants: dict[str, Any] = {}
+                for v_name, v_cal, v_unpen in (
+                    ("qd_unpenalized_raw", b["cal"], True),
+                    ("qd_split_conformal", cal_split, False),
+                    ("qd_pac_mondrian", b["cal"], False),
+                ):
+                    qd_v, _ = evolve_repertoire(
+                        wm,
+                        v_cal,
+                        st_t,
+                        b["policy_spec"],
+                        b["tensor_desc_fn"],
+                        b["qd_cfg"],
+                        h_qd,
+                        seed=seed,
+                        uncertainty_source=b["src"],
+                        unpenalized=v_unpen,
+                        require_state_anchor=True,
+                        base_policy=b["prior_pol"],
+                        nominal_policy=b["nom_pol"],
+                    )
+                    v_sols, v_descs, v_objs = qd_v.elites()
+                    if v_sols.shape[0] > 0:
+                        order = np.argsort(v_objs)[::-1]
+                        v_sols, v_descs = v_sols[order], v_descs[order]
+                        v_elites = np.concatenate([b["zero_param"][None, :], np.asarray(v_sols, dtype=np.float32)], axis=0)
+                        v_ds = np.concatenate([b["descs_with_bc"][:1], np.asarray(v_descs, dtype=np.float32)], axis=0)
+                    else:
+                        v_elites = b["zero_param"][None, :]
+                        v_ds = b["descs_with_bc"][:1]
+                    qd_variants[v_name] = MatchedMultiPolicyRouterBaseline(
+                        wm,
+                        v_elites,
+                        v_ds,
+                        b["policy_spec"],
+                        b["cal"],
+                        config=ag_cfg,
+                        uncertainty_source=b["src"],
+                        base_policy=b["prior_pol"],
+                        nominal_policy=b["nom_pol"],
+                    )
+                ev_qd = _eval_controller_suite(b, qd_variants, severe_perts or perts_all, eval_episodes=eval_episodes, device=device)
+                qd_cal_seeds[str(seed)] = ev_qd
 
             if run_eta:
                 eta_ctrls = {
@@ -678,11 +885,22 @@ def run_causal_suite(
                         "p_perm": paired_permutation_pvalue(pers_v, ref_v, seed=42),
                     }
                 agg_m[m] = entry
+            p_keys = [m for m in methods if "delta_vs_ref" in agg_m[m]]
+            raw_ps = [float(agg_m[m]["delta_vs_ref"]["p_perm"]) for m in p_keys]
+            for m_k, p_h, q_b in zip(p_keys, _holm_bonferroni(raw_ps), _benjamini_hochberg(raw_ps), strict=True):
+                agg_m[m_k]["delta_vs_ref"]["p_holm"] = p_h
+                agg_m[m_k]["delta_vs_ref"]["q_bh"] = q_b
             return {"per_seed": seed_map, "summary": agg_m}
 
-        det_res["tasks"][task] = _agg(det_seeds, ["bc", "calibqd_combined", "calibqd_rmse_only", "calibqd_conformal_only"], "calibqd_combined")
+        det_res["tasks"][task] = _agg(
+            det_seeds,
+            ["bc", "calibqd_combined", "calibqd_rmse_only", "calibqd_conformal_dyn", "calibqd_conformal_only"],
+            "calibqd_combined",
+        )
         mpr_res["tasks"][task] = _agg(mpr_seeds, ["bc", "calibqd_combined", "mpr_matched"], "mpr_matched")
-        adp_res["tasks"][task] = _agg(adp_seeds, ["bc", "calibqd_combined", "calibqd_online_sgd"], "calibqd_online_sgd")
+        adp_res["tasks"][task] = _agg(
+            adp_seeds, ["bc", "calibqd_combined", "calibqd_coupled_ridge", "calibqd_online_sgd"], "calibqd_combined"
+        )
         if run_eta:
             eta_res["tasks"][task] = _agg(
                 eta_seeds, ["bc", "direct_takeover", "eta_0.00", "eta_0.25", "eta_0.50", "eta_1.00"], "eta_0.00"
@@ -690,6 +908,10 @@ def run_causal_suite(
         if run_td3bc:
             td3_res["tasks"][task] = _agg(
                 td3_seeds, ["bc", "calibqd_bc", "td3bc", "calibqd_td3bc", "dt_td3bc"], "td3bc"
+            )
+        if run_qd_cal:
+            qd_cal_res["tasks"][task] = _agg(
+                qd_cal_seeds, ["qd_unpenalized_raw", "qd_split_conformal", "qd_pac_mondrian"], "qd_unpenalized_raw"
             )
 
     paths: dict[str, Path] = {}
@@ -709,22 +931,28 @@ def run_causal_suite(
         p = output_dir / "td3bc_plugin.json"
         _write_json(p, td3_res)
         paths["td3bc_plugin"] = p
+    if run_qd_cal:
+        p = output_dir / "qd_calibration_ablation.json"
+        _write_json(p, qd_cal_res)
+        paths["qd_calibration_ablation"] = p
     return paths
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Run Milestone 3 causal ablations and leak-free calibration checks.")
-    parser.add_argument("--config", type=Path, default=Path("configs/phase2_pilot.json"))
+    parser = argparse.ArgumentParser(description="Run causal ablations, offline QD calibration, and leak-free calibration checks.")
+    parser.add_argument("--config", type=Path, default=Path("configs/positive_eval_locked.json"))
     parser.add_argument("--tasks", nargs="+", default=["walker2d", "hopper", "halfcheetah", "pen"])
     parser.add_argument("--seeds", nargs="+", type=int, default=[0, 1, 2])
     parser.add_argument("--eval-episodes", type=int, default=5)
-    parser.add_argument("--checkpoint-root", type=Path, default=Path("outputs/benchmarks_v2"))
-    parser.add_argument("--dataset-cache-dir", type=Path, default=Path("outputs/benchmarks_v2/.dataset_cache"))
-    parser.add_argument("--output-dir", type=Path, default=Path("outputs/m3_ablations"))
+    parser.add_argument("--checkpoint-root", type=Path, default=Path("outputs/benchmarks_heldout"))
+    parser.add_argument("--dataset-cache-dir", type=Path, default=Path("outputs/benchmarks_heldout/.dataset_cache"))
+    parser.add_argument("--output-dir", type=Path, default=Path("outputs/ablations_heldout"))
+    parser.add_argument("--perturbation-suite", type=str, default="full", choices=["standard", "moderate", "faults", "all", "full"])
     parser.add_argument("--skip-calibration", action="store_true")
     parser.add_argument("--skip-causal", action="store_true")
     parser.add_argument("--skip-td3bc", action="store_true")
     parser.add_argument("--skip-eta", action="store_true")
+    parser.add_argument("--skip-qd-cal", action="store_true")
     args = parser.parse_args(argv)
 
     raw_cfg = json.loads(args.config.read_text(encoding="utf-8"))
@@ -757,6 +985,8 @@ def main(argv: list[str] | None = None) -> int:
             eval_episodes=args.eval_episodes,
             run_td3bc=not args.skip_td3bc,
             run_eta=not args.skip_eta,
+            run_qd_cal=not args.skip_qd_cal,
+            perturbation_suite=args.perturbation_suite,
         )
         print("Saved Milestone 3 causal reports:", {k: str(v) for k, v in paths.items()}, flush=True)
     return 0

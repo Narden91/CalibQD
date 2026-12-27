@@ -13,13 +13,20 @@ from typing import Any
 import numpy as np
 import torch
 
-from calibqd.agent import DualProcessAgent
+from calibqd.agent import CoupledFeatureRidgeAdapter, DualProcessAgent
 from calibqd.baselines import (
     AlwaysOnMPCBaseline,
     DirectTakeoverBaseline,
+    MatchedMultiPolicyRouterBaseline,
     OnlineSGDDynamicsAdapter,
 )
-from calibqd.checkpoints import load_world_model_stage
+from calibqd.checkpoints import (
+    load_actor_stage,
+    load_archive_stage,
+    load_calibrators_stage,
+    load_priors_stage,
+    load_world_model_stage,
+)
 from calibqd.config import CalibQDConfig
 from calibqd.datasets import (
     compute_train_desc_ranges,
@@ -27,6 +34,7 @@ from calibqd.datasets import (
     get_task_hooks,
     get_tensor_descriptor_fn,
     load_minari_episodes,
+    sample_calibration_slices,
     sample_initial_states,
     sample_uniform_state_actions,
     sample_uniform_states,
@@ -38,7 +46,11 @@ from calibqd.environments import (
     get_task_perturbations,
     make_perturbed_env,
 )
-from calibqd.metrics import fit_calibrators
+from calibqd.metrics import (
+    compute_bootstrapped_td_targets,
+    evaluate_uncertainty_ranking,
+    fit_calibrators,
+)
 from calibqd.policy import LatentActor, distill_archive, train_base_bc_policy
 from calibqd.qd import PolicySpec, compute_bc_descriptor, evolve_repertoire
 from calibqd.world_model import ValueEnsemble, set_seed
@@ -60,6 +72,11 @@ TASK_DATASETS: dict[str, list[str]] = {
         "mujoco/halfcheetah/expert-v0",
     ],
     "pen": ["D4RL/pen/cloned-v2"],
+    "ant": [
+        "mujoco/ant/simple-v0",
+        "mujoco/ant/medium-v0",
+        "mujoco/ant/expert-v0",
+    ],
 }
 
 
@@ -108,10 +125,49 @@ def _measure_agent_latency(
     total_measured = 0
 
     try:
-        ep_idx = 0
+        # Phase 1: Dedicated warmup + explicit Tier-2/Tier-3 CUDA Graph pre-warming.
+        torch.manual_seed(seed)
+        if device.type == "cuda":
+            torch.cuda.manual_seed_all(seed)
         warm_done = 0
+        warm_ep = 0
+        while warm_done < warmup_steps:
+            obs, _ = env.reset(seed=seed + warm_ep)
+            warm_ep += 1
+            if hasattr(agent, "reset_episode"):
+                agent.reset_episode()
+            done = False
+            while not done and warm_done < warmup_steps:
+                s_t = torch.as_tensor(flatten_observation(obs), dtype=torch.float32, device=device)
+                if warm_done == 0 and device.type == "cuda" and hasattr(agent, "_evaluate_niches"):
+                    # Capture Tier-2 and Tier-3 CUDA graphs during warmup so cold capture never leaks into timings.
+                    try:
+                        agent._evaluate_niches(s_t)
+                        if hasattr(agent, "plan_mppi") and hasattr(agent, "archive_descriptors"):
+                            agent.plan_mppi(s_t, agent.archive_descriptors[0].to(device=device))
+                        if hasattr(agent, "reset_episode"):
+                            agent.reset_episode()
+                    except Exception:
+                        pass
+                action_t, _ = agent.act(s_t)
+                act_np = action_t.detach().cpu().numpy().astype(np.float32)
+                next_obs, reward, terminated, truncated, _ = env.step(act_np)
+                done = bool(terminated or truncated)
+                if hasattr(agent, "observe_transition"):
+                    ns_t = torch.as_tensor(flatten_observation(next_obs), dtype=torch.float32, device=device)
+                    agent.observe_transition(s_t, action_t, float(reward), ns_t)
+                obs = next_obs
+                warm_done += 1
+        _sync_device(device)
+
+        # Phase 2: Strictly reset environment, agent state, and RNG before timed measurement.
+        meas_seed_base = seed + 10_000
+        torch.manual_seed(meas_seed_base)
+        if device.type == "cuda":
+            torch.cuda.manual_seed_all(meas_seed_base)
+        ep_idx = 0
         while total_measured < measured_steps:
-            obs, _ = env.reset(seed=seed + ep_idx)
+            obs, _ = env.reset(seed=meas_seed_base + ep_idx)
             ep_idx += 1
             if hasattr(agent, "reset_episode"):
                 agent.reset_episode()
@@ -137,20 +193,17 @@ def _measure_agent_latency(
                     _sync_device(device)
                     t_obs = (time.perf_counter() - t1) * 1000.0
 
-                if warm_done < warmup_steps:
-                    warm_done += 1
-                else:
-                    act_ms.append(t_act)
-                    obs_ms.append(t_obs)
-                    step_ms.append(t_act + t_obs)
-                    mode = getattr(info, "mode", None)
-                    if mode is None and isinstance(info, dict):
-                        mode = info.get("mode")
-                    if isinstance(mode, str) and mode.startswith("system2"):
-                        s2_steps += 1
-                    elif mode == "niche_switch":
-                        sw_steps += 1
-                    total_measured += 1
+                act_ms.append(t_act)
+                obs_ms.append(t_obs)
+                step_ms.append(t_act + t_obs)
+                mode = getattr(info, "mode", None)
+                if mode is None and isinstance(info, dict):
+                    mode = info.get("mode")
+                if isinstance(mode, str) and mode.startswith("system2"):
+                    s2_steps += 1
+                elif mode == "niche_switch":
+                    sw_steps += 1
+                total_measured += 1
                 obs = next_obs
     finally:
         env.close()
@@ -192,6 +245,9 @@ def _profile_backend(
     prior_pol_meta: dict[str, Any],
     calibrator: Any,
     arch_descs_cpu: torch.Tensor,
+    elites_with_bc_np: np.ndarray | None,
+    descs_with_bc_np: np.ndarray | None,
+    policy_spec: PolicySpec,
     cfg: CalibQDConfig,
     uncertainty_source: str,
     nominal_pert: DynamicsPerturbation,
@@ -265,6 +321,22 @@ def _profile_backend(
             shifted_pert,
         ),
         (
+            "sp_mppi_s1_shifted",
+            AlwaysOnMPCBaseline(
+                wm,
+                arch_descs[0],
+                config=ag_cfg,
+                beta_uncertainty=ag_cfg.mppi_beta_uncertainty,
+                adapt_residual=False,
+                base_policy=nom_pol,
+                warmstart_from_base=True,
+                replan_stride=1,
+                mppi_noise_sigma=ag_cfg.mppi_noise_sigma,
+                mppi_action_prior_weight=ag_cfg.mppi_action_prior_weight,
+            ),
+            shifted_pert,
+        ),
+        (
             "sp_mppi_s2_shifted",
             AlwaysOnMPCBaseline(
                 wm,
@@ -275,8 +347,30 @@ def _profile_backend(
                 base_policy=nom_pol,
                 warmstart_from_base=True,
                 replan_stride=2,
-                mppi_noise_sigma=0.12,
-                mppi_action_prior_weight=35.0,
+                mppi_noise_sigma=ag_cfg.mppi_noise_sigma,
+                mppi_action_prior_weight=ag_cfg.mppi_action_prior_weight,
+            ),
+            shifted_pert,
+        ),
+        (
+            "calibqd_coupled_ridge_shifted",
+            DualProcessAgent(
+                actor,
+                wm,
+                calibrator,
+                arch_descs,
+                config=ag_cfg,
+                uncertainty_source=uncertainty_source,
+                nominal_policy=nom_pol,
+                residual_adapter=CoupledFeatureRidgeAdapter(
+                    state_dim=wm.state_dim,
+                    action_dim=wm.action_dim,
+                    buffer_size=ag_cfg.residual_buffer_size,
+                    min_steps=ag_cfg.residual_min_steps,
+                    ridge_lambda=ag_cfg.ridge_lambda,
+                    delta_std=delta_std,
+                    seed=seed,
+                ),
             ),
             shifted_pert,
         ),
@@ -303,6 +397,24 @@ def _profile_backend(
             shifted_pert,
         ),
     ]
+    if elites_with_bc_np is not None and descs_with_bc_np is not None:
+        specs.append(
+            (
+                "mpr_matched_shifted",
+                MatchedMultiPolicyRouterBaseline(
+                    wm,
+                    elites_with_bc_np,
+                    descs_with_bc_np,
+                    policy_spec,
+                    calibrator,
+                    config=ag_cfg,
+                    uncertainty_source=uncertainty_source,
+                    base_policy=prior_pol,
+                    nominal_policy=nom_pol,
+                ),
+                shifted_pert,
+            )
+        )
 
     out: dict[str, Any] = {
         "backend": backend_name,
@@ -329,24 +441,27 @@ def _profile_backend(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Profile CalibQD GPU + CPU end-to-end latency.")
-    parser.add_argument("--config", type=str, default="configs/phase2_pilot.json")
+    parser.add_argument("--config", type=str, default="configs/positive_eval_locked.json")
     parser.add_argument("--task", type=str, default="walker2d", choices=sorted(TASK_DATASETS))
-    parser.add_argument("--checkpoint-root", type=str, default="outputs/benchmarks_v2")
-    parser.add_argument("--dataset-cache-dir", type=str, default="outputs/benchmarks_v2/.dataset_cache")
+    parser.add_argument("--checkpoint-root", type=str, default="outputs/benchmarks_heldout")
+    parser.add_argument("--dataset-cache-dir", type=str, default="outputs/benchmarks_heldout/.dataset_cache")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--warmup-steps", type=int, default=120)
     parser.add_argument("--steps", type=int, default=300)
     parser.add_argument("--cpu-threads", type=int, nargs="+", default=[1, 4])
     parser.add_argument("--skip-gpu", action="store_true")
-    parser.add_argument("--output", type=str, default="outputs/m3_ablations/latency_profile.json")
+    parser.add_argument("--output", type=str, default="outputs/ablations_heldout/latency_profile.json")
     args = parser.parse_args()
 
+    raw_cfg = json.loads(Path(args.config).read_text(encoding="utf-8"))
     cfg = CalibQDConfig.from_json(args.config)
     set_seed(args.seed)
     train_dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
+    ds_ids = raw_cfg.get("datasets", {}).get(args.task, TASK_DATASETS[args.task])
+    splits_cfg = raw_cfg.get("splits", {"train_frac": 0.80, "cal_frac": 0.15})
     episodes, env_id, env_kwargs = load_minari_episodes(
-        dataset_ids=TASK_DATASETS[args.task],
+        dataset_ids=ds_ids,
         task=args.task,
         gamma=cfg.world_model.gamma,
         min_episode_length=cfg.world_model.horizon,
@@ -354,10 +469,15 @@ def main() -> None:
     )
     desc_fn, _ = get_task_hooks(args.task)
     tensor_desc_fn = get_tensor_descriptor_fn(args.task)
-    split = split_episodes(episodes, train_frac=0.80, cal_frac=0.15, seed=args.seed)
+    split = split_episodes(
+        episodes,
+        train_frac=float(splits_cfg.get("train_frac", 0.80)),
+        cal_frac=float(splits_cfg.get("cal_frac", 0.15)),
+        seed=args.seed,
+    )
     rng_sp = np.random.default_rng(args.seed)
     perm = rng_sp.permutation(len(split.train))
-    n_val = max(1, round(0.10 * len(split.train)))
+    n_val = max(1, round(float(raw_cfg.get("training_priors", {}).get("wm_val_frac", 0.10)) * len(split.train)))
     wm_val_eps = [split.train[int(i)] for i in perm[:n_val]]
     wm_train_eps = [split.train[int(i)] for i in perm[n_val:]]
 
@@ -367,103 +487,198 @@ def main() -> None:
     assert wm is not None
     wm.eval()
 
-    src = "value" if args.task == "pen" else "rms"
-    cals = fit_calibrators(
-        wm,
-        split.cal,
-        cfg,
-        np.random.default_rng(args.seed + 3),
-        train_dev,
-        desc_fn,
-        sources=(src,),
-        val_episodes=wm_val_eps,
-        use_mc_targets_for_horizon=True,
+    # Load locked Stage-3a/3b/4/5 checkpoints directly so latency profiling measures the real locked model.
+    cals = None
+    cal_file = ck_dir / "calibrators.json"
+    if cal_file.is_file():
+        try:
+            cal_meta = json.loads(cal_file.read_text(encoding="utf-8"))
+            if isinstance(cal_meta, dict) and "fingerprint" in cal_meta:
+                cals = load_calibrators_stage(ck_dir, str(cal_meta["fingerprint"]))
+        except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError):
+            cals = None
+    if cals is None:
+        cals = fit_calibrators(
+            wm,
+            split.cal,
+            cfg,
+            np.random.default_rng(args.seed + 3),
+            train_dev,
+            desc_fn,
+            sources=("value", "state_delta", "max", "rms"),
+            val_episodes=wm_val_eps,
+            use_mc_targets_for_horizon=True,
+        )
+    w = cfg.world_model.online_window
+    val_sl = sample_calibration_slices(
+        wm_val_eps,
+        horizon=w,
+        rng=np.random.default_rng(args.seed + 5),
+        device=train_dev,
+        descriptor_fn=desc_fn,
+        gamma=cfg.world_model.gamma,
     )
+    val_td = compute_bootstrapped_td_targets(wm, val_sl, cfg.world_model.gamma)
+    rhos = {
+        s_k: float(
+            evaluate_uncertainty_ranking(
+                wm, c_obj, horizon=w, slices=val_sl, gamma=cfg.world_model.gamma, uncertainty_source=s_k, precomputed_td=val_td
+            )["spearman_rho"][s_k]
+            or -1.0
+        )
+        for s_k, c_obj in cals.items()
+    }
+    src = max(rhos, key=lambda k: rhos[k])
     cal = cals[src]
 
-    bc_eps = filter_top_return_episodes(wm_train_eps, top_quantile=0.20)
-    bc_s, bc_a = sample_uniform_state_actions(bc_eps, max_samples=60_000, rng=np.random.default_rng(args.seed + 7))
-    nom_pol, _ = train_base_bc_policy(
-        wm,
-        torch.as_tensor(bc_s, dtype=torch.float32, device=train_dev),
-        torch.as_tensor(bc_a, dtype=torch.float32, device=train_dev),
-        hidden_dim=256,
-        epochs=25,
-        batch_size=512,
-        seed=args.seed,
-        use_raw_state=True,
-        cosine_lr=True,
-        fit_obs_norm_from_data=True,
-    )
-    pr_s, pr_a = sample_uniform_state_actions(wm_train_eps, max_samples=40_000, rng=np.random.default_rng(args.seed + 17))
-    prior_pol, _ = train_base_bc_policy(
-        wm,
-        torch.as_tensor(pr_s, dtype=torch.float32, device=train_dev),
-        torch.as_tensor(pr_a, dtype=torch.float32, device=train_dev),
-        hidden_dim=256,
-        epochs=15,
-        batch_size=512,
-        seed=args.seed + 1,
-        use_raw_state=True,
-        cosine_lr=True,
-        fit_obs_norm_from_data=True,
-    )
-    qd_cfg = replace(cfg.qd, desc_ranges=compute_train_desc_ranges(wm_train_eps), iterations=25)
-    policy_spec = PolicySpec(
-        cfg.world_model.latent_dim,
-        8,
-        int(episodes[0].actions.shape[1]),
-        action_scale=1.0,
-        residual_scale=qd_cfg.residual_scale,
-    )
-    start_states = torch.as_tensor(
-        sample_initial_states(wm_train_eps, count=16, rng=np.random.default_rng(args.seed + 8)),
-        dtype=torch.float32,
-        device=train_dev,
-    )
-    qd, hist = evolve_repertoire(
-        wm,
-        cal,
-        start_states,
-        policy_spec,
-        tensor_desc_fn,
-        qd_cfg,
-        cfg.world_model.horizon,
-        seed=args.seed,
-        uncertainty_source=src,
-        require_state_anchor=True,
-        base_policy=prior_pol,
-        nominal_policy=nom_pol,
-    )
-    sols, descs, objs = qd.elites()
-    if sols.shape[0] > 0:
-        order = np.argsort(objs)[::-1]
-        sols, descs = sols[order], descs[order]
-    c_bc = hist.get("bc_descriptor")
-    if c_bc is None:
-        c_bc = compute_bc_descriptor(wm, cal, start_states, policy_spec, tensor_desc_fn, cfg.world_model.horizon, src, nom_pol)
-    c_bc_t = torch.as_tensor(np.asarray(c_bc, dtype=np.float32).reshape(-1), dtype=torch.float32, device=train_dev)
-    actor = LatentActor(
-        cfg.world_model.latent_dim,
-        int(c_bc_t.shape[0]),
-        int(episodes[0].actions.shape[1]),
-        hidden_dim=cfg.world_model.hidden_dim,
-        base_policy=prior_pol,
-        residual_scale=qd_cfg.residual_scale,
-    ).to(train_dev)
-    if sols.shape[0] > 0:
-        distill_s = torch.as_tensor(
-            sample_uniform_states(wm_train_eps, max_states=10_000, rng=np.random.default_rng(args.seed + 6)),
+    nom_pol = None
+    prior_pol = None
+    priors_file = ck_dir / "priors.pt"
+    if priors_file.is_file():
+        try:
+            p_raw = torch.load(priors_file, map_location=train_dev, weights_only=True)
+            if isinstance(p_raw, dict) and "fingerprint" in p_raw:
+                loaded_p = load_priors_stage(ck_dir, str(p_raw["fingerprint"]), train_dev)
+                if loaded_p is not None:
+                    nom_pol, prior_pol = loaded_p
+        except (OSError, RuntimeError, KeyError, TypeError, ValueError):
+            nom_pol = prior_pol = None
+    if nom_pol is None or prior_pol is None:
+        priors_cfg = raw_cfg.get("training_priors", {})
+        bc_eps = filter_top_return_episodes(wm_train_eps, top_quantile=float(priors_cfg.get("nom_bc_top_quantile", 0.20)))
+        bc_s, bc_a = sample_uniform_state_actions(
+            bc_eps, max_samples=int(priors_cfg.get("nom_bc_max_samples", 200_000)), rng=np.random.default_rng(args.seed + 7)
+        )
+        nom_pol, _ = train_base_bc_policy(
+            wm,
+            torch.as_tensor(bc_s, dtype=torch.float32, device=train_dev),
+            torch.as_tensor(bc_a, dtype=torch.float32, device=train_dev),
+            hidden_dim=int(priors_cfg.get("nom_bc_hidden_dim", 256)),
+            epochs=int(priors_cfg.get("nom_bc_epochs", 60)),
+            batch_size=int(priors_cfg.get("nom_bc_batch_size", 512)),
+            seed=args.seed,
+            use_raw_state=True,
+            cosine_lr=True,
+            fit_obs_norm_from_data=True,
+        )
+        pr_s, pr_a = sample_uniform_state_actions(
+            wm_train_eps,
+            max_samples=int(priors_cfg.get("prior_bc_max_samples", 120_000)),
+            rng=np.random.default_rng(args.seed + 17),
+        )
+        prior_pol, _ = train_base_bc_policy(
+            wm,
+            torch.as_tensor(pr_s, dtype=torch.float32, device=train_dev),
+            torch.as_tensor(pr_a, dtype=torch.float32, device=train_dev),
+            hidden_dim=int(priors_cfg.get("prior_bc_hidden_dim", 256)),
+            epochs=int(priors_cfg.get("prior_bc_epochs", 40)),
+            batch_size=int(priors_cfg.get("prior_bc_batch_size", 512)),
+            seed=args.seed + 1,
+            use_raw_state=bool(priors_cfg.get("prior_use_raw_state", True)),
+            cosine_lr=True,
+            fit_obs_norm_from_data=bool(priors_cfg.get("prior_use_raw_state", True)),
+        )
+
+    arch_loaded = None
+    arch_meta_file = ck_dir / "archive_meta.json"
+    if arch_meta_file.is_file():
+        try:
+            a_meta = json.loads(arch_meta_file.read_text(encoding="utf-8"))
+            if isinstance(a_meta, dict) and "fingerprint" in a_meta:
+                arch_loaded = load_archive_stage(ck_dir, str(a_meta["fingerprint"]))
+        except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError):
+            arch_loaded = None
+
+    if arch_loaded is not None:
+        sols = arch_loaded["solutions"]
+        descs = arch_loaded["descriptors"]
+        c_bc_np = np.asarray(arch_loaded["bc_descriptor"], dtype=np.float32).reshape(-1)
+        policy_spec = arch_loaded["policy_spec"]
+    else:
+        qd_cfg = replace(cfg.qd, desc_ranges=compute_train_desc_ranges(wm_train_eps))
+        policy_spec = PolicySpec(
+            cfg.world_model.latent_dim,
+            8,
+            int(episodes[0].actions.shape[1]),
+            action_scale=1.0,
+            residual_scale=qd_cfg.residual_scale,
+        )
+        start_states = torch.as_tensor(
+            sample_initial_states(wm_train_eps, count=16, rng=np.random.default_rng(args.seed + 8)),
             dtype=torch.float32,
             device=train_dev,
         )
-        distill_archive(
-            actor, wm, sols, descs, distill_s, policy_spec, replace(cfg.train, distill_epochs=5),
-            seed=args.seed, base_policy=prior_pol,
+        qd, hist = evolve_repertoire(
+            wm,
+            cal,
+            start_states,
+            policy_spec,
+            tensor_desc_fn,
+            qd_cfg,
+            cfg.world_model.horizon,
+            seed=args.seed,
+            uncertainty_source=src,
+            require_state_anchor=True,
+            base_policy=prior_pol,
+            nominal_policy=nom_pol,
         )
-        arch_descs_cpu = torch.cat([c_bc_t.unsqueeze(0), torch.as_tensor(descs, dtype=torch.float32, device=train_dev)], dim=0).cpu()
+        sols, descs, objs = qd.elites()
+        if sols.shape[0] > 0:
+            order = np.argsort(objs)[::-1]
+            sols, descs = sols[order], descs[order]
+        c_bc = hist.get("bc_descriptor")
+        if c_bc is None:
+            c_bc = compute_bc_descriptor(wm, cal, start_states, policy_spec, tensor_desc_fn, cfg.world_model.horizon, src, nom_pol)
+        c_bc_np = np.asarray(c_bc, dtype=np.float32).reshape(-1)
+
+    c_bc_t = torch.as_tensor(c_bc_np, dtype=torch.float32, device=train_dev)
+    zero_param = np.zeros(policy_spec.param_dim, dtype=np.float32)
+    elites_with_bc_np = (
+        np.concatenate([zero_param[None, :], np.asarray(sols, dtype=np.float32)], axis=0)
+        if sols.shape[0] > 0
+        else None
+    )
+    descs_with_bc_np = (
+        np.concatenate([c_bc_np[None, :], np.asarray(descs, dtype=np.float32)], axis=0)
+        if sols.shape[0] > 0
+        else None
+    )
+
+    actor_loaded = None
+    actor_file = ck_dir / "actor.pt"
+    if actor_file.is_file():
+        try:
+            act_raw = torch.load(actor_file, map_location=train_dev, weights_only=True)
+            if isinstance(act_raw, dict) and "fingerprint" in act_raw:
+                actor_loaded = load_actor_stage(ck_dir, str(act_raw["fingerprint"]), train_dev, base_policy=prior_pol)
+        except (OSError, RuntimeError, KeyError, TypeError, ValueError):
+            actor_loaded = None
+    if actor_loaded is not None:
+        actor, arch_descs_t = actor_loaded
+        arch_descs_cpu = arch_descs_t.detach().cpu()
     else:
-        arch_descs_cpu = c_bc_t.unsqueeze(0).cpu()
+        actor = LatentActor(
+            cfg.world_model.latent_dim,
+            int(c_bc_t.shape[0]),
+            int(episodes[0].actions.shape[1]),
+            hidden_dim=cfg.world_model.hidden_dim,
+            base_policy=prior_pol,
+            residual_scale=cfg.qd.residual_scale,
+        ).to(train_dev)
+        if sols.shape[0] > 0:
+            distill_s = torch.as_tensor(
+                sample_uniform_states(wm_train_eps, max_states=20_000, rng=np.random.default_rng(args.seed + 6)),
+                dtype=torch.float32,
+                device=train_dev,
+            )
+            distill_archive(
+                actor, wm, sols, descs, distill_s, policy_spec, cfg.train,
+                seed=args.seed, base_policy=prior_pol,
+            )
+            arch_descs_cpu = torch.cat([c_bc_t.unsqueeze(0), torch.as_tensor(descs, dtype=torch.float32, device=train_dev)], dim=0).cpu()
+        else:
+            arch_descs_cpu = c_bc_t.unsqueeze(0).cpu()
+    actor.eval()
 
     perts = get_task_perturbations(args.task, "all")
     nominal_pert = next(p for p in perts if p.name == "nominal")
@@ -520,6 +735,9 @@ def main() -> None:
             prior_pol_meta=prior_pol_meta,
             calibrator=cal,
             arch_descs_cpu=arch_descs_cpu,
+            elites_with_bc_np=elites_with_bc_np,
+            descs_with_bc_np=descs_with_bc_np,
+            policy_spec=policy_spec,
             cfg=cfg,
             uncertainty_source=src,
             nominal_pert=nominal_pert,
@@ -546,6 +764,9 @@ def main() -> None:
             prior_pol_meta=prior_pol_meta,
             calibrator=cal,
             arch_descs_cpu=arch_descs_cpu,
+            elites_with_bc_np=elites_with_bc_np,
+            descs_with_bc_np=descs_with_bc_np,
+            policy_spec=policy_spec,
             cfg=cfg,
             uncertainty_source=src,
             nominal_pert=nominal_pert,

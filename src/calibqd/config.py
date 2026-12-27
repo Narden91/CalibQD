@@ -137,14 +137,27 @@ class AgentConfig:
     mppi_action_prior_weight: float = 0.0
     mppi_prior_drift_decay: float = 0.0
     mppi_receding_blend: float = 0.25
-    # Kept for config schema compatibility; CUSUM applies unconditional Bonferroni for t > 2w.
-    cusum_dyn_rmse_gate_ratio: float = 1.0
     s2_replan_stride: int = 1
     switch_margin_uncertainty_scale: float = 0.0
     probe_nominal_every_windows: int = 0
     probe_nominal_margin: float = 0.0
     tier3_first_steps: int = 0
     detector_mode: str = "combined"
+    # Controller, detector, and adapter options (defaults keep minimal baseline behavior).
+    symmetric_alert_exit: bool = False
+    disable_extreme_td_bypass: bool = False
+    mppi_include_prior_sample: bool = False
+    mppi_decouple_temp_from_prior: bool = False
+    tier2_defer_mppi_on_reject: bool = False
+    tier2_reject_cooldown_windows: int = 0
+    tier2_prune_top_k: int = 0
+    tier2_differential_margin: bool = False
+    probe_require_nominal_dyn_clean: bool = False
+    residual_bias_reg_lambda: float = 0.0
+    residual_bias_clip_sigma: float = 0.0
+    residual_drift_min_steps: int = 0
+    adapter_type: str = "diagonal_affine"
+    use_explicit_elite_bank: bool = False
 
     def __post_init__(self) -> None:
         if not 0.0 < self.gamma <= 1.0:
@@ -203,8 +216,6 @@ class AgentConfig:
             raise ValueError("mppi_prior_drift_decay must be finite and non-negative.")
         if not math.isfinite(self.mppi_receding_blend) or not (0.0 <= self.mppi_receding_blend <= 1.0):
             raise ValueError("mppi_receding_blend must lie in [0, 1].")
-        if not math.isfinite(self.cusum_dyn_rmse_gate_ratio) or self.cusum_dyn_rmse_gate_ratio < 0.0:
-            raise ValueError("cusum_dyn_rmse_gate_ratio must be finite and non-negative.")
         if isinstance(self.s2_replan_stride, bool) or self.s2_replan_stride < 1:
             raise ValueError("s2_replan_stride must be an integer >= 1.")
         if (
@@ -218,9 +229,25 @@ class AgentConfig:
             raise ValueError("probe_nominal_margin must be finite and non-negative.")
         if isinstance(self.tier3_first_steps, bool) or self.tier3_first_steps < 0:
             raise ValueError("tier3_first_steps must be an integer >= 0.")
-        if self.detector_mode not in {"combined", "rmse_only", "conformal_only"}:
+        if self.detector_mode not in {"combined", "rmse_only", "conformal_only", "conformal_dyn"}:
             raise ValueError(
-                f"detector_mode must be 'combined', 'rmse_only', or 'conformal_only'; got {self.detector_mode!r}."
+                "detector_mode must be 'combined', 'rmse_only', 'conformal_only', or 'conformal_dyn'; "
+                f"got {self.detector_mode!r}."
+            )
+        if isinstance(self.tier2_reject_cooldown_windows, bool) or self.tier2_reject_cooldown_windows < 0:
+            raise ValueError("tier2_reject_cooldown_windows must be an integer >= 0.")
+        if isinstance(self.tier2_prune_top_k, bool) or self.tier2_prune_top_k < 0:
+            raise ValueError("tier2_prune_top_k must be an integer >= 0.")
+        if not math.isfinite(self.residual_bias_reg_lambda) or self.residual_bias_reg_lambda < 0.0:
+            raise ValueError("residual_bias_reg_lambda must be finite and >= 0.")
+        if not math.isfinite(self.residual_bias_clip_sigma) or self.residual_bias_clip_sigma < 0.0:
+            raise ValueError("residual_bias_clip_sigma must be finite and >= 0.")
+        if isinstance(self.residual_drift_min_steps, bool) or self.residual_drift_min_steps < 0:
+            raise ValueError("residual_drift_min_steps must be an integer >= 0.")
+        if self.adapter_type not in {"diagonal_affine", "coupled_ridge", "online_sgd"}:
+            raise ValueError(
+                "adapter_type must be 'diagonal_affine', 'coupled_ridge', or 'online_sgd'; "
+                f"got {self.adapter_type!r}."
             )
 
 

@@ -18,12 +18,17 @@
     ],
     "pen": [
       "D4RL/pen/cloned-v2"
+    ],
+    "ant": [
+      "mujoco/ant/simple-v0",
+      "mujoco/ant/medium-v0",
+      "mujoco/ant/expert-v0"
     ]
   },
   "splits": {
-    "train_frac": 0.80,
+    "train_frac": 0.70,
     "cal_frac": 0.15,
-    "test_frac": 0.05
+    "test_frac": 0.15
   },
   "world_model": {
     "latent_dim": 64,
@@ -79,12 +84,11 @@
     "mppi_beta_uncertainty": 1.0,
     "confirm_windows": 2,
     "switch_margin": 0.0,
-    "switch_margin_uncertainty_scale": 2.0,
-    "probe_nominal_every_windows": 2,
+    "switch_margin_uncertainty_scale": 1.5,
+    "probe_nominal_every_windows": 3,
     "probe_nominal_margin": 0.0,
     "tier3_first_steps": 10,
     "rollback_clean_windows": 3,
-    "cusum_dyn_rmse_gate_ratio": 0.75,
     "conformal_cusum_kappa": 0.30,
     "conformal_cusum_drift": 0.10,
     "conformal_cusum_threshold": 2.8,
@@ -92,7 +96,21 @@
     "mppi_reward_adapt": true,
     "mppi_value_discount_under_shift": 0.5,
     "s2_replan_stride": 2,
-    "detector_mode": "combined"
+    "detector_mode": "conformal_dyn",
+    "symmetric_alert_exit": true,
+    "disable_extreme_td_bypass": true,
+    "mppi_include_prior_sample": true,
+    "mppi_decouple_temp_from_prior": true,
+    "tier2_defer_mppi_on_reject": true,
+    "tier2_reject_cooldown_windows": 2,
+    "tier2_prune_top_k": 12,
+    "tier2_differential_margin": true,
+    "probe_require_nominal_dyn_clean": true,
+    "residual_bias_reg_lambda": 2.0,
+    "residual_bias_clip_sigma": 2.5,
+    "residual_drift_min_steps": 15,
+    "adapter_type": "coupled_ridge",
+    "use_explicit_elite_bank": true
   },
   "train": {
     "batch_size": 128,
@@ -123,6 +141,9 @@
     "prior_return_weighted_beta": 1.5,
     "conditional_decouple_coverage": 0.40,
     "qd_start_states_count": 16,
+    "use_mid_states": true,
+    "qd_mid_states_count": 16,
+    "horizon_matched_desc_ranges": true,
     "policy_hidden_dim": 8,
     "policy_action_scale": 1.0,
     "distill_max_states": 20000,
@@ -135,6 +156,6 @@
     "mppi_noise_sigma": 0.12,
     "mppi_action_prior_weight": 35.0,
     "receding_blend": 0.25,
-    "replan_stride": 2
+    "replan_stride": 1
   }
 }

@@ -113,9 +113,20 @@ def paired_permutation_pvalue(
     if np.all(diffs == 0.0):
         return 1.0
 
+    threshold = obs_stat - 1e-12 * max(obs_stat, 1.0)
+    # Exact 2^n sign-flip enumeration for small seed counts (n <= 12) removes Monte Carlo jitter.
+    if diffs.size <= 12:
+        n_bits = diffs.size
+        n_total = 1 << n_bits
+        ints = np.arange(n_total, dtype=np.uint32)[:, None]
+        bits = (ints >> np.arange(n_bits, dtype=np.uint32)[None, :]) & 1
+        signs = bits.astype(np.int8) * 2 - 1
+        perm_stats = np.abs((signs * diffs[None, :]).mean(axis=1))
+        hits = int(np.sum(perm_stats >= threshold))
+        return float(hits / n_total)
+
     rng = np.random.default_rng(seed)
     chunk_size = max(1, min(n_resamples, 5_000_000 // diffs.size))
-    threshold = obs_stat - 1e-12 * max(obs_stat, 1.0)
     hits = 0
     done = 0
     while done < n_resamples:

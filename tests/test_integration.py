@@ -813,7 +813,7 @@ def test_stage_checkpoints_roundtrip_invalidation_and_cuda_graph_parity(
     for fname in ("world_model.pt", "calibrators.json", "priors.pt", "archive.npz", "archive_meta.json", "actor.pt"):
         assert (ckpt_dir / fname).is_file(), f"Missing stage artifact {fname}"
     assert mirror_wm.is_file()
-    # Flat mirror must stay directly readable by legacy load_checkpoint().
+    # Flat mirror must stay directly readable by load_checkpoint().
     wm_mirror = load_checkpoint(mirror_wm, torch.device("cpu"))
     assert wm_mirror.state_dim == 17
     assert wm_mirror.action_dim == 6
@@ -947,7 +947,7 @@ def test_run_ablations_end_to_end_stage_reuse_and_resume(
     }
     cfg_path.write_text(json.dumps(cfg_json), encoding="utf-8")
 
-    bench_dir = tmp_path / "benchmarks_v2"
+    bench_dir = tmp_path / "benchmarks_heldout"
     ckpt_dir = bench_dir / "walker2d" / "checkpoints" / "seed_0"
 
     class _DummyActionSpace:

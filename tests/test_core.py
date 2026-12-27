@@ -1226,15 +1226,17 @@ def test_vector_actuator_faults_and_onset_wrapper() -> None:
     p_vec = DynamicsPerturbation("vec", actuator_gain=np.array([1.0, 0.0, 0.2]), fault_onset_step=2)
     assert p_vec.actuator_gain == (1.0, 0.0, 0.2)
 
-    for task in ("walker2d", "hopper", "halfcheetah", "pen"):
+    for task in ("walker2d", "hopper", "halfcheetah", "pen", "ant"):
         std = get_task_perturbations(task, "standard")
         faults = get_task_perturbations(task, "faults")
         all_p = get_task_perturbations(task, "all")
+        full_p = get_task_perturbations(task, "full")
         assert all_p == std + faults
+        assert len(full_p) > len(all_p)
         assert len(faults) >= 2
     assert any(p.fault_onset_step == 40 < 100 for p in get_task_perturbations("pen", "faults"))
     with pytest.raises(ValueError, match="Unsupported task"):
-        get_task_perturbations("ant", "all")
+        get_task_perturbations("unknown_task", "all")
     with pytest.raises(ValueError, match="Unsupported perturbation suite"):
         get_task_perturbations("walker2d", "unknown")
 
@@ -1914,7 +1916,7 @@ def test_residual_adapter_ring_buffer_dirty_and_lazy_reward(monkeypatch: pytest.
     assert dropped == 2  # Drops idx 0 (0.05) and idx 2 (0.02); retains idx 1 (1.2), idx 3 (1.5), and tail idx 4 (min_keep=1).
     assert [float(s[0].item()) for s, _, _ in flusher._buffer] == [1.0, 3.0, 4.0]
 
-    # 3. Legacy linear ridge fallback (nom_delta=None) uses _weights and leaves _affine_gain as None.
+    # 3. Linear ridge fallback (nom_delta=None) uses _weights and leaves _affine_gain as None.
     ridge = ResidualDynamicsAdapter(4, 2, buffer_size=8, min_steps=3, ridge_lambda=1.0)
     for _ in range(4):
         ridge.add(torch.randn(4), torch.randn(2), torch.randn(4), nom_delta=None)
@@ -2057,7 +2059,7 @@ def test_phase0_cusum_unconditional_bonferroni_e_value() -> None:
     assert float(np.mean(p_bonf <= 0.05)) <= 0.052
     assert float(np.mean(e_vals)) < 0.88
 
-    # Verify DualProcessAgent applies unconditional Bonferroni for t > 2w even when cusum_dyn_rmse_gate_ratio is huge.
+    # Verify DualProcessAgent applies unconditional Bonferroni for t > 2w.
     torch.manual_seed(0)
     state_dim, action_dim, desc_dim, latent_dim = 4, 2, 2, 8
     wm = ValueEnsemble(
@@ -2092,7 +2094,6 @@ def test_phase0_cusum_unconditional_bonferroni_e_value() -> None:
         config=AgentConfig(
             online_window=2,
             confirm_windows=5,
-            cusum_dyn_rmse_gate_ratio=10.0,  # Would suppress dyn RMSE under legacy data-dependent gating.
             conformal_cusum_kappa=0.30,
             conformal_cusum_drift=0.05,
             conformal_cusum_threshold=10.0,
@@ -2486,7 +2487,7 @@ def test_phase0_end_to_end_timing_warmup_and_ddof1() -> None:
     assert summary.mean_post_fault_return is None
 
 
-def test_milestone1_servo_perturbation_and_post_fault_return() -> None:
+def test_servo_perturbation_and_post_fault_return() -> None:
     """Verify affine position-servo scaling preserves ctrl equilibrium and sudden faults log post_fault_return."""
     from calibqd.environments import evaluate_agent_in_env
 
@@ -2582,9 +2583,9 @@ def test_milestone1_servo_perturbation_and_post_fault_return() -> None:
     wrapper.close()
 
 
-def test_milestone2_uncertainty_switch_margin_adapted_probing_and_batched_nom_r() -> None:
-    """Verify M2.1 uncertainty-scaled switch margin, periodic adapted nominal probing, and batched _eval_nom_r_slots."""
-    from calibqd.agent import _eval_nom_r_slots
+def test_uncertainty_switch_margin_adapted_probing_and_batched_nom_r() -> None:
+    """Verify uncertainty-scaled switch margin, periodic adapted nominal probing, and batched _eval_nom_r_slots."""
+    from calibqd.adapters import _eval_nom_r_slots
 
     torch.manual_seed(17)
     state_dim, action_dim, desc_dim, latent_dim = 4, 2, 2, 8
@@ -2679,14 +2680,13 @@ def test_milestone2_uncertainty_switch_margin_adapted_probing_and_batched_nom_r(
     assert not ag._switched_from_nominal
 
 
-def test_milestone2_adaptive_desc_ranges_return_weights_and_value_grad_spread() -> None:
-    """Verify M2.2/M2.3 train-only adaptive desc_ranges, stratified return weights, and value-sensitivity spread."""
+def test_adaptive_desc_ranges_return_weights_and_spread_weights_checkpoint() -> None:
+    """Verify train-only adaptive desc_ranges, stratified return weights, and StateDeltaEnsemble spread_weights compat."""
     from calibqd.datasets import (
         compute_train_desc_ranges,
         measure_descriptor_coverage,
         sample_return_weighted_state_actions,
     )
-    from calibqd.world_model import fit_value_sensitivity_weights
 
     rng = np.random.default_rng(23)
     eps: list[Episode] = []
@@ -2706,7 +2706,7 @@ def test_milestone2_adaptive_desc_ranges_return_weights_and_value_grad_spread() 
                 rewards=rew,
                 next_states=st + 0.05,
                 dones=dones,
-                episode_id=f"m2_{i}",
+                episode_id=f"ep_{i}",
                 mc_returns=np.cumsum(rew[::-1])[::-1].copy(),
                 aux_targets=np.zeros((t_len, 2), dtype=np.float32),
                 descriptor=desc,
@@ -2731,7 +2731,7 @@ def test_milestone2_adaptive_desc_ranges_return_weights_and_value_grad_spread() 
     assert w_sub.shape == (150,)
     assert np.all(np.isfinite(w_sub))
 
-    # Value-gradient sensitivity weights concentrate on the state coordinate that drives V(s, c).
+    # Verify StateDeltaEnsemble spread_weights normalization and checkpoint loading when absent.
     torch.manual_seed(0)
     wm = ValueEnsemble(
         state_dim=6,
@@ -2739,35 +2739,21 @@ def test_milestone2_adaptive_desc_ranges_return_weights_and_value_grad_spread() 
         desc_dim=2,
         config=WorldModelConfig(latent_dim=8, hidden_dim=16, ensemble_size=2, horizon=3, online_window=2, use_state_delta_anchor=True),
     )
-    with torch.no_grad():
-        for p in wm.encoder.parameters():
-            p.zero_()
-        # Zero-mean opposite channels ensure LayerNorm preserves gradient strictly on state coord 3.
-        wm.encoder[0].weight[0, 3] = 2.0
-        wm.encoder[0].weight[1, 3] = -2.0
-        for mod in wm.encoder:
-            if isinstance(mod, torch.nn.LayerNorm):
-                mod.weight.fill_(1.0)
-        wm.encoder[3].weight[0, 0] = 1.0
-        wm.encoder[3].weight[1, 1] = -1.0
-        wm.encoder[6].weight[0, 0] = 2.0
-        wm.encoder[6].weight[1, 1] = -2.0
-    tr_s = torch.randn(64, 6)
-    tr_c = torch.rand(64, 2)
-    w_sens = fit_value_sensitivity_weights(wm, tr_s, tr_c, min_weight_frac=0.10)
-    assert float(w_sens.sum().item()) == pytest.approx(1.0, abs=1e-5)
-    assert int(torch.argmax(w_sens).item()) == 3
-    # Verify legacy state_dict without spread_weights still loads cleanly with strict=True.
-    legacy_sd = {k: v for k, v in wm.state_dict().items() if k != "state_delta_anchor.spread_weights"}
-    wm.load_state_dict(legacy_sd, strict=True)
-    assert torch.allclose(wm.state_delta_anchor.spread_weights, torch.full((6,), 1.0 / 6.0))  # type: ignore[union-attr]
+    assert wm.state_delta_anchor is not None
+    wm.state_delta_anchor.set_spread_weights(torch.tensor([1.0, 1.0, 1.0, 5.0, 1.0, 1.0]))
+    assert float(wm.state_delta_anchor.spread_weights.sum().item()) == pytest.approx(1.0, abs=1e-5)
+    assert int(torch.argmax(wm.state_delta_anchor.spread_weights).item()) == 3
+    minimal_sd = {k: v for k, v in wm.state_dict().items() if k != "state_delta_anchor.spread_weights"}
+    wm.load_state_dict(minimal_sd, strict=True)
+    assert torch.allclose(wm.state_delta_anchor.spread_weights, torch.full((6,), 1.0 / 6.0))
 
 
-def test_milestone3_td3bc_detector_modes_online_sgd_and_matched_mpr() -> None:
-    """Verify M3 TD3+BC offline RL, 3-way detector_mode, OnlineSGDDynamicsAdapter, and MatchedMultiPolicyRouterBaseline."""
-    from calibqd.agent import ShiftDetector
-    from calibqd.baselines import MatchedMultiPolicyRouterBaseline, OnlineSGDDynamicsAdapter
+def test_td3bc_detector_modes_online_sgd_and_matched_mpr() -> None:
+    """Verify TD3+BC offline RL, detector modes, OnlineSGDDynamicsAdapter, and MatchedMultiPolicyRouterBaseline."""
+    from calibqd.adapters import OnlineSGDDynamicsAdapter
+    from calibqd.baselines import MatchedMultiPolicyRouterBaseline
     from calibqd.datasets import sample_uniform_transitions
+    from calibqd.detector import ShiftDetector
     from calibqd.policy import train_td3bc_policy
 
     rng = np.random.default_rng(11)
@@ -2787,7 +2773,7 @@ def test_milestone3_td3bc_detector_modes_online_sgd_and_matched_mpr() -> None:
                 rewards=rew,
                 next_states=nxt,
                 dones=dones,
-                episode_id=f"m3_{i}",
+                episode_id=f"td3_{i}",
                 mc_returns=np.cumsum(rew[::-1])[::-1].copy(),
                 aux_targets=np.zeros((t_len, 2), dtype=np.float32),
                 descriptor=np.array([0.4, 0.6], dtype=np.float32),
@@ -2932,6 +2918,202 @@ def test_milestone3_td3bc_detector_modes_online_sgd_and_matched_mpr() -> None:
     assert q_a == pytest.approx(float(q_all[2]), abs=1e-5)
     assert u_n == pytest.approx(float(u_all[0]), abs=1e-5)
     assert u_a == pytest.approx(float(u_all[2]), abs=1e-5)
+
+
+def test_coupled_ridge_defer_eval_bank_mppi_prior_and_descriptors() -> None:
+    """Regression suite for explicit elite bank, prior-anchored MPPI, coupled ridge, deferred Tier 3, and descriptors."""
+    from calibqd.adapters import CoupledFeatureRidgeAdapter, OnlineSGDDynamicsAdapter
+    from calibqd.baselines import MatchedMultiPolicyRouterBaseline
+    from calibqd.datasets import (
+        ant_descriptor,
+        compute_train_desc_ranges,
+        get_tensor_descriptor_fn,
+        pen_descriptor,
+    )
+    from calibqd.mppi import run_mppi_plan_with_mean
+
+    torch.manual_seed(21)
+    state_dim, action_dim, desc_dim, latent_dim = 6, 3, 2, 8
+    wm = ValueEnsemble(
+        state_dim=state_dim,
+        action_dim=action_dim,
+        desc_dim=desc_dim,
+        config=WorldModelConfig(
+            latent_dim=latent_dim,
+            hidden_dim=16,
+            ensemble_size=2,
+            horizon=4,
+            online_window=2,
+            use_state_delta_anchor=True,
+        ),
+    )
+    wm.eval()
+    cal = MondrianEnsembleCalibrator(
+        ConformalConfig(alpha=0.10, pac_delta=0.10, num_strata=4, fallback_strata=2, min_stratum_episodes=40)
+    )
+    # 1. External bin_edges with a tiny PAC-infeasible stratum falls back cleanly (never silent math.inf).
+    preds_cal = np.linspace(0.0, 10.0, 160)
+    targets_cal = preds_cal + 0.1
+    spreads_cal = np.ones(160)
+    cal_dyn = np.linspace(0.05, 0.50, 160)
+    tbl = cal.fit_horizon(
+        2,
+        pred_returns=preds_cal,
+        target_returns=targets_cal,
+        raw_spreads=spreads_cal,
+        bin_edges=np.array([0.05, 5.0, 9.95]),  # tiny edge strata (< min PAC n)
+        dyn_rmse_threshold=0.8,
+        cal_dyn_errs=cal_dyn,
+    )
+    assert np.all(np.isfinite(tbl.scales))
+    p_dyn_lo = cal.conformal_dyn_p_value(2, 5.0, 0.01)
+    p_dyn_hi = cal.conformal_dyn_p_value(2, 5.0, 5.0)
+    assert p_dyn_lo is not None
+    assert p_dyn_hi is not None
+    assert p_dyn_lo > p_dyn_hi
+
+    # 2. MatchedMultiPolicyRouterBaseline puts _EliteBankActor in eval() mode (fixes CUDA Graph guard).
+    spec = PolicySpec(latent_dim=latent_dim, hidden_dim=8, action_dim=action_dim, residual_scale=0.5)
+    elites = torch.zeros(5, spec.param_dim)
+    descs = torch.linspace(0.1, 0.9, 10).reshape(5, 2)
+    mpr = MatchedMultiPolicyRouterBaseline(wm, elites, descs, spec, cal, uncertainty_source="rms")
+    assert not mpr.actor.training
+
+    # 3. AlwaysOnMPCBaseline honors receding-horizon warmstart when replan_stride >= 2 (no dead shape check).
+    cfg_locked = AgentConfig(
+        online_window=2,
+        mppi_horizon=4,
+        mppi_samples=8,
+        mppi_iterations=2,
+        mppi_noise_sigma=0.12,
+        mppi_action_prior_weight=35.0,
+        mppi_include_prior_sample=True,
+        mppi_decouple_temp_from_prior=True,
+        s2_replan_stride=2,
+        detector_mode="conformal_dyn",
+        symmetric_alert_exit=True,
+        disable_extreme_td_bypass=True,
+        tier2_defer_mppi_on_reject=True,
+        tier2_reject_cooldown_windows=2,
+        tier2_prune_top_k=3,
+        tier2_differential_margin=True,
+        probe_require_nominal_dyn_clean=True,
+        residual_bias_reg_lambda=2.0,
+        residual_bias_clip_sigma=2.5,
+        residual_drift_min_steps=5,
+        adapter_type="coupled_ridge",
+        confirm_windows=1,
+        residual_min_steps=4,
+    )
+    ao = AlwaysOnMPCBaseline(
+        wm,
+        descs[0],
+        config=cfg_locked,
+        beta_uncertainty=1.0,
+        adapt_residual=False,
+        receding_horizon=True,
+        replan_stride=2,
+    )
+    ao.reset_episode()
+    s0 = torch.zeros(state_dim)
+    for _ in range(5):
+        a_out, _ = ao.act(s0)
+        assert a_out.shape == (action_dim,)
+        assert torch.all(torch.isfinite(a_out))
+
+    # 4. Decoupled MPPI temp + sample-0 prior keeps high pw anchored near a_prior.
+    prior_plan = torch.full((4, action_dim), 0.25)
+    act_lo, _, _ = run_mppi_plan_with_mean(
+        wm, s0, descs[0], cfg_locked, init_mean=prior_plan, action_prior=prior_plan, action_prior_weight=500.0
+    )
+    assert float((act_lo - prior_plan[0]).abs().max().item()) < 0.05
+
+    # 5. CoupledFeatureRidgeAdapter & OnlineSGDDynamicsAdapter expose static_mlp_buffers() and learn residuals.
+    d_std = torch.full((state_dim,), 0.5)
+    cr = CoupledFeatureRidgeAdapter(state_dim, action_dim, buffer_size=24, min_steps=6, delta_std=d_std, seed=5)
+    sgd = OnlineSGDDynamicsAdapter(state_dim, action_dim, buffer_size=24, min_steps=6, delta_std=d_std, steps_per_fit=6, seed=5)
+    target_shift = torch.tensor([0.2, -0.15, 0.1, 0.0, 0.05, -0.1])
+    for _ in range(12):
+        st_i = torch.randn(state_dim)
+        ac_i = torch.randn(action_dim)
+        cr.add(st_i, ac_i, target_shift, nom_delta=torch.zeros(state_dim))
+        sgd.add(st_i, ac_i, target_shift, nom_delta=torch.zeros(state_dim))
+    assert cr.fit()
+    assert sgd.fit()
+    assert cr.static_mlp_buffers() is not None
+    assert sgd.static_mlp_buffers() is not None
+    pred_cr = cr.predict_correction(torch.zeros(2, state_dim), torch.zeros(2, action_dim))
+    assert float((pred_cr[0] - target_shift).abs().mean().item()) < 0.12
+
+    # 6. DualProcessAgent defers MPPI on rejected Tier-2 search (preventing same-step collision).
+    actor = LatentActor(latent_dim, desc_dim, action_dim, hidden_dim=16).eval()
+    ag = DualProcessAgent(actor, wm, cal, descs, config=cfg_locked, uncertainty_source="rms")
+    ag.reset_episode()
+    assert isinstance(ag.residual_adapter, CoupledFeatureRidgeAdapter)
+    mppi_calls = 0
+    orig_plan = ag.plan_mppi
+
+    def _spy_plan(*args: object, **kwargs: object) -> tuple[torch.Tensor, bool]:
+        nonlocal mppi_calls
+        mppi_calls += 1
+        return orig_plan(*args, **kwargs)  # type: ignore[arg-type]
+
+    ag.plan_mppi = _spy_plan  # type: ignore[method-assign]
+    ag._select_niche_ucb_with_scores = lambda *a, **kw: (0, 0.1, 1.0, 1.0)  # type: ignore[method-assign]
+    ag._compute_td_residual_details = lambda _s: (0.01, 1.0, 5.0, 0.01, 1.0, 99.0)  # type: ignore[method-assign]
+    for _ in range(2):
+        ag.shift_detector.record_step(s0, torch.zeros(action_dim), 0.0)
+    _, info_defer = ag.act(s0)
+    assert info_defer.mode == "system2_ra_mppi"
+    assert mppi_calls == 0  # Tier-2 evaluated, Tier-3 deferred to t+1!
+    assert ag.shift_detector.tier2_reject_cooldown == 2
+
+    # 7. Ant and non-saturating Pen numpy/tensor descriptor parity + horizon-matched ranges.
+    rng = np.random.default_rng(9)
+    st_pen = rng.normal(scale=4.0, size=(26, 45)).astype(np.float32)
+    ac_pen = rng.uniform(-1.0, 1.0, size=(25, 24)).astype(np.float32)
+    d_pen_np = pen_descriptor(st_pen, ac_pen)
+    d_pen_t = get_tensor_descriptor_fn("pen")(torch.as_tensor(st_pen).unsqueeze(0), torch.as_tensor(ac_pen).unsqueeze(0))[0].numpy()
+    assert np.allclose(d_pen_np, d_pen_t, atol=1e-5)
+
+    st_ant = rng.normal(size=(26, 105)).astype(np.float32)
+    ac_ant = rng.uniform(-1.0, 1.0, size=(25, 8)).astype(np.float32)
+    d_ant_np = ant_descriptor(st_ant, ac_ant)
+    d_ant_t = get_tensor_descriptor_fn("ant")(torch.as_tensor(st_ant).unsqueeze(0), torch.as_tensor(ac_ant).unsqueeze(0))[0].numpy()
+    assert np.allclose(d_ant_np, d_ant_t, atol=1e-5)
+
+    ep_ant = Episode(
+        states=st_ant[:-1], actions=ac_ant, rewards=np.ones(25, dtype=np.float32),
+        next_states=st_ant[1:], dones=np.zeros(25, dtype=np.bool_), episode_id="ant0",
+        mc_returns=np.ones(25, dtype=np.float32), aux_targets=np.zeros((25, 2), dtype=np.float32),
+        descriptor=d_ant_np,
+    )
+    h_ranges = compute_train_desc_ranges([ep_ant], horizon=10, descriptor_fn=ant_descriptor, rng=np.random.default_rng(1))
+    assert len(h_ranges) == 2
+    assert all(0.0 <= lo < hi <= 1.0 for lo, hi in h_ranges)
+
+
+def test_decoupled_module_dag_has_no_agent_to_baselines_cycle() -> None:
+    """Verify agent.py imports adapters/mppi/detector cleanly without importing baselines.py."""
+    import ast
+    from pathlib import Path
+
+    from calibqd.adapters import CoupledFeatureRidgeAdapter, OnlineSGDDynamicsAdapter, ResidualDynamicsAdapter
+    from calibqd.baselines import OnlineSGDDynamicsAdapter as BaselinesOnlineSGD
+
+    assert OnlineSGDDynamicsAdapter is BaselinesOnlineSGD
+    assert issubclass(CoupledFeatureRidgeAdapter, ResidualDynamicsAdapter)
+    assert issubclass(OnlineSGDDynamicsAdapter, ResidualDynamicsAdapter)
+
+    agent_src = Path(__file__).resolve().parents[1] / "src" / "calibqd" / "agent.py"
+    tree = ast.parse(agent_src.read_text(encoding="utf-8"))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module:
+            assert not node.module.startswith("calibqd.baselines"), f"Circular import found: {node.module}"
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                assert not alias.name.startswith("calibqd.baselines"), f"Circular import found: {alias.name}"
+
 
 
 

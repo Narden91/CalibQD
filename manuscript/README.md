@@ -7,7 +7,7 @@ Target journal: **Springer Nature (*Machine Learning*)**.
 - `main.tex`: Single-file LaTeX manuscript (`sn-jnl.cls` if present, otherwise `article` + `natbib`).
 - `figures/`: Vector `TikZ`/`pgfplots` figures (`fig_architecture.tex`, `fig_calibration.tex`, `fig_ablations.tex`, `fig_multiseed.tex`, `fig_pareto_shifts.tex`) and synced `.dat` plot tables.
 - `references.bib`: Live-verified BibTeX database (`57` entries verified against primary APIs).
-- `scripts/sync_results.py`: Reads verified JSON outputs under `outputs/` (`benchmarks_v3_heldout/`, `m3_ablations/`, `m3_ablations_heldout/`, `ablations/`, `walker2d_validation/`) and regenerates `generated/*.tex`, `generated/sync_audit_summary.json`, and `figures/plot_*.dat`.
+- `scripts/sync_results.py`: Reads verified JSON outputs under `outputs/` (`benchmarks_heldout/`, `ablations_heldout/`, `ablations/`, `walker2d_validation/`) and regenerates `generated/*.tex`, `generated/sync_audit_summary.json`, and `figures/plot_*.dat`.
 - `generated/`: Auto-generated `booktabs` tables and `sync_audit_summary.json`.
 
 ## Build Commands

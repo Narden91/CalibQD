@@ -1,7 +1,7 @@
 \begin{table}[!htbp]
 \centering
-\caption{Warmed end-to-end controller latency (\texttt{act} + \texttt{observe}, ms/step; $150$-step warmup, $300$ measured steps on \texttt{Walker2d-v5} under \texttt{actuator\_0.7x}) across GPU CUDA Graphs and single-/quad-core CPU budgets. On CPU, CalibQD runs $2.7\times$--$3.5\times$ faster on mean and $33\times$--$76\times$ faster on median latency than stride-matched SP-MPPI; on GPU, online residual-MLP SGD breaks CUDA-Graph replay and raises $p_{95}$ tail latency $8.4\times$ ($42.1$\,ms vs.\ $5.0$\,ms).}
-\label{tab:m3-latency}
+\caption{Warmed end-to-end controller latency (action selection plus online transition update, ms/step; $150$-step warmup, $300$ measured steps on \texttt{Walker2d-v5} under \texttt{actuator\_0.7x}) across GPU CUDA Graphs and single- and quad-core CPU budgets. On CPU, CalibQD runs $2.7\times$--$3.5\times$ faster on mean and $33\times$--$76\times$ faster on median latency than stride-matched SP-MPPI; on GPU, online residual-MLP SGD breaks CUDA-Graph replay and raises $p_{95}$ tail latency $8.4\times$ ($42.1$\,ms vs.\ $5.0$\,ms).}
+\label{tab:latency-profile}
 \footnotesize
 \renewcommand{\arraystretch}{0.96}
 \resizebox{\textwidth}{!}{%

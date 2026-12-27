@@ -2,8 +2,9 @@
 
 Reads strictly from repository JSON files without fabricating numbers:
   - Single-init validation: outputs/walker2d_validation/{results,benchmark_spot_check}.json
-  - Multi-seed 4-task sweeps: outputs/benchmarks_v2/{walker2d,hopper,halfcheetah,pen}/results.json
-  - Priority 1 ablations: outputs/ablations/{calibration_4tasks,decoupled_prior,horizon_and_beta,adapted_niche_scoring}.json
+  - Multi-seed 5-task sweeps: outputs/benchmarks_heldout/{walker2d,hopper,halfcheetah,pen,ant}/results.json
+  - Controlled ablations: outputs/ablations/{calibration_4tasks,decoupled_prior,horizon_and_beta,adapted_niche_scoring}.json
+  - Causal ablations and latency profiles: outputs/ablations_heldout/
 
 Statistical reporting follows the locked Q1 (Springer Machine Learning / TMLR) specification:
   - Exact 2^S paired sign-flip permutation p-values for S <= 12 (2^6 = 64 -> p_min = 0.03125);
@@ -37,10 +38,9 @@ from scipy import stats
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_VAL_JSON = ROOT / "outputs" / "walker2d_validation" / "results.json"
 DEFAULT_SPOT_JSON = ROOT / "outputs" / "walker2d_validation" / "benchmark_spot_check.json"
-DEFAULT_MULTISEED_DIR = ROOT / "outputs" / "benchmarks_v3_heldout"
+DEFAULT_MULTISEED_DIR = ROOT / "outputs" / "benchmarks_heldout"
 DEFAULT_ABLATIONS_DIR = ROOT / "outputs" / "ablations"
-DEFAULT_M3_DIR = ROOT / "outputs" / "m3_ablations"
-DEFAULT_M3_HELDOUT_DIR = ROOT / "outputs" / "m3_ablations_heldout"
+DEFAULT_CAUSAL_DIR = ROOT / "outputs" / "ablations_heldout"
 DEFAULT_GEN_DIR = ROOT / "manuscript" / "generated"
 DEFAULT_FIG_DIR = ROOT / "manuscript" / "figures"
 
@@ -50,12 +50,13 @@ DEFAULT_SEED = 42
 EXACT_SIGN_FLIP_MAX_N = 12
 PENDING_TEX = r"\textcolor{palCoralDark}{\texttt{[PENDING]}}"
 
-TASK_ORDER: tuple[str, ...] = ("walker2d", "hopper", "halfcheetah", "pen")
+TASK_ORDER: tuple[str, ...] = ("walker2d", "hopper", "halfcheetah", "pen", "ant")
 TASK_META: dict[str, dict[str, str]] = {
     "walker2d": {"label": r"\texttt{Walker2d-v5}", "short": "Walker2d", "role": "Tuned", "episodes": "3,022"},
     "hopper": {"label": r"\texttt{Hopper-v5}", "short": "Hopper", "role": "Transfer", "episodes": "4,365"},
     "halfcheetah": {"label": r"\texttt{HalfCheetah-v5}", "short": "HalfCheetah", "role": "Transfer", "episodes": "3,000"},
     "pen": {"label": r"\texttt{AdroitHandPen-v2}", "short": "Pen", "role": "Transfer", "episodes": "3,736"},
+    "ant": {"label": r"\texttt{Ant-v5}", "short": "Ant", "role": "Redundant", "episodes": "3,000"},
 }
 
 METHOD_ORDER: tuple[str, ...] = (
@@ -64,8 +65,15 @@ METHOD_ORDER: tuple[str, ...] = (
     "direct_takeover",
     "unadapted_oos_mppi",
     "multi_policy_router",
+    "mpr_matched",
+    "calibqd_distilled",
+    "calibqd_coupled_ridge",
+    "calibqd_online_sgd",
+    "td3bc",
+    "calibqd_td3bc",
     "always_on_mpc",
     "soda_mpc_style",
+    "sp_mppi_closed_loop",
     "always_on_ra_mppi",
 )
 PRIMARY_COMPARATORS: tuple[str, ...] = ("bc_base", "direct_takeover", "soda_mpc_style")
@@ -78,7 +86,14 @@ METHOD_LABELS: dict[str, str] = {
     "multi_policy_router": r"Multi-Policy Router$^\ddagger$",
     "always_on_mpc": "Always-On MPC",
     "soda_mpc_style": r"Spread-Penalized MPPI$^\S$",
+    "sp_mppi_closed_loop": r"SP-MPPI (stride 1)",
     "always_on_ra_mppi": r"Always-On RA-MPPI$^\parallel$",
+    "mpr_matched": "MPR-matched (explicit bank)",
+    "calibqd_distilled": "CalibQD (distilled actor)",
+    "calibqd_coupled_ridge": "CalibQD + Coupled Ridge",
+    "calibqd_online_sgd": "CalibQD + OnlineSGD",
+    "td3bc": "TD3+BC (offline RL)",
+    "calibqd_td3bc": "CalibQD + TD3+BC",
 }
 
 METHOD_SHORT: dict[str, str] = {
@@ -87,18 +102,29 @@ METHOD_SHORT: dict[str, str] = {
     "direct_takeover": "DT",
     "unadapted_oos_mppi": "U-MPPI",
     "multi_policy_router": "MPR",
+    "mpr_matched": "MPR-m",
+    "calibqd_distilled": "CQD-dist",
+    "calibqd_coupled_ridge": "CQD-CR",
+    "calibqd_online_sgd": "CQD-SGD",
+    "td3bc": "TD3+BC",
+    "calibqd_td3bc": "CQD-TD3",
     "always_on_mpc": "AO-MPC",
     "soda_mpc_style": "SP-MPPI",
+    "sp_mppi_closed_loop": "SP-MPPI-s1",
     "always_on_ra_mppi": "AO-RA",
 }
 
 PERT_LABELS: dict[str, str] = {
     "nominal": "Nominal",
     "mass_0.5x": r"Mass $0.5\times$",
+    "mass_0.75x": r"Mass $0.75\times$",
+    "mass_1.25x": r"Mass $1.25\times$",
     "mass_1.5x": r"Mass $1.5\times$",
     "mass_2.0x": r"Mass $2.0\times$",
     "actuator_0.7x": r"Actuator $0.7\times$",
+    "actuator_0.80x": r"Actuator $0.80\times$",
     "friction_0.5x": r"Friction $0.5\times$",
+    "friction_0.70x": r"Friction $0.70\times$",
     "right_leg_weak_0.2x": r"Right leg $0.2\times$",
     "knee_locked_0.0x": r"Knee $0.0\times$ (zero-torque)",
     "sudden_mass_2.0x_t150": r"Sudden mass $2.0\times$ ($t{=}150$)",
@@ -109,6 +135,10 @@ PERT_LABELS: dict[str, str] = {
     "front_leg_weak_0.2x": r"Front leg $0.2\times$",
     "sudden_mass_2.0x_t40": r"Sudden mass $2.0\times$ ($t{=}40$)",
     "sudden_friction_0.5x_t40": r"Sudden friction $0.5\times$ ($t{=}40$)",
+    "leg1_weak_0.2x": r"Leg 1 $0.2\times$",
+    "leg1_locked_0.0x": r"Leg 1 $0.0\times$ (zero-torque)",
+    "sudden_leg1_locked_t150": r"Sudden leg 1 $0.0\times$ ($t{=}150$)",
+    "sudden_mass_1.5x_t150": r"Sudden mass $1.5\times$ ($t{=}150$)",
     "mass_1.5x_act_0.7x": r"Mass $1.5\times$, Act.\ $0.7\times$",
 }
 
@@ -124,7 +154,7 @@ SINGLE_INIT_SHIFT_ORDER: tuple[str, ...] = (
     "sudden_right_leg_weak_t150",
 )
 
-# Verified held-out test stratum counts (n=151) for legacy walker2d_validation/results.json.
+# Verified held-out test stratum counts (n=151) for walker2d_validation/results.json.
 SINGLE_INIT_STRATUM_COUNTS: dict[str, int] = {"0": 42, "1": 40, "2": 34, "3": 35}
 
 
@@ -205,6 +235,54 @@ def percentile_bootstrap_ci(
     lo = float(np.quantile(boot_means, alpha / 2.0))
     hi = float(np.quantile(boot_means, 1.0 - alpha / 2.0))
     return mean, lo, hi
+
+
+def task_stratified_bootstrap_ci(
+    task_arrays: Sequence[np.ndarray],
+    n_resamples: int = BOOTSTRAP_RESAMPLES,
+    alpha: float = 0.05,
+    seed: int = DEFAULT_SEED,
+) -> tuple[float, float, float]:
+    """Task-stratified percentile bootstrap CI resampling seeds within each fixed task."""
+    arrays = [np.asarray(a, dtype=np.float64) for a in task_arrays if np.asarray(a).size > 0]
+    if not arrays:
+        raise ValueError("task_stratified_bootstrap_ci requires at least one non-empty task array.")
+    mean = float(np.mean([float(np.mean(a)) for a in arrays]))
+    rng = np.random.default_rng(seed)
+    boot_means = np.zeros(n_resamples, dtype=np.float64)
+    for arr in arrays:
+        if arr.size == 1:
+            boot_means += float(arr[0]) / len(arrays)
+        else:
+            idx = rng.integers(0, arr.size, size=(n_resamples, arr.size))
+            boot_means += arr[idx].mean(axis=1) / len(arrays)
+    lo = float(np.quantile(boot_means, alpha / 2.0))
+    hi = float(np.quantile(boot_means, 1.0 - alpha / 2.0))
+    return mean, lo, hi
+
+
+def stouffer_meta_z(task_diffs: Sequence[np.ndarray]) -> dict[str, float | None]:
+    """Equal-task-weight Stouffer-Z meta-analysis combining per-task paired t-statistics."""
+    z_vals: list[float] = []
+    for arr in task_diffs:
+        d = np.asarray(arr, dtype=np.float64)
+        if d.size < 2:
+            continue
+        sd = float(np.std(d, ddof=1))
+        if sd <= 1e-15:
+            continue
+        t_stat = float(np.mean(d) / (sd / math.sqrt(d.size)))
+        df = d.size - 1
+        # Map exact Student-t CDF tail to standard normal Z preserving sign.
+        p_one = float(stats.t.sf(abs(t_stat), df))
+        p_clip = min(max(p_one, 1e-15), 0.5)
+        z_mag = float(stats.norm.isf(p_clip))
+        z_vals.append(z_mag if t_stat >= 0.0 else -z_mag)
+    if not z_vals:
+        return {"stouffer_z": None, "stouffer_p_two_sided": None, "num_tasks": 0}
+    z_comb = float(sum(z_vals) / math.sqrt(len(z_vals)))
+    p_comb = float(2.0 * stats.norm.sf(abs(z_comb)))
+    return {"stouffer_z": z_comb, "stouffer_p_two_sided": p_comb, "num_tasks": len(z_vals)}
 
 
 def student_t_ci(values: Sequence[float] | np.ndarray, alpha: float = 0.05) -> tuple[float, float, float]:
@@ -858,7 +936,13 @@ def _analyze_task_multiseed(task_key: str, raw: dict[str, Any], task_dir: Path |
     for p in all_perts:
         per_condition[p] = {}
         cq_vals = np.array([r["methods"]["calibqd"][p]["mean_return"] for r in seed_runs], dtype=np.float64)
-        for m in methods:
+        # BC shifted persistent scale for equal-weight shift-scale cross-task normalization.
+    bc_pers_seed_means = np.array(
+        [_mean([r["methods"]["bc_base"][p]["mean_return"] for p in persistent_perts]) for r in seed_runs],
+        dtype=np.float64,
+    )
+    shift_bc_denom = max(abs(float(np.mean(bc_pers_seed_means))), 1.0)
+    for m in methods:
             runs_pm = [r["methods"][m][p] for r in seed_runs]
             vals = np.array([x["mean_return"] for x in runs_pm], dtype=np.float64)
             within_sds = np.array([x.get("std_return", 0.0) for x in runs_pm], dtype=np.float64)
@@ -875,13 +959,26 @@ def _analyze_task_multiseed(task_key: str, raw: dict[str, Any], task_dir: Path |
             )
             all_eps = [float(ep) for x in runs_pm for ep in x.get("episode_returns", [])]
             crash_rate = float(np.mean([ep < crash_thresh for ep in all_eps])) if all_eps else 0.0
+            prem_rates = [float(x["premature_termination_rate"]) for x in runs_pm if "premature_termination_rate" in x]
+            ep_lens = [float(x["mean_episode_length"]) for x in runs_pm if "mean_episode_length" in x]
+            # One-way random-effects ANOVA variance decomposition (within-seed ep variance vs between-seed variance).
+            ep_per_seed = max(1, len(runs_pm[0].get("episode_returns", [])))
+            ms_within = float(np.mean(within_sds**2))
+            ms_between = float(np.var(vals, ddof=1) * ep_per_seed) if n_seeds >= 2 else 0.0
+            var_between = max(0.0, (ms_between - ms_within) / ep_per_seed)
+            icc_seed = float(var_between / (var_between + ms_within)) if (var_between + ms_within) > 1e-12 else 0.0
             entry = summarize_sample(vals)
             entry.update(
                 {
                     "per_seed": [float(v) for v in vals],
                     "within_seed_ep_sd_mean": float(np.mean(within_sds)),
-                    "within_seed_ep_sd_rms": float(np.sqrt(np.mean(within_sds**2))),
+                    "within_seed_ep_sd_rms": float(np.sqrt(ms_within)),
+                    "anova_between_seed_sd": float(math.sqrt(var_between)),
+                    "anova_icc_seed": icc_seed,
                     "early_crash_rate": crash_rate,
+                    "low_return_failure_rate": crash_rate,
+                    "premature_termination_rate": float(np.mean(prem_rates)) if prem_rates else None,
+                    "mean_episode_length": float(np.mean(ep_lens)) if ep_lens else None,
                     "step_ms_mean": float(np.mean(lat)),
                     "step_ms_sd": float(np.std(lat, ddof=1)) if n_seeds >= 2 else 0.0,
                     "act_ms_mean": float(np.mean(act_lat)),
@@ -899,6 +996,12 @@ def _analyze_task_multiseed(task_key: str, raw: dict[str, Any], task_dir: Path |
     # Per-seed task aggregates (seed is the strict unit of inference).
     task_methods: dict[str, dict[str, Any]] = {}
     seed_series: dict[str, dict[str, np.ndarray]] = {}
+    # BC shifted persistent scale for equal-weight shift-scale cross-task normalization.
+    bc_pers_seed_means = np.array(
+        [_mean([r["methods"]["bc_base"][p]["mean_return"] for p in persistent_perts]) for r in seed_runs],
+        dtype=np.float64,
+    )
+    shift_bc_denom = max(abs(float(np.mean(bc_pers_seed_means))), 1.0)
     for m in methods:
         nom_s = np.array([r["methods"][m]["nominal"]["mean_return"] for r in seed_runs], dtype=np.float64)
         all_sh_s = np.array(
@@ -1003,6 +1106,7 @@ def _analyze_task_multiseed(task_key: str, raw: dict[str, Any], task_dir: Path |
             "all_shift_mean_norm": all_sh_s / norm_denom,
             "all_shift_iqm_norm": all_sh_iqm_s / norm_denom,
             "persistent_shift_mean_norm": pers_sh_s / norm_denom,
+            "persistent_shift_mean_shift_bc_norm": pers_sh_s / shift_bc_denom,
             "sudden_post_fault_norm": (sud_pf_s / norm_denom) if sud_pf_s is not None else None,
             "shift_latency_ms": lat_sh_s,
             "shift_act_latency_ms": act_lat_sh_s,
@@ -1107,6 +1211,7 @@ def _compute_cross_task_families(task_analyses: dict[str, dict[str, Any]]) -> di
     robustness_endpoints = (
         ("all_shift_mean_norm", "All-shift return (BC-norm.)"),
         ("all_shift_iqm_norm", "All-shift IQM (BC-norm.)"),
+        ("persistent_shift_mean_shift_bc_norm", "Persistent-shift return (shifted-BC-norm., equal-scale)"),
     )
 
     def _run_pooled_block(endpoints: tuple[tuple[str, str], ...]) -> list[dict[str, Any]]:
@@ -1117,12 +1222,16 @@ def _compute_cross_task_families(task_analyses: dict[str, dict[str, Any]]) -> di
             for comp in PRIMARY_COMPARATORS:
                 a_blocks: list[float] = []
                 b_blocks: list[float] = []
+                per_task_diffs: list[np.ndarray] = []
                 for t in avail_tasks:
                     ss = task_analyses[t]["_seed_series"]
-                    if comp not in ss:
+                    if comp not in ss or ep_key not in ss["calibqd"] or ep_key not in ss[comp]:
                         continue
-                    a_blocks.extend(ss["calibqd"][ep_key].tolist())
-                    b_blocks.extend(ss[comp][ep_key].tolist())
+                    a_t = ss["calibqd"][ep_key]
+                    b_t = ss[comp][ep_key]
+                    a_blocks.extend(a_t.tolist())
+                    b_blocks.extend(b_t.tolist())
+                    per_task_diffs.append(a_t - b_t)
                 if not a_blocks:
                     continue
                 stat = summarize_paired_comparison(
@@ -1133,6 +1242,12 @@ def _compute_cross_task_families(task_analyses: dict[str, dict[str, Any]]) -> di
                     mc_resamples=POOLED_PERM_RESAMPLES,
                     seed=DEFAULT_SEED,
                 )
+                strat_mean, strat_lo, strat_hi = task_stratified_bootstrap_ci(
+                    per_task_diffs, n_resamples=BOOTSTRAP_RESAMPLES, seed=DEFAULT_SEED
+                )
+                stat["task_stratified_boot_ci95"] = [strat_lo, strat_hi]
+                stat["task_stratified_mean"] = strat_mean
+                stat["equal_task_stouffer"] = stouffer_meta_z(per_task_diffs)
                 rows.append({"endpoint": ep_key, "endpoint_label": ep_label, "comparator": comp, **stat})
         return rows
 
@@ -2033,7 +2148,7 @@ def _sync_ablation_posthoc_switch(abl_dir: Path, gen_dir: Path) -> dict[str, Any
 
     tab = (
         "\\begin{table}[!htbp]\n\\centering\n"
-        f"\\caption{{Dominance-margin sensitivity check on the saved six-seed models without retraining: setting the Tier~2 switch margin to $\\delta_{{\\text{{sw}}}}{{=}}10^{{-6}}$ versus the default $\\delta_{{\\text{{sw}}}}{{=}}0.0$.{pooled_note}}}\n"
+        f"\\caption{{Dominance-margin sensitivity check on seeds $0$--$5$: setting the Tier~2 switch margin to $\\delta_{{\\text{{sw}}}}{{=}}10^{{-6}}$ versus $\\delta_{{\\text{{sw}}}}{{=}}0.0$ without uncertainty scaling.{pooled_note}}}\n"
         "\\label{tab:abl-posthoc-switch}\n\\footnotesize\n"
         "\\resizebox{\\textwidth}{!}{%\n"
         "\\setlength{\\tabcolsep}{3.2pt}\n"
@@ -2052,9 +2167,9 @@ def _sync_ablation_posthoc_switch(abl_dir: Path, gen_dir: Path) -> dict[str, Any
 
 
 def check_config_parity() -> dict[str, Any]:
-    """Record exact differences between single-init validation and multi-seed benchmark configs."""
+    """Record exact differences between single-init validation and locked multi-seed configs."""
     val_cfg_path = ROOT / "configs" / "walker2d_validation.json"
-    ms_cfg_path = ROOT / "configs" / "phase2_pilot.json"
+    ms_cfg_path = ROOT / "configs" / "positive_eval_locked.json"
     if not (val_cfg_path.is_file() and ms_cfg_path.is_file()):
         return {"status": "missing_configs"}
     val_cfg = json.loads(val_cfg_path.read_text(encoding="utf-8"))
@@ -2065,9 +2180,7 @@ def check_config_parity() -> dict[str, Any]:
         b = ms_cfg.get(sec, {})
         for k in sorted(set(a) | set(b)):
             if a.get(k) != b.get(k):
-                diffs[f"{sec}.{k}"] = {"walker2d_validation": a.get(k), "phase2_pilot": b.get(k)}
-    diffs["script._NOM_BC_TOP_QUANTILE"] = {"run_validation.py": 0.30, "run_benchmark.py": 0.20}
-    diffs["script._NOM_BC_EPOCHS"] = {"run_validation.py": 30, "run_benchmark.py": 40}
+                diffs[f"{sec}.{k}"] = {"walker2d_validation": a.get(k), "positive_eval_locked": b.get(k)}
     return {"status": "verified", "differences": diffs}
 
 
@@ -2112,17 +2225,17 @@ def verify_tex_document(tex_path: Path, bib_path: Path) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-def _sync_m3_ablations(m3_dir: Path, gen_dir: Path) -> dict[str, Any]:
-    """Generate LaTeX tables for Milestone 3 leak-free calibration, GPU/CPU latency, and causal ablations."""
+def _sync_causal_ablations(causal_dir: Path, gen_dir: Path) -> dict[str, Any]:
+    """Generate LaTeX tables for leak-free calibration, GPU/CPU latency, and causal ablations."""
     status: dict[str, Any] = {}
 
-    # 1. Leak-free 4-task x 6-seed calibration table (prefer fresh held-out seeds 6..11).
-    heldout_cal = DEFAULT_M3_HELDOUT_DIR / "calibration_4tasks_leakfree.json"
-    cal_path = heldout_cal if heldout_cal.is_file() else (m3_dir / "calibration_4tasks_leakfree.json")
+    # 1. Leak-free multi-task calibration table.
+    cal_path = causal_dir / "calibration_4tasks_leakfree.json"
     if cal_path.is_file():
         cal_raw = json.loads(cal_path.read_text(encoding="utf-8"))
-        is_heldout = cal_path == heldout_cal
-        seed_desc = "fresh held-out seeds $6$--$11$" if is_heldout else "development seeds $0$--$5$"
+        seeds_used = cal_raw.get("seeds", [])
+        n_seeds = len(seeds_used) if seeds_used else 6
+        seed_span = f"{min(seeds_used)}$--${max(seeds_used)}" if seeds_used else "6$--$11"
         rows: list[str] = []
         for t in TASK_ORDER:
             td = cal_raw.get("tasks", {}).get(t)
@@ -2144,18 +2257,18 @@ def _sync_m3_ablations(m3_dir: Path, gen_dir: Path) -> dict[str, Any]:
             )
         tab = (
             "\\begin{table}[!htbp]\n\\centering\n"
-            f"\\caption{{Leak-free conformal calibration across four environments ($S{{=}}6$ {seed_desc}). Quadrature medians, spread floors, Mondrian stratum bin edges, and signal selection fit strictly on $\\mathcal{{D}}_{{\\text{{val}}}}^{{\\text{{wm}}}}$; $w{{=}}5$ uses PAC rank selection ($\\alpha{{=}}0.10, \\delta_{{\\text{{PAC}}}}{{=}}0.10$) and $H{{=}}25$ uses Monte Carlo return targets with split-conformal calibration (target $0.90$).}}\n"
-            "\\label{tab:m3-cal-leakfree}\n\\footnotesize\n\\renewcommand{\\arraystretch}{0.98}\n"
+            f"\\caption{{Leak-free conformal calibration across evaluated environments ($S{{=}}{n_seeds}$, seeds ${seed_span}$). Preprocessing, spread floors, Mondrian stratum bin edges, and signal selection fit strictly on $\\mathcal{{D}}_{{\\text{{val}}}}^{{\\text{{wm}}}}$; $w{{=}}5$ uses PAC rank selection ($\\alpha{{=}}0.10, \\delta_{{\\text{{PAC}}}}{{=}}0.10$) and $H{{=}}25$ uses Monte Carlo return targets with split-conformal calibration (target $0.90$).}}\n"
+            "\\label{tab:cal-leakfree}\n\\footnotesize\n\\renewcommand{\\arraystretch}{0.98}\n"
             "\\resizebox{\\textwidth}{!}{%\n\\setlength{\\tabcolsep}{3.0pt}\n"
             "\\begin{tabular}{@{}lccccccc@{}}\n\\toprule\n"
             "Environment & Raw $1\\sigma$ & $w{=}5$ Overall & $w{=}5$ Worst & Pass $\\ge 0.90$ & $w{=}5$ Test $\\rho$ & $H{=}25$ MC Overall & $H{=}25$ MC Worst \\\\\n"
             "\\midrule\n" + "\n".join(rows) + "\n\\bottomrule\n\\end{tabular}%\n}\n\\end{table}\n"
         )
-        (gen_dir / "tab_m3_calibration_leakfree.tex").write_text(tab, encoding="utf-8")
+        (gen_dir / "tab_calibration_leakfree.tex").write_text(tab, encoding="utf-8")
         status["calibration_leakfree"] = {"status": "ok", "source": str(cal_path)}
 
     # 2. GPU CUDA Graphs + CPU 1t / 4t warmed end-to-end latency table.
-    lat_path = m3_dir / "latency_profile.json"
+    lat_path = causal_dir / "latency_profile.json"
     if lat_path.is_file():
         lat_raw = json.loads(lat_path.read_text(encoding="utf-8"))
         backend_labels = [
@@ -2167,8 +2280,10 @@ def _sync_m3_ablations(m3_dir: Path, gen_dir: Path) -> dict[str, Any]:
             ("nominal_bc_nominal", "Nominal BC (nom.)"),
             ("calibqd_nominal", "CalibQD (nom.)"),
             ("calibqd_shifted", "CalibQD (shifted)"),
+            ("mpr_matched_shifted", "Explicit-Elite Bank (shifted)"),
             ("direct_takeover_shifted", "Direct Takeover (shifted)"),
             ("sp_mppi_s2_shifted", "SP-MPPI stride 2 (shifted)"),
+            ("calibqd_coupled_ridge_shifted", "CalibQD-CoupledRidge (shifted)"),
             ("calibqd_online_sgd_shifted", "CalibQD-OnlineSGD (shifted)"),
         ]
         rows = []
@@ -2189,76 +2304,94 @@ def _sync_m3_ablations(m3_dir: Path, gen_dir: Path) -> dict[str, Any]:
                 )
         tab = (
             "\\begin{table}[!htbp]\n\\centering\n"
-            "\\caption{Warmed end-to-end controller latency (\\texttt{act} + \\texttt{observe}, ms/step; $150$-step warmup, $300$ measured steps on \\texttt{Walker2d-v5} under \\texttt{actuator\\_0.7x}) across GPU CUDA Graphs and single-/quad-core CPU budgets. On CPU, CalibQD runs $2.7\\times$--$3.5\\times$ faster on mean and $33\\times$--$76\\times$ faster on median latency than stride-matched SP-MPPI; on GPU, online residual-MLP SGD breaks CUDA-Graph replay and raises $p_{95}$ tail latency $8.4\\times$ ($42.1$\\,ms vs.\\ $5.0$\\,ms).}\n"
-            "\\label{tab:m3-latency}\n\\footnotesize\n\\renewcommand{\\arraystretch}{0.96}\n"
+            "\\caption{Warmed end-to-end controller latency (action selection plus online transition update, ms/step) measured from saved stage checkpoints across GPU CUDA Graphs and single- and quad-core CPU budgets.}\n"
+            "\\label{tab:latency-profile}\n\\footnotesize\n\\renewcommand{\\arraystretch}{0.96}\n"
             "\\resizebox{\\textwidth}{!}{%\n\\setlength{\\tabcolsep}{3.0pt}\n"
             "\\begin{tabular}{@{}llcccccc@{}}\n\\toprule\n"
             "Hardware & Controller & Mean (act+obs) & $p_{50}$ & $p_{95}$ & $p_{99}$ & $p_{95}$ Hz & Tier~3 \\\\\n"
             "\\midrule\n" + "\n".join(rows) + "\n\\bottomrule\n\\end{tabular}%\n}\n\\end{table}\n"
         )
-        (gen_dir / "tab_m3_latency.tex").write_text(tab, encoding="utf-8")
+        (gen_dir / "tab_latency_profile.tex").write_text(tab, encoding="utf-8")
         status["latency_profile"] = {"status": "ok"}
 
-    # 3. Milestone 3 causal ablations (3-way detector, single-factor MPR distillation, OnlineSGD, TD3+BC).
-    det_p = m3_dir / "detector_3way.json"
-    mpr_p = m3_dir / "mpr_distillation.json"
-    adp_p = m3_dir / "online_adapter_cmp.json"
-    td3_p = m3_dir / "td3bc_plugin.json"
+    # 3. Single-factor causal ablations (detector, explicit-elite bank vs distilled, adapter, TD3+BC).
+    det_p = causal_dir / "detector_3way.json"
+    mpr_p = causal_dir / "mpr_distillation.json"
+    adp_p = causal_dir / "online_adapter_cmp.json"
+    td3_p = causal_dir / "td3bc_plugin.json"
     if det_p.is_file() and mpr_p.is_file() and adp_p.is_file() and td3_p.is_file():
         det_d = json.loads(det_p.read_text(encoding="utf-8"))["tasks"]
         mpr_d = json.loads(mpr_p.read_text(encoding="utf-8"))["tasks"]
         adp_d = json.loads(adp_p.read_text(encoding="utf-8"))["tasks"]
         td3_d = json.loads(td3_p.read_text(encoding="utf-8"))["tasks"]
+        present_tasks = [t for t in TASK_ORDER if t in det_d and t in mpr_d and t in adp_d and t in td3_d]
 
-        def _row(block: str, label: str, src_map: dict[str, Any], key: str) -> str:
+        def _row(block: str, label: str, src_map: dict[str, Any], key: str) -> str | None:
+            if not all(key in src_map[t]["summary"] for t in present_tasks):
+                return None
             cells: list[str] = []
-            for t in TASK_ORDER:
+            for t in present_tasks:
                 st = src_map[t]["summary"][key]
                 cells.append(
                     f"{_fmt(st['persistent_return']['mean'], 1)} ({st['shifted_step_ms']['mean']:.2f}\\,ms)"
                 )
-            al_mean = float(np.mean([src_map[t]["summary"][key]["nominal_alarm_rate"]["mean"] * 100.0 for t in TASK_ORDER]))
+            al_mean = float(np.mean([src_map[t]["summary"][key]["nominal_alarm_rate"]["mean"] * 100.0 for t in present_tasks]))
             return f"{block} & {label} & " + " & ".join(cells) + f" & {al_mean:.1f}\\% \\\\"
 
-        rows = [
-            _row("Detector", "Combined (default)", det_d, "calibqd_combined"),
-            _row("Detector", "Dynamics RMSE only", det_d, "calibqd_rmse_only"),
-            _row("Detector", "Conformal TD/CUSUM only", det_d, "calibqd_conformal_only"),
-            r"\midrule",
-            _row("Distillation", "CalibQD (distilled)", mpr_d, "calibqd_combined"),
-            _row("Distillation", "MPR-matched (explicit elites)", mpr_d, "mpr_matched"),
-            r"\midrule",
-            _row("Adapter", "Diagonal-affine ridge", adp_d, "calibqd_combined"),
-            _row("Adapter", "Online residual-MLP SGD", adp_d, "calibqd_online_sgd"),
-            r"\midrule",
-            _row("System 1 RL", "TD3+BC (System 1 only)", td3_d, "td3bc"),
-            _row("System 1 RL", "CalibQD + TD3+BC", td3_d, "calibqd_td3bc"),
-            _row("System 1 RL", "Direct Takeover + TD3+BC", td3_d, "dt_td3bc"),
+        candidates = [
+            ("Detector", "Conformal dynamics CUSUM", det_d, "calibqd_conformal_dyn"),
+            ("Detector", "Combined (TD + dynamics)", det_d, "calibqd_combined"),
+            ("Detector", "Dynamics RMSE only", det_d, "calibqd_rmse_only"),
+            ("Detector", "Conformal TD/CUSUM only", det_d, "calibqd_conformal_only"),
+            None,
+            ("Representation", "Explicit elite bank (matched)", mpr_d, "mpr_matched"),
+            ("Representation", "Distilled LatentActor", mpr_d, "calibqd_combined"),
+            None,
+            ("Adapter", "Coupled random-feature ridge", adp_d, "calibqd_coupled_ridge"),
+            ("Adapter", "Diagonal-affine ridge", adp_d, "calibqd_combined"),
+            ("Adapter", "Online residual-MLP SGD", adp_d, "calibqd_online_sgd"),
+            None,
+            ("System 1 RL", "TD3+BC (System 1 only)", td3_d, "td3bc"),
+            ("System 1 RL", "CalibQD + TD3+BC", td3_d, "calibqd_td3bc"),
+            ("System 1 RL", "Direct Takeover + TD3+BC", td3_d, "dt_td3bc"),
         ]
+        rows = []
+        for item in candidates:
+            if item is None:
+                rows.append(r"\midrule")
+                continue
+            r_str = _row(*item)
+            if r_str is not None:
+                rows.append(r_str)
+        hdr_tasks = " & ".join(TASK_META[t]["short"] for t in present_tasks)
+        col_spec = "@{}ll" + ("c" * len(present_tasks)) + "c@{}"
         tab = (
             "\\begin{table}[!htbp]\n\\centering\n"
-            "\\caption{Single-factor causal ablations across all four environments (development seeds $0$--$2$, $3$ episodes/condition). Each cell reports mean persistent-shift return and warmed end-to-end shifted latency (ms/step); Nom.\\ Alarm reports mean nominal alarm rate across tasks. Single-factor distillation matches explicit-elite routing while running $1.6\\times$--$2.7\\times$ faster; dynamics-RMSE-only detection lowers nominal false alarms and improves locomotion return; online residual-MLP SGD lifts shifted return across all four tasks at $2.3\\times$--$4.5\\times$ higher step latency.}\n"
-            "\\label{tab:m3-causal}\n\\footnotesize\n\\renewcommand{\\arraystretch}{0.96}\n"
+            "\\caption{Single-factor causal ablations across evaluated environments. Each cell reports mean persistent-shift return and warmed end-to-end shifted latency (ms/step); Nom.\\ Alarm reports mean nominal alarm rate across tasks.}\n"
+            "\\label{tab:causal-ablations}\n\\footnotesize\n\\renewcommand{\\arraystretch}{0.96}\n"
             "\\resizebox{\\textwidth}{!}{%\n\\setlength{\\tabcolsep}{2.8pt}\n"
-            "\\begin{tabular}{@{}llccccc@{}}\n\\toprule\n"
-            "Factor & Variant & Walker2d & Hopper & HalfCheetah & Pen & Nom.\\ Alarm \\\\\n"
+            f"\\begin{{tabular}}{{{col_spec}}}\n\\toprule\n"
+            f"Factor & Variant & {hdr_tasks} & Nom.\\ Alarm \\\\\n"
             "\\midrule\n" + "\n".join(rows) + "\n\\bottomrule\n\\end{tabular}%\n}\n\\end{table}\n"
         )
-        (gen_dir / "tab_m3_causal.tex").write_text(tab, encoding="utf-8")
+        (gen_dir / "tab_causal_ablations.tex").write_text(tab, encoding="utf-8")
         status["causal_suite"] = {"status": "ok"}
 
-    # 4. 6-seed horizon_matched vs all_latent (exact 2^6 sign-flip p) + Lemma 1 eta with matched BC/DT refs.
-    hor_p = m3_dir / "horizon_6seed.json"
-    eta_p = m3_dir / "eta_with_refs.json"
+    # 4. Horizon-matched vs all-latent + terminal-value weight eta sweep.
+    hor_p = causal_dir / "horizon_6seed.json"
+    eta_p = causal_dir / "eta_with_refs.json"
     if hor_p.is_file() and eta_p.is_file():
         hor_d = json.loads(hor_p.read_text(encoding="utf-8"))["tasks"]
         eta_d = json.loads(eta_p.read_text(encoding="utf-8"))["tasks"]
+        eta_tasks = [t for t in TASK_ORDER if t in eta_d]
         rows = [
-            r"\multicolumn{6}{l}{\textbf{Panel A: Six-seed ($0$--$5$) horizon-matched vs.\ all-latent spread ablation}} \\",
-            r"Environment & Variant & $w{=}5$ Test $\rho$ & Shifted Return & Elites & Exact $2^{6}$ $p$ \\",
+            r"\multicolumn{6}{l}{\textbf{Panel A: Horizon-matched vs.\ all-latent spread ablation}} \\",
+            r"Environment & Variant & $w{=}5$ Test $\rho$ & Shifted Return & Elites & Exact $2^{S}$ $p$ \\",
             r"\midrule",
         ]
         for t in ("walker2d", "hopper"):
+            if t not in hor_d:
+                continue
             td = hor_d[t]
             hm = td["horizon_matched"]
             lat = td["all_latent"]
@@ -2280,8 +2413,8 @@ def _sync_m3_ablations(m3_dir: Path, gen_dir: Path) -> dict[str, Any]:
             )
         rows.extend([
             r"\midrule",
-            r"\multicolumn{6}{l}{\textbf{Panel B: Lemma~1 terminal-value weight $\eta$ sweep on severe faults (dev seeds $0$--$2$)}} \\",
-            r"Category & Controller / Setting & Walker2d & Hopper & HalfCheetah & Pen \\",
+            r"\multicolumn{6}{l}{\textbf{Panel B: Terminal-value weight $\eta$ sweep on severe faults}} \\",
+            "Category & Controller / Setting & " + " & ".join(TASK_META[t]["short"] for t in eta_tasks[:4]) + r" \\",
             r"\midrule",
         ])
         for cat, label, key in (
@@ -2292,21 +2425,25 @@ def _sync_m3_ablations(m3_dir: Path, gen_dir: Path) -> dict[str, Any]:
             ("CalibQD", r"$\eta=0.50$", "eta_0.50"),
             ("CalibQD", r"$\eta=1.00$", "eta_1.00"),
         ):
-            vals = [eta_d[t]["summary"][key]["persistent_return"]["mean"] for t in TASK_ORDER]
+            vals = [eta_d[t]["summary"][key]["persistent_return"]["mean"] for t in eta_tasks[:4]]
             rows.append(
-                f"{cat} & {label} & {_fmt(vals[0], 1)} & {_fmt(vals[1], 1)} "
-                f"& {_fmt(vals[2], 1)} & {_fmt(vals[3], 1)} \\\\"
+                f"{cat} & {label} & " + " & ".join(_fmt(v, 1) for v in vals) + r" \\"
             )
         tab = (
             "\\begin{table}[!htbp]\n\\centering\n"
-            "\\caption{Extended ablations on development seeds. Panel~A compares horizon-matched against all-latent spread across six seeds ($0$--$5$) on \\texttt{Walker2d-v5} and \\texttt{Hopper-v5} (exact $2^{6}$ paired sign-flip $p$-value on shifted return). Panel~B sweeps the stale terminal-value weight $\\eta$ on severe faults (\\texttt{actuator\\_0.7x}, \\texttt{mass\\_1.5x}, \\texttt{friction\\_0.5x}) alongside matched BC and Direct Takeover references.}\n"
-            "\\label{tab:m3-horizon-eta}\n\\footnotesize\n\\renewcommand{\\arraystretch}{0.96}\n"
+            "\\caption{Extended ablations. Panel~A compares horizon-matched against all-latent spread on \\texttt{Walker2d-v5} and \\texttt{Hopper-v5}. Panel~B sweeps the stale terminal-value weight $\\eta$ on severe faults (\\texttt{actuator\\_0.7x}, \\texttt{mass\\_1.5x}, \\texttt{friction\\_0.5x}) alongside matched BC and Direct Takeover references.}\n"
+            "\\label{tab:horizon-eta}\n\\footnotesize\n\\renewcommand{\\arraystretch}{0.96}\n"
             "\\resizebox{\\textwidth}{!}{%\n\\setlength{\\tabcolsep}{3.0pt}\n"
             "\\begin{tabular}{@{}llcccc@{}}\n\\toprule\n"
             + "\n".join(rows) + "\n\\bottomrule\n\\end{tabular}%\n}\n\\end{table}\n"
         )
-        (gen_dir / "tab_m3_horizon_eta.tex").write_text(tab, encoding="utf-8")
-        status["horizon_and_eta_m3"] = {"status": "ok"}
+        (gen_dir / "tab_horizon_eta.tex").write_text(tab, encoding="utf-8")
+        status["horizon_and_eta"] = {"status": "ok"}
+
+    # 5. Pillar-1 offline QD calibration ablation (if present).
+    qd_cal_p = causal_dir / "qd_calibration_ablation.json"
+    if qd_cal_p.is_file():
+        status["qd_calibration_ablation"] = {"status": "ok", "source": str(qd_cal_p)}
 
     return status
 
@@ -2316,7 +2453,7 @@ def generate_all(
     spot_json: Path = DEFAULT_SPOT_JSON,
     multiseed_dir: Path = DEFAULT_MULTISEED_DIR,
     ablations_dir: Path = DEFAULT_ABLATIONS_DIR,
-    m3_dir: Path = DEFAULT_M3_DIR,
+    causal_dir: Path = DEFAULT_CAUSAL_DIR,
     gen_dir: Path = DEFAULT_GEN_DIR,
     fig_dir: Path = DEFAULT_FIG_DIR,
     verify_tex: Path | None = None,
@@ -2328,11 +2465,11 @@ def generate_all(
 
     nonfinite_issues: list[str] = []
 
-    # 1. Single-init validation (backward-compatible).
+    # 1. Single-init validation.
     val_summary = sync_single_init_validation(val_json, spot_json, gen_dir, fig_dir)
     nonfinite_issues.extend(scan_nonfinite(val_summary, "single_init"))
 
-    # 2. Multi-seed 4-task benchmark sweeps.
+    # 2. Multi-seed benchmark sweeps.
     task_analyses: dict[str, dict[str, Any]] = {}
     for t in TASK_ORDER:
         res_path = multiseed_dir / t / "results.json"
@@ -2345,7 +2482,7 @@ def generate_all(
     families = _compute_cross_task_families(task_analyses)
     pending_tasks = _write_multiseed_tables_and_plots(task_analyses, families, gen_dir, fig_dir)
 
-    # 3. Priority 1 ablations (+ optional post-hoc switch-margin diagnostic).
+    # 3. Controlled ablations (+ optional post-hoc switch-margin diagnostic).
     ablation_status = {
         "calibration_4tasks": _sync_ablation_calibration(ablations_dir, gen_dir),
         "decoupled_prior": _sync_ablation_decoupled_prior(ablations_dir, gen_dir),
@@ -2353,9 +2490,9 @@ def generate_all(
         "adapted_niche_scoring": _sync_ablation_niche_scoring(ablations_dir, gen_dir, fig_dir),
         "posthoc_switch_gate": _sync_ablation_posthoc_switch(ablations_dir, gen_dir),
     }
-    m3_status = _sync_m3_ablations(m3_dir, gen_dir) if m3_dir.is_dir() else {}
+    causal_status = _sync_causal_ablations(causal_dir, gen_dir) if causal_dir.is_dir() else {}
 
-    # 4. Strip internal numpy arrays before writing audit JSON.
+    # 4. Strip internal numpy arrays before writing summary JSON.
     clean_tasks = {
         t: {k: v for k, v in ta.items() if not k.startswith("_")}
         for t, ta in task_analyses.items()
@@ -2381,7 +2518,7 @@ def generate_all(
         "multiseed": clean_tasks,
         "inference_families": families,
         "ablations": ablation_status,
-        "m3_ablations": m3_status,
+        "causal_ablations": causal_status,
         "config_parity": check_config_parity(),
         "nonfinite_issues": nonfinite_issues,
         "pending_tex_files": pending_tex_files,
@@ -2392,12 +2529,11 @@ def generate_all(
         encoding="utf-8",
     )
 
-    # Print crisp audit report.
     print("=== CalibQD Manuscript Sync Report ===")
     print(f"Generated dir : {gen_dir}")
     print(f"Figures dir   : {fig_dir}")
     print(f"Single-init   : OK (n_test={val_summary['n_test']}, 9-shift CalibQD={val_summary['spot_shift_means']['calibqd']:.1f})")
-    print(f"Multi-seed    : {len(task_analyses)}/4 tasks loaded {list(task_analyses.keys())} | pending={pending_tasks}")
+    print(f"Multi-seed    : {len(task_analyses)}/{len(TASK_ORDER)} tasks loaded {list(task_analyses.keys())} | pending={pending_tasks}")
     abl_ok = [k for k, v in ablation_status.items() if v["status"] == "ok"]
     abl_pend = [k for k, v in ablation_status.items() if v["status"] != "ok"]
     print(f"Ablations     : {len(abl_ok)}/{len(ablation_status)} loaded {abl_ok} | pending={abl_pend}")
@@ -2433,7 +2569,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--spot-json", type=Path, default=DEFAULT_SPOT_JSON)
     parser.add_argument("--multiseed-dir", type=Path, default=DEFAULT_MULTISEED_DIR)
     parser.add_argument("--ablations-dir", type=Path, default=DEFAULT_ABLATIONS_DIR)
-    parser.add_argument("--m3-dir", type=Path, default=DEFAULT_M3_DIR)
+    parser.add_argument("--causal-dir", type=Path, default=DEFAULT_CAUSAL_DIR)
     parser.add_argument("--gen-dir", type=Path, default=DEFAULT_GEN_DIR)
     parser.add_argument("--fig-dir", type=Path, default=DEFAULT_FIG_DIR)
     parser.add_argument("--verify-tex", type=Path, default=ROOT / "manuscript" / "main.tex")
@@ -2444,7 +2580,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         spot_json=args.spot_json,
         multiseed_dir=args.multiseed_dir,
         ablations_dir=args.ablations_dir,
-        m3_dir=args.m3_dir,
+        causal_dir=args.causal_dir,
         gen_dir=args.gen_dir,
         fig_dir=args.fig_dir,
         verify_tex=args.verify_tex,

@@ -96,6 +96,13 @@ STANDARD_PERTURBATIONS: tuple[DynamicsPerturbation, ...] = (
     DynamicsPerturbation(name="friction_0.5x", mass_scale=1.0, friction_scale=0.5, actuator_gain=1.0),
 )
 
+MODERATE_PERTURBATIONS: tuple[DynamicsPerturbation, ...] = (
+    DynamicsPerturbation(name="mass_0.75x", mass_scale=0.75, friction_scale=1.0, actuator_gain=1.0),
+    DynamicsPerturbation(name="mass_1.25x", mass_scale=1.25, friction_scale=1.0, actuator_gain=1.0),
+    DynamicsPerturbation(name="actuator_0.80x", mass_scale=1.0, friction_scale=1.0, actuator_gain=0.8),
+    DynamicsPerturbation(name="friction_0.70x", mass_scale=1.0, friction_scale=0.7, actuator_gain=1.0),
+)
+
 FAULT_PERTURBATIONS_BY_TASK: Mapping[str, tuple[DynamicsPerturbation, ...]] = {
     "walker2d": (
         DynamicsPerturbation(
@@ -160,11 +167,32 @@ FAULT_PERTURBATIONS_BY_TASK: Mapping[str, tuple[DynamicsPerturbation, ...]] = {
             fault_onset_step=40,
         ),
     ),
+    "ant": (
+        # Verified MuJoCo Ant-v5 actuators: (2,3) = front-left leg 1 (hip_1, ankle_1).
+        DynamicsPerturbation(
+            name="leg1_weak_0.2x",
+            actuator_gain=(1.0, 1.0, 0.2, 0.2, 1.0, 1.0, 1.0, 1.0),
+        ),
+        DynamicsPerturbation(
+            name="leg1_locked_0.0x",
+            actuator_gain=(1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0),
+        ),
+        DynamicsPerturbation(
+            name="sudden_leg1_locked_t150",
+            actuator_gain=(1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0),
+            fault_onset_step=150,
+        ),
+        DynamicsPerturbation(
+            name="sudden_mass_1.5x_t150",
+            mass_scale=1.5,
+            fault_onset_step=150,
+        ),
+    ),
 }
 
 
 def get_task_perturbations(task: str, suite: str = "all") -> tuple[DynamicsPerturbation, ...]:
-    """Return perturbation presets for ``task`` under suite in {'standard', 'faults', 'all'}."""
+    """Return perturbation presets for ``task`` under suite in {'standard', 'moderate', 'faults', 'all', 'full'}."""
     task_key = task.strip().lower()
     if task_key not in FAULT_PERTURBATIONS_BY_TASK:
         raise ValueError(
@@ -173,12 +201,16 @@ def get_task_perturbations(task: str, suite: str = "all") -> tuple[DynamicsPertu
     suite_key = suite.strip().lower()
     if suite_key == "standard":
         return STANDARD_PERTURBATIONS
+    if suite_key == "moderate":
+        return (STANDARD_PERTURBATIONS[0], *MODERATE_PERTURBATIONS)
     if suite_key == "faults":
         return FAULT_PERTURBATIONS_BY_TASK[task_key]
     if suite_key == "all":
         return STANDARD_PERTURBATIONS + FAULT_PERTURBATIONS_BY_TASK[task_key]
+    if suite_key == "full":
+        return STANDARD_PERTURBATIONS + MODERATE_PERTURBATIONS + FAULT_PERTURBATIONS_BY_TASK[task_key]
     raise ValueError(
-        f"Unsupported perturbation suite {suite!r}. Expected 'standard', 'faults', or 'all'."
+        f"Unsupported perturbation suite {suite!r}. Expected 'standard', 'moderate', 'faults', 'all', or 'full'."
     )
 
 
@@ -599,6 +631,9 @@ class RolloutSummary:
     mean_observe_ms: float = 0.0
     post_fault_episode_returns: tuple[float, ...] = ()
     mean_post_fault_return: float | None = None
+    episode_lengths: tuple[int, ...] = ()
+    mean_episode_length: float = 0.0
+    premature_termination_rate: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize rollout metrics for JSON output, omitting raw initial_states arrays."""
@@ -647,6 +682,8 @@ def evaluate_agent_in_env(
     episode_returns: list[float] = []
     discounted_returns: list[float] = []
     post_fault_returns: list[float] = []
+    episode_lengths: list[int] = []
+    premature_terminations = 0
     initial_states: list[NDArray[np.float32]] = []
     fault_onset = int(perturbation.fault_onset_step)
     mode_counts: dict[str, int] = {}
@@ -712,6 +749,8 @@ def evaluate_agent_in_env(
             ep_return = 0.0
             ep_disc_return = 0.0
             ep_post_fault = 0.0
+            ep_steps = 0
+            ep_terminated = False
             discount = 1.0
             obs_tensor = torch.as_tensor(obs_np, dtype=torch.float32, device=device)
             if bool(np.all(np.isfinite(obs_np))):
@@ -758,6 +797,7 @@ def evaluate_agent_in_env(
 
                 ep_return += reward_f
                 ep_disc_return += discount * reward_f
+                ep_steps += 1
                 if step_idx >= fault_onset:
                     ep_post_fault += reward_f
                 discount *= gamma
@@ -773,12 +813,16 @@ def evaluate_agent_in_env(
                     niche_switch_steps += 1
 
                 if done:
+                    ep_terminated = bool(terminated)
                     break
                 assert next_obs_tensor is not None
                 obs_tensor = next_obs_tensor
 
             episode_returns.append(ep_return)
             discounted_returns.append(ep_disc_return)
+            episode_lengths.append(ep_steps)
+            if ep_terminated and ep_steps < max_steps:
+                premature_terminations += 1
             if fault_onset > 0:
                 post_fault_returns.append(ep_post_fault)
     finally:
@@ -810,5 +854,16 @@ def evaluate_agent_in_env(
             float(np.mean(np.asarray(post_fault_returns, dtype=np.float64)))
             if post_fault_returns
             else None
+        ),
+        episode_lengths=tuple(int(v) for v in episode_lengths),
+        mean_episode_length=(
+            float(np.mean(np.asarray(episode_lengths, dtype=np.float64)))
+            if episode_lengths
+            else 0.0
+        ),
+        premature_termination_rate=(
+            float(premature_terminations / len(episode_lengths))
+            if episode_lengths
+            else 0.0
         ),
     )

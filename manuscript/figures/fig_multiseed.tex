@@ -121,6 +121,6 @@
 \caption{Per-task BC-normalized shifted return.}
 \label{fig:multiseed-tasks}
 \end{subfigure}
-\caption{\textbf{On fresh held-out seeds ($6$--$11$, $10$ episodes/condition), CalibQD beats stride-matched SP-MPPI across all four tasks ($p_{\text{Holm}} \le 0.0001$) and matches Direct Takeover while cutting Tier~3 planning $2.0\times$ ($95\%$ bootstrap CI).} \textbf{(a)}~Pooled GPU end-to-end (\texttt{act}+\texttt{observe}) latency versus BC-normalized all-shift return across all eight controllers. \textbf{(b)}~Per-task shifted returns across \texttt{Walker2d-v5}, \texttt{Hopper-v5}, \texttt{HalfCheetah-v5}, and \texttt{AdroitHandPen-v2}.}
+\caption{\textbf{On held-out seeds ($6$--$11$, $10$ episodes/condition), CalibQD beats stride-matched SP-MPPI across all four tasks ($p_{\text{Holm}} \le 0.0001$) and matches Direct Takeover while cutting Tier~3 planning $2.0\times$ ($95\%$ bootstrap CI).} \textbf{(a)}~Pooled GPU end-to-end step latency (action selection plus online transition update) versus BC-normalized all-shift return across all eight controllers. \textbf{(b)}~Per-task shifted returns across \texttt{Walker2d-v5}, \texttt{Hopper-v5}, \texttt{HalfCheetah-v5}, and \texttt{AdroitHandPen-v2}.}
 \label{fig:multiseed}
 \end{figure}
