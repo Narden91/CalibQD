@@ -3,11 +3,8 @@
 from __future__ import annotations
 
 import argparse
-import contextlib
 import gc
 import json
-import math
-import os
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -15,6 +12,7 @@ from typing import Any
 import numpy as np
 import torch
 
+from calibqd._runtime import apply_torch_thread_env
 from calibqd.adapters import CoupledFeatureRidgeAdapter, OnlineSGDDynamicsAdapter
 from calibqd.agent import DualProcessAgent
 from calibqd.baselines import (
@@ -23,11 +21,15 @@ from calibqd.baselines import (
     SingleElitePolicyAgent,
 )
 from calibqd.checkpoints import (
+    _atomic_write_json,
+    compute_stage_fingerprints,
     load_actor_stage,
     load_archive_stage,
     load_calibrators_stage,
     load_priors_stage,
+    load_td3bc_stage,
     load_world_model_stage,
+    save_td3bc_stage,
 )
 from calibqd.config import CalibQDConfig
 from calibqd.datasets import (
@@ -54,7 +56,7 @@ from calibqd.metrics import (
     paired_permutation_pvalue,
 )
 from calibqd.policy import LatentActor, distill_archive, train_base_bc_policy, train_td3bc_policy
-from calibqd.qd import PolicySpec, compute_bc_descriptor, evolve_repertoire
+from calibqd.qd import compute_bc_descriptor, evolve_repertoire
 from calibqd.world_model import set_seed
 
 DEFAULT_DATASETS: dict[str, list[str]] = {
@@ -109,28 +111,6 @@ def _benjamini_hochberg(p_values: list[float]) -> list[float]:
     return adjusted
 
 
-def _sanitize(obj: Any) -> Any:
-    if isinstance(obj, dict):
-        return {str(k): _sanitize(v) for k, v in obj.items()}
-    if isinstance(obj, (list, tuple)):
-        return [_sanitize(v) for v in obj]
-    if isinstance(obj, (np.floating, float)):
-        v = float(obj)
-        return v if math.isfinite(v) else None
-    if isinstance(obj, (np.integer, int)):
-        return int(obj)
-    if isinstance(obj, np.ndarray):
-        return _sanitize(obj.tolist())
-    return obj
-
-
-def _write_json(path: Path, payload: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(_sanitize(payload), indent=2, allow_nan=False) + "\n", encoding="utf-8")
-    tmp.replace(path)
-
-
 def _mean_sd(vals: list[float]) -> dict[str, float | int]:
     arr = np.asarray(vals, dtype=np.float64)
     return {
@@ -182,9 +162,24 @@ def _build_seed_bundle(
     wm_ckpt = ck_dir / "world_model.pt"
     if not wm_ckpt.is_file():
         raise FileNotFoundError(f"Missing cached world_model checkpoint: {wm_ckpt}")
-    wm_fp = torch.load(wm_ckpt, map_location=device, weights_only=False)["fingerprint"]
-    wm = load_world_model_stage(ck_dir, wm_fp, device)
-    assert wm is not None
+    action_dim = int(episodes[0].actions.shape[1])
+    fps, policy_spec = compute_stage_fingerprints(
+        task=task,
+        dataset_ids=ds_ids,
+        cfg_seed=cfg_s,
+        splits_cfg=splits_cfg,
+        seed=seed,
+        action_dim=action_dim,
+        uncertainty_source=uncertainty_source,
+        priors_cfg=priors_cfg,
+        wm_train_eps=wm_train_eps,
+        descriptor_fn=desc_fn,
+    )
+    wm = load_world_model_stage(ck_dir, fps["world_model"], device)
+    if wm is None:
+        raise RuntimeError(
+            f"World model checkpoint fingerprint mismatch at {wm_ckpt} (expected {fps['world_model'][:12]})."
+        )
     wm.eval()
 
     w = cfg_s.world_model.online_window
@@ -192,15 +187,7 @@ def _build_seed_bundle(
     gamma = cfg_s.world_model.gamma
 
     # Load locked stage calibrators if available to guarantee zero drift vs run_benchmark.py.
-    cals = None
-    cal_file = ck_dir / "calibrators.json"
-    if cal_file.is_file():
-        try:
-            cal_meta = json.loads(cal_file.read_text(encoding="utf-8"))
-            if isinstance(cal_meta, dict) and "fingerprint" in cal_meta:
-                cals = load_calibrators_stage(ck_dir, str(cal_meta["fingerprint"]))
-        except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError):
-            cals = None
+    cals = load_calibrators_stage(ck_dir, fps["calibrators"])
     if cals is None:
         cals = fit_calibrators(
             wm,
@@ -231,21 +218,25 @@ def _build_seed_bundle(
     else:
         src_resolved = uncertainty_source
     cal = cals[src_resolved]
+    if src_resolved != uncertainty_source:
+        fps, policy_spec = compute_stage_fingerprints(
+            task=task,
+            dataset_ids=ds_ids,
+            cfg_seed=cfg_s,
+            splits_cfg=splits_cfg,
+            seed=seed,
+            action_dim=action_dim,
+            uncertainty_source=src_resolved,
+            priors_cfg=priors_cfg,
+            wm_train_eps=wm_train_eps,
+            descriptor_fn=desc_fn,
+        )
 
     # Load locked Stage-3b priors checkpoint when available (eliminates retrain drift vs run_benchmark.py).
-    nom_pol = None
-    prior_pol = None
-    priors_file = ck_dir / "priors.pt"
-    if priors_file.is_file():
-        try:
-            p_raw = torch.load(priors_file, map_location=device, weights_only=True)
-            if isinstance(p_raw, dict) and "fingerprint" in p_raw:
-                loaded_p = load_priors_stage(ck_dir, str(p_raw["fingerprint"]), device)
-                if loaded_p is not None:
-                    nom_pol, prior_pol = loaded_p
-        except (OSError, RuntimeError, KeyError, TypeError, ValueError):
-            nom_pol = prior_pol = None
-    if nom_pol is None or prior_pol is None:
+    loaded_p = load_priors_stage(ck_dir, fps["priors"], device)
+    if loaded_p is not None:
+        nom_pol, prior_pol = loaded_p
+    else:
         nom_top_q = float(priors_cfg.get("nom_bc_top_quantile", 0.20))
         nom_max_samples = int(priors_cfg.get("nom_bc_max_samples", 200_000))
         nom_epochs = int(priors_cfg.get("nom_bc_epochs", 60))
@@ -315,15 +306,7 @@ def _build_seed_bundle(
         else:
             qd_cfg = replace(qd_cfg, desc_ranges=compute_train_desc_ranges(wm_train_eps))
 
-    arch_loaded = None
-    arch_meta_file = ck_dir / "archive_meta.json"
-    if arch_meta_file.is_file():
-        try:
-            a_meta = json.loads(arch_meta_file.read_text(encoding="utf-8"))
-            if isinstance(a_meta, dict) and "fingerprint" in a_meta:
-                arch_loaded = load_archive_stage(ck_dir, str(a_meta["fingerprint"]))
-        except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError):
-            arch_loaded = None
+    arch_loaded = load_archive_stage(ck_dir, fps["archive"])
 
     if arch_loaded is not None:
         sols = arch_loaded["solutions"]
@@ -332,13 +315,6 @@ def _build_seed_bundle(
         c_bc_np = np.asarray(arch_loaded["bc_descriptor"], dtype=np.float32).reshape(-1)
         policy_spec = arch_loaded["policy_spec"]
     else:
-        policy_spec = PolicySpec(
-            cfg_s.world_model.latent_dim,
-            8,
-            int(episodes[0].actions.shape[1]),
-            action_scale=1.0,
-            residual_scale=qd_cfg.residual_scale,
-        )
         start_states = torch.as_tensor(
             sample_initial_states(wm_train_eps, count=qd_starts, rng=np.random.default_rng(seed + 8)),
             dtype=torch.float32,
@@ -379,15 +355,7 @@ def _build_seed_bundle(
     c_bc_t = torch.as_tensor(c_bc_np, dtype=torch.float32, device=device)
 
     # Load locked Stage-5 actor checkpoint when available.
-    actor_loaded = None
-    actor_file = ck_dir / "actor.pt"
-    if actor_file.is_file():
-        try:
-            act_raw = torch.load(actor_file, map_location=device, weights_only=True)
-            if isinstance(act_raw, dict) and "fingerprint" in act_raw:
-                actor_loaded = load_actor_stage(ck_dir, str(act_raw["fingerprint"]), device, base_policy=prior_pol)
-        except (OSError, RuntimeError, KeyError, TypeError, ValueError):
-            actor_loaded = None
+    actor_loaded = load_actor_stage(ck_dir, fps["actor"], device, base_policy=prior_pol)
     if actor_loaded is not None:
         actor, arch_descs = actor_loaded
     else:
@@ -451,6 +419,9 @@ def _build_seed_bundle(
         "policy_spec": policy_spec,
         "zero_param": zero_param,
         "num_elites": int(sols.shape[0]),
+        "ck_dir": ck_dir,
+        "fps": fps,
+        "priors_cfg": priors_cfg,
     }
 
 
@@ -543,13 +514,27 @@ def run_calibration_4tasks_leakfree(
             n_val = max(1, round(wm_val_frac * len(split.train)))
             perm = rng_sp.permutation(len(split.train))
             wm_val_eps = [split.train[int(i)] for i in perm[:n_val]]
+            wm_train_eps = [split.train[int(i)] for i in perm[n_val:]]
             ck_dir = checkpoint_root / task / f"checkpoints/seed_{seed}"
             wm_ckpt = ck_dir / "world_model.pt"
             if not wm_ckpt.is_file():
                 raise FileNotFoundError(f"Missing cached world_model checkpoint: {wm_ckpt}")
-            wm_fp = torch.load(wm_ckpt, map_location=device, weights_only=False)["fingerprint"]
-            wm = load_world_model_stage(ck_dir, wm_fp, device)
-            assert wm is not None
+            fps, _ = compute_stage_fingerprints(
+                task=task,
+                dataset_ids=ds_ids,
+                cfg_seed=cfg_s,
+                splits_cfg=splits_cfg,
+                seed=seed,
+                action_dim=int(episodes[0].actions.shape[1]),
+                priors_cfg=raw_cfg.get("training_priors"),
+                wm_train_eps=wm_train_eps,
+                descriptor_fn=desc_fn,
+            )
+            wm = load_world_model_stage(ck_dir, fps["world_model"], device)
+            if wm is None:
+                raise RuntimeError(
+                    f"World model checkpoint fingerprint mismatch at {wm_ckpt} (expected {fps['world_model'][:12]})."
+                )
             wm.eval()
             cals = fit_calibrators(
                 wm,
@@ -632,7 +617,7 @@ def run_calibration_4tasks_leakfree(
             "h25_pass_count": int(sum(1 for v in h25_min if v >= 0.90)),
         }
     out_path = output_dir / "calibration_4tasks_leakfree.json"
-    _write_json(out_path, out)
+    _atomic_write_json(out_path, out, sanitize=True)
     return out_path
 
 
@@ -759,29 +744,57 @@ def run_causal_suite(
 
             if run_qd_cal:
                 # Pillar-1 causal ablation: raw 1-sigma (unpenalized) vs split conformal vs PAC Mondrian in offline CMA-MAE.
+                w_qd = b["cfg"].world_model.online_window
                 h_qd = b["cfg"].world_model.horizon
-                qd_starts = int(raw_cfg.get("training_priors", {}).get("qd_start_states_count", 16))
+                p_cfg = b["priors_cfg"]
+                qd_starts = int(p_cfg.get("qd_start_states_count", 16))
+                qd_use_mid = bool(p_cfg.get("use_mid_states", False))
+                qd_mid_count = int(p_cfg.get("qd_mid_states_count", qd_starts))
                 st_t = torch.as_tensor(
                     sample_initial_states(b["wm_train_eps"], count=qd_starts, rng=np.random.default_rng(seed + 8)),
                     dtype=torch.float32,
                     device=device,
                 )
+                mid_states_t = (
+                    torch.as_tensor(
+                        sample_mixed_states(
+                            b["wm_train_eps"], count=qd_mid_count, horizon=h_qd, rng=np.random.default_rng(seed + 9)
+                        ),
+                        dtype=torch.float32,
+                        device=device,
+                    )
+                    if qd_use_mid
+                    else None
+                )
                 cal_split = fit_calibrators(
                     wm,
                     b["split"].cal,
-                    replace(b["cfg"], conformal=replace(b["cfg"].conformal, pac_delta=None)),
+                    b["cfg"],
                     np.random.default_rng(seed + 3),
                     device,
                     b["desc_fn"],
                     sources=(b["src"],),
                     val_episodes=b["wm_val_eps"],
                     use_mc_targets_for_horizon=True,
+                    use_pac_horizons=(),
+                )[b["src"]]
+                cal_pac = fit_calibrators(
+                    wm,
+                    b["split"].cal,
+                    b["cfg"],
+                    np.random.default_rng(seed + 3),
+                    device,
+                    b["desc_fn"],
+                    sources=(b["src"],),
+                    val_episodes=b["wm_val_eps"],
+                    use_mc_targets_for_horizon=True,
+                    use_pac_horizons=(w_qd, h_qd),
                 )[b["src"]]
                 qd_variants: dict[str, Any] = {}
                 for v_name, v_cal, v_unpen in (
                     ("qd_unpenalized_raw", b["cal"], True),
                     ("qd_split_conformal", cal_split, False),
-                    ("qd_pac_mondrian", b["cal"], False),
+                    ("qd_pac_mondrian", cal_pac, False),
                 ):
                     qd_v, _ = evolve_repertoire(
                         wm,
@@ -797,6 +810,7 @@ def run_causal_suite(
                         require_state_anchor=True,
                         base_policy=b["prior_pol"],
                         nominal_policy=b["nom_pol"],
+                        mid_states=mid_states_t,
                     )
                     v_sols, v_descs, v_objs = qd_v.elites()
                     if v_sols.shape[0] > 0:
@@ -839,21 +853,30 @@ def run_causal_suite(
                 )
 
             if run_td3bc:
-                tr_s, tr_a, tr_r, tr_ns, tr_d = sample_uniform_transitions(
-                    b["wm_train_eps"], max_samples=200_000, rng=np.random.default_rng(seed + 41)
-                )
-                td3_pol, _ = train_td3bc_policy(
-                    wm,
-                    torch.as_tensor(tr_s, dtype=torch.float32, device=device),
-                    torch.as_tensor(tr_a, dtype=torch.float32, device=device),
-                    torch.as_tensor(tr_r, dtype=torch.float32, device=device),
-                    torch.as_tensor(tr_ns, dtype=torch.float32, device=device),
-                    torch.as_tensor(tr_d, dtype=torch.float32, device=device),
-                    hidden_dim=256,
-                    num_steps=15_000,
-                    batch_size=512,
-                    seed=seed,
-                )
+                p_cfg = b["priors_cfg"]
+                td3_pol = load_td3bc_stage(b["ck_dir"], b["fps"]["td3bc"], device)
+                if td3_pol is None:
+                    tr_s, tr_a, tr_r, tr_ns, tr_d = sample_uniform_transitions(
+                        b["wm_train_eps"],
+                        max_samples=int(p_cfg.get("nom_bc_max_samples", 200_000)),
+                        rng=np.random.default_rng(seed + 41),
+                    )
+                    td3_pol, _ = train_td3bc_policy(
+                        wm,
+                        torch.as_tensor(tr_s, dtype=torch.float32, device=device),
+                        torch.as_tensor(tr_a, dtype=torch.float32, device=device),
+                        torch.as_tensor(tr_r, dtype=torch.float32, device=device),
+                        torch.as_tensor(tr_ns, dtype=torch.float32, device=device),
+                        torch.as_tensor(tr_d, dtype=torch.float32, device=device),
+                        hidden_dim=int(p_cfg.get("nom_bc_hidden_dim", 256)),
+                        num_steps=15_000,
+                        batch_size=int(p_cfg.get("nom_bc_batch_size", 512)),
+                        seed=seed,
+                    )
+                    if b["ck_dir"].is_dir():
+                        save_td3bc_stage(
+                            b["ck_dir"], td3_pol, b["fps"]["td3bc"], metadata={"task": task, "seed": seed}
+                        )
                 td3_ctrls = {
                     "td3bc": SingleElitePolicyAgent(wm, b["zero_param"], b["policy_spec"], niche_index=0, base_policy=td3_pol),
                     "calibqd_td3bc": DualProcessAgent(
@@ -946,40 +969,25 @@ def run_causal_suite(
         ("online_adapter_cmp", adp_res),
     ):
         p = output_dir / f"{name}.json"
-        _write_json(p, data)
+        _atomic_write_json(p, data, sanitize=True)
         paths[name] = p
     if run_eta:
         p = output_dir / "eta_with_refs.json"
-        _write_json(p, eta_res)
+        _atomic_write_json(p, eta_res, sanitize=True)
         paths["eta_with_refs"] = p
     if run_td3bc:
         p = output_dir / "td3bc_plugin.json"
-        _write_json(p, td3_res)
+        _atomic_write_json(p, td3_res, sanitize=True)
         paths["td3bc_plugin"] = p
     if run_qd_cal:
         p = output_dir / "qd_calibration_ablation.json"
-        _write_json(p, qd_cal_res)
+        _atomic_write_json(p, qd_cal_res, sanitize=True)
         paths["qd_calibration_ablation"] = p
     return paths
 
 
-def _apply_torch_thread_env() -> None:
-    """Honor TORCH_NUM_THREADS and TORCH_NUM_INTEROP_THREADS when exported by shell launchers."""
-    raw_intra = os.environ.get("TORCH_NUM_THREADS")
-    if raw_intra:
-        n_intra = int(raw_intra)
-        if n_intra >= 1:
-            torch.set_num_threads(n_intra)
-    raw_interop = os.environ.get("TORCH_NUM_INTEROP_THREADS")
-    if raw_interop:
-        n_interop = int(raw_interop)
-        if n_interop >= 1:
-            with contextlib.suppress(RuntimeError):
-                torch.set_num_interop_threads(n_interop)
-
-
 def main(argv: list[str] | None = None) -> int:
-    _apply_torch_thread_env()
+    apply_torch_thread_env()
     parser = argparse.ArgumentParser(description="Run causal ablations, offline QD calibration, and leak-free calibration checks.")
     parser.add_argument("--config", type=Path, default=Path("configs/positive_eval_locked.json"))
     parser.add_argument("--tasks", nargs="+", default=["walker2d", "hopper", "halfcheetah", "pen"])

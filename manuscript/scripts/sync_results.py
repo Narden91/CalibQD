@@ -279,9 +279,15 @@ def stouffer_meta_z(task_diffs: Sequence[np.ndarray]) -> dict[str, float | None]
         if d.size < 2:
             continue
         sd = float(np.std(d, ddof=1))
+        mean_d = float(np.mean(d))
         if sd <= 1e-15:
+            if abs(mean_d) <= 1e-15:
+                z_vals.append(0.0)
+            else:
+                z_cap = float(stats.norm.isf(1e-15))
+                z_vals.append(z_cap if mean_d > 0.0 else -z_cap)
             continue
-        t_stat = float(np.mean(d) / (sd / math.sqrt(d.size)))
+        t_stat = float(mean_d / (sd / math.sqrt(d.size)))
         df = d.size - 1
         # Map exact Student-t CDF tail to standard normal Z preserving sign.
         p_one = float(stats.t.sf(abs(t_stat), df))
@@ -344,7 +350,7 @@ def paired_sign_flip_pvalue(
         return 1.0, "exact" if n <= EXACT_SIGN_FLIP_MAX_N else f"mc_{mc_resamples}"
 
     obs = abs(float(np.mean(diffs)))
-    threshold = obs - 1e-12 * max(obs, 1.0)
+    threshold = obs * (1.0 - 1e-12)
     if n <= EXACT_SIGN_FLIP_MAX_N:
         signs = np.array(list(itertools.product((-1.0, 1.0), repeat=n)), dtype=np.float64)
         perm_stats = np.abs((signs * diffs[None, :]).mean(axis=1))
@@ -372,8 +378,8 @@ def paired_hedges_gz(a: Sequence[float] | np.ndarray, b: Sequence[float] | np.nd
     diffs = np.asarray(a, dtype=np.float64) - np.asarray(b, dtype=np.float64)
     n = diffs.size
     mean_d = float(np.mean(diffs))
-    if n < 2:
-        return 0.0 if abs(mean_d) <= 1e-15 else None
+    if n <= 2:
+        return 0.0 if (n >= 1 and abs(mean_d) <= 1e-15) else None
     sd_d = float(np.std(diffs, ddof=1))
     if sd_d <= 1e-15:
         return 0.0 if abs(mean_d) <= 1e-15 else None

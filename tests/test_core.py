@@ -3064,7 +3064,7 @@ def test_coupled_ridge_defer_eval_bank_mppi_prior_and_descriptors() -> None:
     for _ in range(2):
         ag.shift_detector.record_step(s0, torch.zeros(action_dim), 0.0)
     _, info_defer = ag.act(s0)
-    assert info_defer.mode == "system2_ra_mppi"
+    assert info_defer.mode == "system1"
     assert mppi_calls == 0  # Tier-2 evaluated, Tier-3 deferred to t+1!
     assert ag.shift_detector.tier2_reject_cooldown == 2
 
@@ -3113,6 +3113,121 @@ def test_decoupled_module_dag_has_no_agent_to_baselines_cycle() -> None:
         elif isinstance(node, ast.Import):
             for alias in node.names:
                 assert not alias.name.startswith("calibqd.baselines"), f"Circular import found: {alias.name}"
+
+
+@pytest.mark.parametrize("actor_mode", ["ddpg_bc", "awr"])
+def test_train_iql_policy_extracts_high_return_actions_and_validates_inputs(actor_mode: str) -> None:
+    """Verify IQL expectile V/Q + actor extraction prefers minority high-reward actions."""
+    from calibqd.policy import train_iql_policy
+
+    state_dim, action_dim, desc_dim = 4, 2, 2
+    wm = ValueEnsemble(
+        state_dim=state_dim,
+        action_dim=action_dim,
+        desc_dim=desc_dim,
+        config=WorldModelConfig(latent_dim=8, hidden_dim=16, ensemble_size=2, horizon=4, online_window=2),
+    )
+    rng = np.random.default_rng(7)
+    n_bad, n_good = 160, 40
+    s_bad = rng.normal(0.0, 0.25, size=(n_bad, state_dim)).astype(np.float32)
+    s_good = rng.normal(0.0, 0.25, size=(n_good, state_dim)).astype(np.float32)
+    a_bad = np.full((n_bad, action_dim), -0.8, dtype=np.float32)
+    a_good = np.full((n_good, action_dim), 0.8, dtype=np.float32)
+    r_bad = np.full((n_bad,), -2.0, dtype=np.float32)
+    r_good = np.full((n_good,), 5.0, dtype=np.float32)
+
+    states = torch.as_tensor(np.concatenate([s_bad, s_good], axis=0))
+    actions = torch.as_tensor(np.concatenate([a_bad, a_good], axis=0))
+    rewards = torch.as_tensor(np.concatenate([r_bad, r_good], axis=0))
+    next_states = states.clone()
+    dones = torch.ones_like(rewards)
+
+    pol1, hist1 = train_iql_policy(
+        wm, states, actions, rewards, next_states, dones,
+        hidden_dim=32, num_steps=450, batch_size=64, expectile=0.7,
+        actor_mode=actor_mode, q_alpha=2.0, beta=3.0, warmup_vq_steps=150, seed=11,
+    )
+    pol2, _ = train_iql_policy(
+        wm, states, actions, rewards, next_states, dones,
+        hidden_dim=32, num_steps=450, batch_size=64, expectile=0.7,
+        actor_mode=actor_mode, q_alpha=2.0, beta=3.0, warmup_vq_steps=150, seed=11,
+    )
+    assert pol1.uses_raw_state is True
+    assert not pol1.training
+    assert len(hist1["v_loss"]) >= 1
+    assert all(math.isfinite(x) for x in hist1["actor_loss"])
+
+    probe_s = torch.zeros((8, state_dim), dtype=torch.float32)
+    probe_z = wm.encode(probe_s, detach=True)
+    with torch.no_grad():
+        pred1 = pol1(probe_z, state=probe_s)
+        pred2 = pol2(probe_z, state=probe_s)
+        pred_latent = pol1(probe_z, state=None)
+    assert torch.allclose(pred1, pred2, atol=1e-6)
+    assert float(pred1.mean().item()) > 0.30
+    assert float(pred1.abs().max().item()) <= 1.0 + 1e-6
+    assert torch.all(torch.isfinite(pred_latent))
+    assert float(pred_latent.mean().item()) > 0.0
+
+    bad_rewards = rewards.clone()
+    bad_rewards[0] = float("nan")
+    with pytest.raises(ValueError, match="finite"):
+        train_iql_policy(wm, states, actions, bad_rewards, next_states, dones, num_steps=5)
+    with pytest.raises(ValueError, match="expectile"):
+        train_iql_policy(wm, states, actions, rewards, next_states, dones, expectile=1.0, num_steps=5)
+    with pytest.raises(ValueError, match="actor_mode"):
+        train_iql_policy(wm, states, actions, rewards, next_states, dones, actor_mode="invalid", num_steps=5)
+
+
+def test_europa_cpu_and_math_bugfixes() -> None:
+    """Fast check for math, data, JSON sanitization, and CPU runtime fixes."""
+    from calibqd._runtime import apply_torch_thread_env
+    from calibqd.checkpoints import sanitize_json
+    from calibqd.datasets import Episode, sample_uniform_transitions
+    from calibqd.metrics import paired_permutation_pvalue
+
+    apply_torch_thread_env()
+    san = sanitize_json({"ok": True, "no": False, "n": np.int64(3), "bad": float("nan")})
+    assert san["ok"] is True
+    assert san["no"] is False
+    assert san["n"] == 3
+    assert san["bad"] is None
+
+    # M-10: tiny positive paired diffs keep exact 2/2^n p-value
+    p_tiny = paired_permutation_pvalue(
+        np.full(10, 1e-13, dtype=np.float64),
+        np.zeros(10, dtype=np.float64),
+    )
+    assert math.isclose(p_tiny, 2.0 / 1024.0, rel_tol=1e-9)
+
+    # M-13b: explicit Episode.truncated clears terminal done even when tail reward is 0
+    ep = Episode(
+        states=np.zeros((6, 3), dtype=np.float32),
+        actions=np.zeros((6, 2), dtype=np.float32),
+        rewards=np.array([1.0, 1.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32),
+        next_states=np.zeros((6, 3), dtype=np.float32),
+        dones=np.array([False, False, False, False, False, True], dtype=np.bool_),
+        episode_id="ep_trunc",
+        mc_returns=np.array([1.99, 1.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32),
+        aux_targets=np.zeros((6, 2), dtype=np.float32),
+        descriptor=np.zeros(2, dtype=np.float32),
+        truncated=True,
+    )
+    _, _, _, _, d_trunc = sample_uniform_transitions([ep], 6, np.random.default_rng(0), ignore_timeouts=True)
+    assert not bool(d_trunc[-1])
+
+    # M-03: tied predictions do not collapse stratum coverage
+    preds = np.array([0.0] * 5 + [1.0] * 30 + [2.0] * 5, dtype=np.float64)
+    errs = np.array([0.1] * 10 + [99.0] * 25 + [0.1] * 5, dtype=np.float64)
+    spreads = np.ones(40, dtype=np.float64)
+    cal = MondrianEnsembleCalibrator(
+        ConformalConfig(alpha=0.10, pac_delta=None, num_strata=4, fallback_strata=2, min_stratum_episodes=5)
+    )
+    table = cal.fit_horizon(5, preds, preds + errs, spreads, use_pac=False)
+    cov = np.mean(errs <= table.scales[np.searchsorted(table.bin_edges, preds, side="left")])
+    assert float(cov) >= 0.90
+
+
 
 
 

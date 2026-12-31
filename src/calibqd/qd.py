@@ -477,7 +477,7 @@ def _unpack_rollout_np(
     return j_hat, b_hat, val_spread, sigma_b, dyn_spread
 
 
-@torch.no_grad()
+@torch.inference_mode()
 def _rollout_candidates_packed(
     world_model: ValueEnsemble,
     params: Tensor,
@@ -547,15 +547,21 @@ def _rollout_candidates_packed(
         act_pb = _eval_unpacked_policy_actions(
             w1, b1, w2, b2, z_pol, policy_spec, base_policy, bp_dev, bp_dt, uses_raw_state, mean_states
         )
-        if step < horizon - 1:
-            z_pol = world_model.step_canonical_latent(z_pol, act_pb)
         action_pb_steps.append(act_pb)
         act_k = act_pb.unsqueeze(0).expand(k, p_count, b_count, d_a)
 
         za = torch.cat([z_cur, act_k], dim=-1)
         rew_k = world_model.reward_heads(za).squeeze(-1) * world_model.reward_std + world_model.reward_mean
         returns = returns + factor * rew_k
-        z_cur = z_cur + world_model.dynamics_heads(za)
+        dyn_delta = world_model.dynamics_heads(za)
+        z_cur = z_cur + dyn_delta
+        if step < horizon - 1:
+            # At step 0 all K heads share z_start == z_pol, so dyn_delta.mean(dim=0) matches step_canonical_latent.
+            z_pol = (
+                z_pol + dyn_delta.mean(dim=0)
+                if step == 0
+                else world_model.step_canonical_latent(z_pol, act_pb)
+            )
 
         if cur_states is not None and anchor is not None:
             if state_returns is not None:

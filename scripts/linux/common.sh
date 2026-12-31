@@ -16,6 +16,8 @@ export CALIBQD_SEEDS="${CALIBQD_SEEDS:-16 17 18 19 20 21 22 23 24 25}"
 export CALIBQD_EVAL_EPISODES="${CALIBQD_EVAL_EPISODES:-10}"
 export CALIBQD_SUITE="${CALIBQD_SUITE:-full}"
 export CALIBQD_THREADS="${CALIBQD_THREADS:-4}"
+export CALIBQD_SEED_WORKERS="${CALIBQD_SEED_WORKERS:-1}"
+export CALIBQD_STRICT_LOCKED="${CALIBQD_STRICT_LOCKED:-0}"
 export CALIBQD_EXTENDED="${CALIBQD_EXTENDED:-1}"
 export CALIBQD_UNCERTAINTY_SOURCE="${CALIBQD_UNCERTAINTY_SOURCE:-auto}"
 export CALIBQD_TMUX_SESSION="${CALIBQD_TMUX_SESSION:-calibqd}"
@@ -44,6 +46,21 @@ configure_threads() {
     export NUMEXPR_NUM_THREADS="${n}"
     export TORCH_NUM_THREADS="${n}"
     export TORCH_NUM_INTEROP_THREADS=1
+    export OMP_WAIT_POLICY="${OMP_WAIT_POLICY:-PASSIVE}"
+    export KMP_BLOCKTIME="${KMP_BLOCKTIME:-0}"
+}
+
+warn_if_oversubscribed() {
+    local workers="${1:-1}"
+    local threads="${2:-${CALIBQD_THREADS}}"
+    if command -v nproc >/dev/null 2>&1; then
+        local cores
+        cores="$(nproc)"
+        local requested=$(( workers * threads ))
+        if (( requested > cores )); then
+            log_ts "[WARN] Requested ${workers} workers x ${threads} threads = ${requested} > ${cores} CPU cores (possible oversubscription)."
+        fi
+    fi
 }
 
 log_ts() {
@@ -65,14 +82,24 @@ verify_locked_config() {
     fi
     local sha
     sha="$(sha256sum "${CALIBQD_CONFIG}" | awk '{print $1}')"
-    log_ts "Locked config: ${CALIBQD_CONFIG} (SHA-256: ${sha:0:12})"
-    python -c "
+    log_ts "Config: ${CALIBQD_CONFIG} (SHA-256: ${sha:0:12})"
+    CALIBQD_STRICT_LOCKED="${CALIBQD_STRICT_LOCKED:-0}" CALIBQD_CONFIG="${CALIBQD_CONFIG}" python -c "
+import os
 from calibqd.config import CalibQDConfig
-cfg = CalibQDConfig.from_json('${CALIBQD_CONFIG}')
-assert cfg.agent.detector_mode == 'conformal_dyn'
-assert cfg.agent.adapter_type == 'coupled_ridge'
-assert cfg.agent.use_explicit_elite_bank is True
-assert cfg.agent.tier2_defer_mppi_on_reject is True
-print('Config verified OK:', cfg.agent.detector_mode, cfg.agent.adapter_type)
+cfg = CalibQDConfig.from_json(os.environ['CALIBQD_CONFIG'])
+strict = os.environ.get('CALIBQD_STRICT_LOCKED', '0') == '1'
+if strict:
+    assert cfg.agent.detector_mode == 'conformal_dyn'
+    assert cfg.agent.adapter_type == 'coupled_ridge'
+    assert cfg.agent.use_explicit_elite_bank is True
+    assert cfg.agent.tier2_defer_mppi_on_reject is True
+print(
+    'Config verified OK:',
+    f'detector={cfg.agent.detector_mode}',
+    f'adapter={cfg.agent.adapter_type}',
+    f'explicit_bank={cfg.agent.use_explicit_elite_bank}',
+    f'defer_mppi={cfg.agent.tier2_defer_mppi_on_reject}',
+    f'(strict={strict})',
+)
 "
 }

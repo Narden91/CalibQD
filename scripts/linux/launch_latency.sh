@@ -21,8 +21,9 @@ while [[ $# -gt 0 ]]; do
         --steps) STEPS="$2"; shift 2 ;;
         --warmup-steps) WARMUP="$2"; shift 2 ;;
         --uncertainty-source) CALIBQD_UNCERTAINTY_SOURCE="$2"; shift 2 ;;
+        --threads) CALIBQD_THREADS="$2"; shift 2 ;;
         -h|--help)
-            echo "Usage: $0 [--task walker2d] [--seed 16] [--skip-gpu] [--steps 300] [--warmup-steps 120] [--uncertainty-source auto]"
+            echo "Usage: $0 [--task walker2d] [--seed 16] [--skip-gpu] [--steps 300] [--warmup-steps 120] [--uncertainty-source auto] [--threads 4]"
             exit 0
             ;;
         *) echo "Unknown arg: $1" >&2; exit 2 ;;
@@ -30,6 +31,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 activate_venv
+configure_threads "${CALIBQD_THREADS}"
 verify_locked_config
 
 if [[ -z "${SEED}" ]]; then

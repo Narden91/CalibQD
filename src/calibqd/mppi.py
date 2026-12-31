@@ -524,25 +524,36 @@ def score_mppi_batch(
     if anchor is not None:
         k = world_model.config.ensemble_size
         cur_s_k = s.view(1, 1, -1).expand(k, samples, -1)
-        head_returns: Tensor | None = None
-        factor = 1.0
+        s_next_steps: list[Tensor] = []
         for step in range(horizon):
-            act_t = actions_aligned[:, step, :]
-            act_k = act_t.unsqueeze(0).expand(k, -1, -1)
-            # Encode each head's own diverging state trajectory so MPPI cannot exploit mean collapse.
-            z_k = world_model.encode(cur_s_k, detach=True)
-            step_r = world_model.predict_rewards_k(z_k, act_k)
-            head_returns = step_r if step == 0 else (head_returns + factor * step_r)  # type: ignore[operator]
+            act_k = actions_aligned[:, step, :].unsqueeze(0).expand(k, -1, -1)
             deltas_k = anchor.predict_deltas_per_head(cur_s_k, act_k)
             if adapted and residual_adapter is not None:
                 cur_s_k = cur_s_k + residual_adapter.apply_dynamics_correction(deltas_k, cur_s_k, act_k)
             else:
                 cur_s_k = cur_s_k + deltas_k
-            factor *= config.gamma
-        assert head_returns is not None
-        final_z_k = world_model.encode(cur_s_k, detach=True)
+            s_next_steps.append(cur_s_k)
+
+        # Encode step-0 state once (1 vs K*N copies) and batch steps 1..H encode + rewards.
+        z0 = world_model.encode(s.view(1, -1), detach=True).view(1, 1, 1, -1).expand(k, 1, samples, -1)
+        s_rest = torch.stack(s_next_steps, dim=1)
+        z_rest = world_model.encode(s_rest, detach=True)
+        z_prev = torch.cat([z0, z_rest[:, :-1, :, :]], dim=1) if horizon > 1 else z0
+        act_all = actions_aligned.transpose(0, 1).unsqueeze(0).expand(k, horizon, samples, -1)
+        rewards_all = world_model.predict_rewards_k(z_prev, act_all)
+        discounts = (
+            world_model._get_discounts(horizon, float(config.gamma), wm_device, wm_dtype)
+            if hasattr(world_model, "_get_discounts")
+            else torch.pow(
+                torch.full((horizon,), float(config.gamma), device=wm_device, dtype=wm_dtype),
+                torch.arange(horizon, device=wm_device, dtype=wm_dtype),
+            )
+        )
+        head_returns = torch.sum(rewards_all * discounts.view(1, horizon, 1), dim=1)
         desc_k = desc_aligned.unsqueeze(0).expand(k, -1, -1)
-        head_returns = head_returns + (factor * lambda_v) * world_model.predict_values_k(final_z_k, desc_k)
+        head_returns = head_returns + ((float(config.gamma) ** horizon) * lambda_v) * world_model.predict_values_k(
+            z_rest[:, -1, :, :], desc_k
+        )
         mean_ret = head_returns.mean(dim=0)
         spread = head_returns.std(dim=0, unbiased=False)
         scores = mean_ret - beta * spread
@@ -605,7 +616,7 @@ def run_mppi_plan_with_mean(
     anchor = world_model.state_delta_anchor
     pw = float(config.mppi_action_prior_weight) if action_prior_weight is None else float(action_prior_weight)
     prior_aligned: Tensor | None = None
-    if action_prior is not None and pw > 0.0:
+    if action_prior is not None and (pw > 0.0 or config.mppi_include_prior_sample):
         if action_prior.shape != (horizon, act_dim):
             raise ValueError(
                 f"action_prior must have shape [{horizon}, {act_dim}]; got {tuple(action_prior.shape)}."

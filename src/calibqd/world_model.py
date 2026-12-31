@@ -92,10 +92,17 @@ class EnsembleLinear(nn.Module):
 
     def forward(self, x: Tensor) -> Tensor:
         if x.ndim == 3:
-            return torch.bmm(x, self.weight) + self.bias.unsqueeze(1)
+            out = torch.bmm(x, self.weight)
+            if not torch.is_grad_enabled():
+                return out.add_(self.bias.unsqueeze(1))
+            return out + self.bias.unsqueeze(1)
         leading = x.shape[1:-1]
         flat = x.reshape(self.ensemble_size, -1, self.in_dim)
-        out = torch.bmm(flat, self.weight) + self.bias.unsqueeze(1)
+        out = torch.bmm(flat, self.weight)
+        if not torch.is_grad_enabled():
+            out.add_(self.bias.unsqueeze(1))
+        else:
+            out = out + self.bias.unsqueeze(1)
         return out.reshape(self.ensemble_size, *leading, self.out_dim)
 
 
@@ -112,8 +119,12 @@ class EnsembleLayerNorm(nn.Module):
     def forward(self, x: Tensor) -> Tensor:
         normed = F.layer_norm(x, (self.dim,), eps=self.eps)
         if x.ndim == 3:
+            if not torch.is_grad_enabled():
+                return normed.mul_(self.weight.unsqueeze(1)).add_(self.bias.unsqueeze(1))
             return normed * self.weight.unsqueeze(1) + self.bias.unsqueeze(1)
         shape = (x.shape[0],) + (1,) * (x.ndim - 2) + (self.dim,)
+        if not torch.is_grad_enabled():
+            return normed.mul_(self.weight.view(shape)).add_(self.bias.view(shape))
         return normed * self.weight.view(shape) + self.bias.view(shape)
 
 
@@ -140,15 +151,16 @@ class EnsembleMLP(nn.Module):
         self.out_layer = EnsembleLinear(ensemble_size, cur_dim, out_dim)
 
     def forward(self, x: Tensor) -> Tensor:
+        inplace = not torch.is_grad_enabled()
         if x.ndim == 3:
             h = x
             for lin, norm in zip(self.linears, self.norms, strict=True):
-                h = F.silu(norm(lin(h)))
+                h = F.silu(norm(lin(h)), inplace=inplace)
             return self.out_layer(h)
         leading = x.shape[1:-1]
         h = x.reshape(self.ensemble_size, -1, x.shape[-1])
         for lin, norm in zip(self.linears, self.norms, strict=True):
-            h = F.silu(norm(lin(h)))
+            h = F.silu(norm(lin(h)), inplace=inplace)
         return self.out_layer(h).reshape(self.ensemble_size, *leading, self.out_layer.out_dim)
 
     def forward_shared(self, x: Tensor) -> Tensor:
@@ -510,7 +522,7 @@ class ValueEnsemble(nn.Module):
                 # Short-horizon state-anchored value spread tracks local dynamics errors cleanly
                 # without long-horizon open-loop state-space compounding.
                 dyn_spread, value_spread = self._rollout_state_delta_and_value_spread(
-                    state, actions, descriptor, discount
+                    state, actions, descriptor, discount, z0_k=z_steps[0]
                 )
             else:
                 dyn_spread = self._rollout_state_delta_spread(state, actions)
@@ -532,26 +544,40 @@ class ValueEnsemble(nn.Module):
         actions: Tensor,
         descriptor: Tensor,
         discount: float,
+        *,
+        z0_k: Tensor | None = None,
     ) -> tuple[Tensor, Tensor]:
         assert self.state_delta_anchor is not None
         k = self.config.ensemble_size
-        cur_k = state.detach().unsqueeze(0).expand(k, -1, -1)
+        horizon = int(actions.shape[1])
+        s_det = state.detach()
+        a_det = actions.detach()
+        cur_k = s_det.unsqueeze(0).expand(k, -1, -1)
         obs_std = self.state_delta_anchor.obs_std
         spread_w = self.state_delta_anchor.spread_weights
-        ret_k = torch.zeros((k, state.shape[0]), device=state.device, dtype=state.dtype)
+        s_next_steps: list[Tensor] = []
         spreads: list[Tensor] = []
-        factor = 1.0
-        for step in range(actions.shape[1]):
-            z_k = self.encode(cur_k, detach=True)
-            act_k = actions[:, step, :].detach().unsqueeze(0).expand(k, -1, -1)
-            ret_k = ret_k + factor * self.predict_rewards_k(z_k, act_k)
+        for step in range(horizon):
+            act_k = a_det[:, step, :].unsqueeze(0).expand(k, -1, -1)
             cur_k = cur_k + self.state_delta_anchor.predict_deltas_per_head(cur_k, act_k)
+            s_next_steps.append(cur_k)
             # Multi-step compounding trajectory divergence across K independent state rollouts ([C57]).
             spreads.append(((cur_k / obs_std).std(dim=0, unbiased=False) * spread_w).sum(dim=-1))
-            factor *= float(discount)
-        z_end = self.encode(cur_k, detach=True)
+
+        z0 = (
+            self.encode(s_det, detach=True).unsqueeze(0).expand(k, -1, -1)
+            if z0_k is None
+            else z0_k.detach()
+        )
+        s_rest = torch.stack(s_next_steps, dim=2)
+        z_rest = self.encode(s_rest, detach=True)
+        z_prev = torch.cat([z0.unsqueeze(2), z_rest[:, :, :-1, :]], dim=2) if horizon > 1 else z0.unsqueeze(2)
+        act_all = a_det.unsqueeze(0).expand(k, -1, -1, -1)
+        rewards_all = self.predict_rewards_k(z_prev, act_all)
+        discounts = self._get_discounts(horizon, float(discount), state.device, state.dtype)
+        ret_k = torch.sum(rewards_all * discounts.view(1, 1, horizon), dim=2)
         desc_k = descriptor.unsqueeze(0).expand(k, -1, -1)
-        ret_k = ret_k + factor * self.predict_values_k(z_end, desc_k)
+        ret_k = ret_k + (float(discount) ** horizon) * self.predict_values_k(z_rest[:, :, -1, :], desc_k)
         return torch.stack(spreads, dim=0).mean(dim=0), ret_k.std(dim=0, unbiased=False)
 
     def _rollout_state_delta_spread(self, state: Tensor, actions: Tensor) -> Tensor | None:
@@ -751,27 +777,37 @@ def train_world_model(
     }
     wm_params = [p for mod in wm_modules.values() for p in mod.parameters() if p.requires_grad]
     use_cuda = target_device.type == "cuda"
-    wm_opt = torch.optim.AdamW(
-        wm_params,
-        lr=train_cfg.lr,
-        weight_decay=train_cfg.weight_decay,
-        fused=use_cuda,
-        capturable=use_cuda,
-    )
+
+    def _make_adamw(params: list[nn.Parameter]) -> torch.optim.AdamW:
+        if use_cuda:
+            return torch.optim.AdamW(
+                params,
+                lr=train_cfg.lr,
+                weight_decay=train_cfg.weight_decay,
+                fused=True,
+                capturable=True,
+            )
+        if target_device.type == "cpu" and params and all(p.dtype == torch.float32 for p in params):
+            try:
+                return torch.optim.AdamW(
+                    params,
+                    lr=train_cfg.lr,
+                    weight_decay=train_cfg.weight_decay,
+                    fused=True,
+                )
+            except RuntimeError:
+                pass
+        return torch.optim.AdamW(
+            params,
+            lr=train_cfg.lr,
+            weight_decay=train_cfg.weight_decay,
+        )
+
+    wm_opt = _make_adamw(wm_params)
 
     anchor = world_model.state_delta_anchor
     anchor_params = [p for p in anchor.parameters() if p.requires_grad] if anchor is not None else []
-    anchor_opt = (
-        torch.optim.AdamW(
-            anchor_params,
-            lr=train_cfg.lr,
-            weight_decay=train_cfg.weight_decay,
-            fused=use_cuda,
-            capturable=use_cuda,
-        )
-        if anchor is not None
-        else None
-    )
+    anchor_opt = _make_adamw(anchor_params) if anchor is not None else None
 
     loss_keys = ["wm_total", "value_loss", "reward_loss", "aux_loss", "consistency_loss"]
     if anchor is not None:

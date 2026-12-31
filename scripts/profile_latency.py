@@ -3,9 +3,7 @@
 from __future__ import annotations
 
 import argparse
-import contextlib
 import json
-import os
 import platform
 import time
 from dataclasses import replace
@@ -15,6 +13,7 @@ from typing import Any
 import numpy as np
 import torch
 
+from calibqd._runtime import apply_torch_thread_env
 from calibqd.agent import CoupledFeatureRidgeAdapter, DualProcessAgent
 from calibqd.baselines import (
     AlwaysOnMPCBaseline,
@@ -23,6 +22,8 @@ from calibqd.baselines import (
     OnlineSGDDynamicsAdapter,
 )
 from calibqd.checkpoints import (
+    _atomic_write_json,
+    compute_stage_fingerprints,
     load_actor_stage,
     load_archive_stage,
     load_calibrators_stage,
@@ -229,6 +230,7 @@ def _measure_agent_latency(
         "max_hz_p99": float(1000.0 / max(p99, 1e-6)),
         "s2_rate": float(s2_steps / max(total_measured, 1)),
         "switch_rate": float(sw_steps / max(total_measured, 1)),
+        "shift_triggered": bool((s2_steps + sw_steps) > 0),
     }
 
 
@@ -442,23 +444,8 @@ def _profile_backend(
     return out
 
 
-def _apply_torch_thread_env() -> None:
-    """Honor TORCH_NUM_THREADS and TORCH_NUM_INTEROP_THREADS when exported by shell launchers."""
-    raw_intra = os.environ.get("TORCH_NUM_THREADS")
-    if raw_intra:
-        n_intra = int(raw_intra)
-        if n_intra >= 1:
-            torch.set_num_threads(n_intra)
-    raw_interop = os.environ.get("TORCH_NUM_INTEROP_THREADS")
-    if raw_interop:
-        n_interop = int(raw_interop)
-        if n_interop >= 1:
-            with contextlib.suppress(RuntimeError):
-                torch.set_num_interop_threads(n_interop)
-
-
 def main() -> None:
-    _apply_torch_thread_env()
+    apply_torch_thread_env()
     parser = argparse.ArgumentParser(description="Profile CalibQD GPU + CPU end-to-end latency.")
     parser.add_argument("--config", type=str, default="configs/positive_eval_locked.json")
     parser.add_argument("--task", type=str, default="walker2d", choices=sorted(TASK_DATASETS))
@@ -466,6 +453,12 @@ def main() -> None:
     parser.add_argument("--dataset-cache-dir", type=str, default="outputs/benchmarks_heldout/.dataset_cache")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--uncertainty-source", type=str, default="auto", choices=["auto", "value", "state_delta", "max", "rms"])
+    parser.add_argument(
+        "--shift-perturbation",
+        type=str,
+        default=None,
+        help="Shift perturbation name to profile (default: knee_locked_0.0x on walker2d, else actuator_0.7x).",
+    )
     parser.add_argument("--warmup-steps", type=int, default=120)
     parser.add_argument("--steps", type=int, default=300)
     parser.add_argument("--cpu-threads", type=int, nargs="+", default=[1, 4])
@@ -475,11 +468,13 @@ def main() -> None:
 
     raw_cfg = json.loads(Path(args.config).read_text(encoding="utf-8"))
     cfg = CalibQDConfig.from_json(args.config)
+    cfg_seed = replace(cfg, seed=args.seed)
     set_seed(args.seed)
     train_dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     ds_ids = raw_cfg.get("datasets", {}).get(args.task, TASK_DATASETS[args.task])
     splits_cfg = raw_cfg.get("splits", {"train_frac": 0.80, "cal_frac": 0.15})
+    priors_cfg = raw_cfg.get("training_priors", {})
     episodes, env_id, env_kwargs = load_minari_episodes(
         dataset_ids=ds_ids,
         task=args.task,
@@ -497,7 +492,7 @@ def main() -> None:
     )
     rng_sp = np.random.default_rng(args.seed)
     perm = rng_sp.permutation(len(split.train))
-    n_val = max(1, round(float(raw_cfg.get("training_priors", {}).get("wm_val_frac", 0.10)) * len(split.train)))
+    n_val = max(1, round(float(priors_cfg.get("wm_val_frac", 0.10)) * len(split.train)))
     wm_val_eps = [split.train[int(i)] for i in perm[:n_val]]
     wm_train_eps = [split.train[int(i)] for i in perm[n_val:]]
 
@@ -505,26 +500,33 @@ def main() -> None:
     wm_ckpt = ck_dir / "world_model.pt"
     if not wm_ckpt.is_file():
         raise FileNotFoundError(f"Missing cached world_model checkpoint: {wm_ckpt}")
-    wm_fp = torch.load(wm_ckpt, map_location=train_dev, weights_only=False)["fingerprint"]
-    wm = load_world_model_stage(ck_dir, wm_fp, train_dev)
-    assert wm is not None
+    action_dim = int(episodes[0].actions.shape[1])
+    fps, policy_spec = compute_stage_fingerprints(
+        task=args.task,
+        dataset_ids=ds_ids,
+        cfg_seed=cfg_seed,
+        splits_cfg=splits_cfg,
+        seed=args.seed,
+        action_dim=action_dim,
+        uncertainty_source=args.uncertainty_source,
+        priors_cfg=priors_cfg,
+        wm_train_eps=wm_train_eps,
+        descriptor_fn=desc_fn,
+    )
+    wm = load_world_model_stage(ck_dir, fps["world_model"], train_dev)
+    if wm is None:
+        raise RuntimeError(
+            f"World model checkpoint fingerprint mismatch at {wm_ckpt} (expected {fps['world_model'][:12]})."
+        )
     wm.eval()
 
     # Load locked Stage-3a/3b/4/5 checkpoints directly so latency profiling measures the real locked model.
-    cals = None
-    cal_file = ck_dir / "calibrators.json"
-    if cal_file.is_file():
-        try:
-            cal_meta = json.loads(cal_file.read_text(encoding="utf-8"))
-            if isinstance(cal_meta, dict) and "fingerprint" in cal_meta:
-                cals = load_calibrators_stage(ck_dir, str(cal_meta["fingerprint"]))
-        except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError):
-            cals = None
+    cals = load_calibrators_stage(ck_dir, fps["calibrators"])
     if cals is None:
         cals = fit_calibrators(
             wm,
             split.cal,
-            cfg,
+            cfg_seed,
             np.random.default_rng(args.seed + 3),
             train_dev,
             desc_fn,
@@ -556,21 +558,24 @@ def main() -> None:
     else:
         src = args.uncertainty_source
     cal = cals[src]
+    if src != args.uncertainty_source:
+        fps, policy_spec = compute_stage_fingerprints(
+            task=args.task,
+            dataset_ids=ds_ids,
+            cfg_seed=cfg_seed,
+            splits_cfg=splits_cfg,
+            seed=args.seed,
+            action_dim=action_dim,
+            uncertainty_source=src,
+            priors_cfg=priors_cfg,
+            wm_train_eps=wm_train_eps,
+            descriptor_fn=desc_fn,
+        )
 
-    nom_pol = None
-    prior_pol = None
-    priors_file = ck_dir / "priors.pt"
-    if priors_file.is_file():
-        try:
-            p_raw = torch.load(priors_file, map_location=train_dev, weights_only=True)
-            if isinstance(p_raw, dict) and "fingerprint" in p_raw:
-                loaded_p = load_priors_stage(ck_dir, str(p_raw["fingerprint"]), train_dev)
-                if loaded_p is not None:
-                    nom_pol, prior_pol = loaded_p
-        except (OSError, RuntimeError, KeyError, TypeError, ValueError):
-            nom_pol = prior_pol = None
-    if nom_pol is None or prior_pol is None:
-        priors_cfg = raw_cfg.get("training_priors", {})
+    loaded_p = load_priors_stage(ck_dir, fps["priors"], train_dev)
+    if loaded_p is not None:
+        nom_pol, prior_pol = loaded_p
+    else:
         bc_eps = filter_top_return_episodes(wm_train_eps, top_quantile=float(priors_cfg.get("nom_bc_top_quantile", 0.20)))
         bc_s, bc_a = sample_uniform_state_actions(
             bc_eps, max_samples=int(priors_cfg.get("nom_bc_max_samples", 200_000)), rng=np.random.default_rng(args.seed + 7)
@@ -605,15 +610,7 @@ def main() -> None:
             fit_obs_norm_from_data=bool(priors_cfg.get("prior_use_raw_state", True)),
         )
 
-    arch_loaded = None
-    arch_meta_file = ck_dir / "archive_meta.json"
-    if arch_meta_file.is_file():
-        try:
-            a_meta = json.loads(arch_meta_file.read_text(encoding="utf-8"))
-            if isinstance(a_meta, dict) and "fingerprint" in a_meta:
-                arch_loaded = load_archive_stage(ck_dir, str(a_meta["fingerprint"]))
-        except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError):
-            arch_loaded = None
+    arch_loaded = load_archive_stage(ck_dir, fps["archive"])
 
     if arch_loaded is not None:
         sols = arch_loaded["solutions"]
@@ -621,13 +618,14 @@ def main() -> None:
         c_bc_np = np.asarray(arch_loaded["bc_descriptor"], dtype=np.float32).reshape(-1)
         policy_spec = arch_loaded["policy_spec"]
     else:
-        qd_cfg = replace(cfg.qd, desc_ranges=compute_train_desc_ranges(wm_train_eps))
-        policy_spec = PolicySpec(
-            cfg.world_model.latent_dim,
-            8,
-            int(episodes[0].actions.shape[1]),
-            action_scale=1.0,
-            residual_scale=qd_cfg.residual_scale,
+        qd_cfg = replace(
+            cfg.qd,
+            desc_ranges=compute_train_desc_ranges(
+                wm_train_eps,
+                horizon=cfg.world_model.horizon,
+                descriptor_fn=desc_fn,
+                rng=np.random.default_rng(args.seed + 19),
+            ),
         )
         start_states = torch.as_tensor(
             sample_initial_states(wm_train_eps, count=16, rng=np.random.default_rng(args.seed + 8)),
@@ -670,15 +668,7 @@ def main() -> None:
         else None
     )
 
-    actor_loaded = None
-    actor_file = ck_dir / "actor.pt"
-    if actor_file.is_file():
-        try:
-            act_raw = torch.load(actor_file, map_location=train_dev, weights_only=True)
-            if isinstance(act_raw, dict) and "fingerprint" in act_raw:
-                actor_loaded = load_actor_stage(ck_dir, str(act_raw["fingerprint"]), train_dev, base_policy=prior_pol)
-        except (OSError, RuntimeError, KeyError, TypeError, ValueError):
-            actor_loaded = None
+    actor_loaded = load_actor_stage(ck_dir, fps["actor"], train_dev, base_policy=prior_pol)
     if actor_loaded is not None:
         actor, arch_descs_t = actor_loaded
         arch_descs_cpu = arch_descs_t.detach().cpu()
@@ -706,9 +696,15 @@ def main() -> None:
             arch_descs_cpu = c_bc_t.unsqueeze(0).cpu()
     actor.eval()
 
-    perts = get_task_perturbations(args.task, "all")
+    perts = get_task_perturbations(args.task, "full")
     nominal_pert = next(p for p in perts if p.name == "nominal")
-    shifted_pert = next((p for p in perts if p.name == "actuator_0.7x"), perts[1])
+    shift_name = args.shift_perturbation or ("knee_locked_0.0x" if args.task == "walker2d" else "actuator_0.7x")
+    matched_perts = [p for p in perts if p.name == shift_name]
+    if not matched_perts:
+        raise ValueError(
+            f"Unknown --shift-perturbation {shift_name!r} for task {args.task!r}; available: {[p.name for p in perts]}"
+        )
+    shifted_pert = matched_perts[0]
 
     wm_state = {k: v.detach().cpu() for k, v in wm.state_dict().items()}
     wm_meta = {
@@ -810,8 +806,7 @@ def main() -> None:
         report["backends"][b_name] = res_cpu
 
     out_path = Path(args.output)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    _atomic_write_json(out_path, report, sanitize=True)
     print(f"Saved latency profile to {out_path}")
     for b_name, b_data in report["backends"].items():
         print(f"\n=== {b_name} ({b_data['shifted_condition']}) ===")
@@ -821,6 +816,11 @@ def main() -> None:
                 f"p50={st['p50_step_ms']:6.2f} p95={st['p95_step_ms']:6.2f} p99={st['p99_step_ms']:6.2f} | "
                 f"p95_Hz={st['max_hz_p95']:6.1f} | s2={st['s2_rate']*100:5.1f}%"
             )
+            if c_name.endswith("_shifted") and not c_name.startswith("sp_mppi") and not st.get("shift_triggered", False):
+                print(
+                    f"  WARNING: {b_name}/{c_name} recorded 0 shift activations (s2_steps + sw_steps == 0) "
+                    f"under {b_data['shifted_condition']!r}!"
+                )
 
 
 if __name__ == "__main__":

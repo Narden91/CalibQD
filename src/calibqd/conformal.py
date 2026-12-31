@@ -292,6 +292,53 @@ def _select_stratum_count(num_episodes: int, config: ConformalConfig) -> int:
     )
 
 
+def _assign_strata_from_edges(
+    preds: FloatArray, edges: FloatArray
+) -> tuple[FloatArray, list[NDArray[np.intp]]]:
+    """Deduplicate edges and drop boundaries that produce empty strata under searchsorted(side='left')."""
+    unique_edges = np.unique(edges) if edges.size > 0 else np.empty((0,), dtype=np.float64)
+    if unique_edges.size == 0:
+        return unique_edges, [np.arange(preds.size, dtype=np.intp)]
+    kept: list[float] = []
+    prev_count = 0
+    n = int(preds.size)
+    for edge in unique_edges:
+        cum = int(np.sum(preds <= edge))
+        if prev_count < cum < n:
+            kept.append(float(edge))
+            prev_count = cum
+    clean_edges = np.array(kept, dtype=np.float64)
+    ids = np.searchsorted(clean_edges, preds, side="left")
+    groups = [np.flatnonzero(ids == g_idx) for g_idx in range(clean_edges.size + 1)]
+    return clean_edges, groups
+
+
+def _fit_internal_strata(
+    preds: FloatArray, target_strata: int, min_stratum_episodes: int
+) -> tuple[FloatArray, list[NDArray[np.intp]]]:
+    """Construct tie-safe Mondrian bin edges whose searchsorted lookup strata match calibration groups."""
+    if target_strata <= 1 or preds.size == 0:
+        return np.empty((0,), dtype=np.float64), [np.arange(preds.size, dtype=np.intp)]
+    order = np.argsort(preds, kind="mergesort")
+    raw_groups = list(np.array_split(order, target_strata))
+    raw_edges = np.array([preds[g[-1]] for g in raw_groups[:-1]], dtype=np.float64)
+    clean_edges, groups = _assign_strata_from_edges(preds, raw_edges)
+    # Merge any boundary whose adjacent stratum fell below min_stratum_episodes due to ties.
+    while len(groups) > 1 and any(g.size < min_stratum_episodes for g in groups):
+        sizes = [g.size for g in groups]
+        smallest = int(np.argmin(sizes))
+        if smallest == 0:
+            drop_edge = 0
+        elif smallest == len(groups) - 1:
+            drop_edge = clean_edges.size - 1
+        else:
+            drop_edge = smallest - 1 if sizes[smallest - 1] <= sizes[smallest + 1] else smallest
+        clean_edges = np.delete(clean_edges, drop_edge)
+        ids = np.searchsorted(clean_edges, preds, side="left")
+        groups = [np.flatnonzero(ids == g_idx) for g_idx in range(clean_edges.size + 1)]
+    return clean_edges, groups
+
+
 class MondrianEnsembleCalibrator:
     """Fits paired Mondrian conformal scale tables across rollout horizons (e.g. w=5, H=25)."""
 
@@ -392,16 +439,20 @@ class MondrianEnsembleCalibrator:
                 g.size < self.config.min_stratum_episodes for g in groups
             )
             if (has_empty or has_sparse) and len(groups) > 1:
-                num_strata = _select_stratum_count(preds.size, self.config)
-                order = np.argsort(preds, kind="mergesort")
-                groups = list(np.array_split(order, num_strata))
-                resolved_bin_edges = np.array([preds[g[-1]] for g in groups[:-1]], dtype=np.float64)
+                if preds.size >= self.config.fallback_strata * self.config.min_stratum_episodes:
+                    target_strata = _select_stratum_count(preds.size, self.config)
+                else:
+                    target_strata = max(1, min(len(groups), preds.size // self.config.min_stratum_episodes))
+                resolved_bin_edges, groups = _fit_internal_strata(
+                    preds, target_strata, self.config.min_stratum_episodes
+                )
+                num_strata = len(groups)
         else:
-            num_strata = _select_stratum_count(preds.size, self.config)
-            # Rank-split sorted predictions so every stratum keeps >= min_stratum_episodes even with ties.
-            order = np.argsort(preds, kind="mergesort")
-            groups = list(np.array_split(order, num_strata))
-            resolved_bin_edges = np.array([preds[g[-1]] for g in groups[:-1]], dtype=np.float64)
+            target_strata = _select_stratum_count(preds.size, self.config)
+            resolved_bin_edges, groups = _fit_internal_strata(
+                preds, target_strata, self.config.min_stratum_episodes
+            )
+            num_strata = len(groups)
 
         if apply_pac:
             assert self.config.pac_delta is not None

@@ -165,26 +165,6 @@ class ResidualDynamicsAdapter:
         self._invalidate_fit()
         self._dirty = False
 
-    def flush_before(self, keep_last: int = 0) -> None:
-        """Drop older pre-shift samples, keeping at most the most recent keep_last transitions."""
-        keep = max(int(keep_last), 0)
-        if keep == 0:
-            self.reset()
-            return
-        prev_len = self._count
-        if prev_len <= keep:
-            return
-        drop = prev_len - keep
-        slots = self._active_slots()
-        for slot in slots[:drop]:
-            self._affine_valid[slot] = False
-            self._rew_valid[slot] = False
-            self._rew_pending[slot] = False
-        self._head = (self._head + drop) % self.buffer_size
-        self._count = keep
-        self._invalidate_fit()
-        self._dirty = self._count > 0
-
     def flush_stale_nominal(self, dyn_norm_threshold: float, min_keep: int = 0) -> int:
         """Drop buffered nominal-like transitions below dyn_norm_threshold while keeping at least min_keep tail steps."""
         n_total = self._count
@@ -1092,7 +1072,11 @@ def _observe_dyn_step_fast(
     residual, nom_delta = compute_state_delta_residual_and_nominal(world_model, s, a, ns)
     delta_std = anchor.delta_std.to(device=residual.device, dtype=residual.dtype)
     step_rmse_f = float(((residual / delta_std) ** 2).mean().sqrt().item())
-    in_ok = bool((torch.isfinite(s).all() & torch.isfinite(a).all() & torch.isfinite(ns).all()).item())
+    in_ok = True
+    for tensor in (s, a, ns):
+        if not getattr(tensor, "_calibqd_finite", False) and not bool(torch.isfinite(tensor).all().item()):
+            in_ok = False
+            break
     ok = in_ok and math.isfinite(step_rmse_f) and bool(torch.isfinite(nom_delta).all().item())
     return residual, nom_delta, step_rmse_f, ok
 

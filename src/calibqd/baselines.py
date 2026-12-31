@@ -918,6 +918,7 @@ class MultiPolicyRouterBaseline:
             cur_s_k = s.view(1, 1, -1).expand(k, num_elites, -1)
             desc_k = descs.unsqueeze(0).expand(k, -1, -1)
             obs_std = anchor.obs_std.to(device=wm_device, dtype=wm_dtype)
+            spread_w = anchor.spread_weights.to(device=wm_device, dtype=wm_dtype)
             head_returns: Tensor | None = None
             spreads: list[Tensor] = []
             factor = 1.0
@@ -934,7 +935,7 @@ class MultiPolicyRouterBaseline:
                 step_r = self.world_model.predict_rewards_k(cur_z_k, act_k)
                 head_returns = step_r if step_idx == 0 else (head_returns + factor * step_r)  # type: ignore[operator]
                 cur_s_k = cur_s_k + anchor.predict_deltas_per_head(cur_s_k, act_k)
-                spreads.append((cur_s_k / obs_std).std(dim=0, unbiased=False).mean(dim=-1))
+                spreads.append(((cur_s_k / obs_std).std(dim=0, unbiased=False) * spread_w).sum(dim=-1))
                 factor *= gamma_f
             assert head_returns is not None
             final_z_k = self.world_model.encode(cur_s_k, detach=True)

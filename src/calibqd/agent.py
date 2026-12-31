@@ -41,6 +41,7 @@ from calibqd.detector import (
     _table_cal_dyn_median,
     _table_dyn_median,
     _table_dyn_q80,
+    compute_window_pred_return,
     compute_window_td_residual,
     select_ucb_index,
 )
@@ -219,8 +220,7 @@ class DualProcessAgent:
         self._last_alert_td: float | None = None
         self._last_alert_thresh: float | None = None
         self._last_s2_warm_niche: int = self.nominal_niche
-        self._last_best_u_cal: float = math.inf
-        self._last_current_u_cal: float = 0.0
+        self._force_full_td_details: bool = False
         self._descs_wm_cache: Tensor | None = None
         self._s1_nom_graph: tuple[Any, ...] | None = None
         self._s1_actor_graph: tuple[Any, ...] | None = None
@@ -249,14 +249,6 @@ class DualProcessAgent:
     @_steps_since_check.setter
     def _steps_since_check(self, value: int) -> None:
         self.shift_detector.steps_since_check = int(value)
-
-    @property
-    def _violation_streak(self) -> int:
-        return self.shift_detector.violation_streak
-
-    @_violation_streak.setter
-    def _violation_streak(self, value: int) -> None:
-        self.shift_detector.violation_streak = int(value)
 
     @property
     def _in_alert(self) -> bool:
@@ -320,8 +312,6 @@ class DualProcessAgent:
         self._last_alert_td = None
         self._last_alert_thresh = None
         self._last_s2_warm_niche = niche
-        self._last_best_u_cal = math.inf
-        self._last_current_u_cal = 0.0
 
     def observe_transition(self, state: Tensor, action: Tensor, reward: float, next_state: Tensor) -> None:
         """Record one executed real transition into the TD window and residual adapter buffer."""
@@ -494,6 +484,7 @@ class DualProcessAgent:
         desc = descs_wm[self._active_niche].reshape(1, -1)
         k = self.world_model.config.ensemble_size
         obs_std = anchor.obs_std.to(device=wm_device, dtype=wm_dtype)
+        spread_w = anchor.spread_weights.to(device=wm_device, dtype=wm_dtype)
         reward_offset = self.residual_adapter.predict_reward_offset() if self.config.mppi_reward_adapt else 0.0
         start_s = _align_flat_tensor(self._window[0][0], self.world_model.state_dim, "window[0][0]", wm_device, wm_dtype)
         gamma_f = float(self.config.gamma)
@@ -538,7 +529,9 @@ class DualProcessAgent:
                         head_ret = step_r if step_i == 0 else (head_ret + fac * step_r)  # type: ignore[operator]
                         deltas_k = anchor.predict_deltas_per_head(cur_s_k, act_k)
                         cur_s_k = cur_s_k + (buf_g * deltas_k + buf_b)
-                        spreads_g.append((cur_s_k / anchor.obs_std).std(dim=0, unbiased=False).mean(dim=-1))
+                        spreads_g.append(
+                            ((cur_s_k / anchor.obs_std).std(dim=0, unbiased=False) * anchor.spread_weights).sum(dim=-1)
+                        )
                         fac *= gamma_f
                     assert head_ret is not None
                     final_z_k = self.world_model.encode(cur_s_k, detach=True)
@@ -589,7 +582,7 @@ class DualProcessAgent:
             head_returns = step_r if step_i == 0 else (head_returns + factor * step_r)  # type: ignore[operator]
             deltas_k = anchor.predict_deltas_per_head(cur_s_k, act_k)
             cur_s_k = cur_s_k + self.residual_adapter.apply_dynamics_correction(deltas_k, cur_s_k, act_k)
-            spreads.append((cur_s_k / obs_std).std(dim=0, unbiased=False).mean(dim=-1))
+            spreads.append(((cur_s_k / obs_std).std(dim=0, unbiased=False) * spread_w).sum(dim=-1))
             factor *= gamma_f
 
         assert head_returns is not None
@@ -623,6 +616,27 @@ class DualProcessAgent:
             adapted_details = self._compute_adapted_window_td_details(current_state)
             if adapted_details is not None:
                 return adapted_details
+        if (
+            self.config.detector_mode == "conformal_dyn"
+            and self._active_niche == self.nominal_niche
+            and self.world_model.state_delta_anchor is not None
+            and not self._force_full_td_details
+        ):
+            w = self.config.online_window
+            pred_return = compute_window_pred_return(
+                world_model=self.world_model,
+                window=self._window,
+                descriptor=self.archive_descriptors[self._active_niche],
+                config=self.config,
+            )
+            if pred_return is None:
+                return None
+            mean_dyn_rmse = (
+                sum(self._dyn_rmse_window) / len(self._dyn_rmse_window)
+                if len(self._dyn_rmse_window) == w
+                else None
+            )
+            return 0.0, 0.0, pred_return, 0.0, 0.0, mean_dyn_rmse
         wm_device, wm_dtype = _world_model_device_dtype(self.world_model)
         cur_s = _align_flat_tensor(
             current_state, self.world_model.state_dim, "current_state", wm_device, wm_dtype
@@ -642,22 +656,26 @@ class DualProcessAgent:
         td_residual = raw_td_residual
         w = self.config.online_window
         table = self.calibrator.get_table(w)
-        mean_dyn_rmse: float | None = None
+        mean_dyn_rmse_full: float | None = None
         if self.world_model.state_delta_anchor is not None and len(self._dyn_rmse_window) == w:
-            mean_dyn_rmse = sum(self._dyn_rmse_window) / len(self._dyn_rmse_window)
+            mean_dyn_rmse_full = sum(self._dyn_rmse_window) / len(self._dyn_rmse_window)
             dyn_thr = table.dyn_rmse_threshold_for_pred(pred_return)
             if (
                 self._active_niche == self.nominal_niche
                 and dyn_thr is not None
-                and mean_dyn_rmse > dyn_thr
+                and mean_dyn_rmse_full > dyn_thr
             ):
-                td_residual = max(td_residual, threshold * (mean_dyn_rmse / dyn_thr))
-        return td_residual, threshold, pred_return, raw_td_residual, raw_spread_scalar, mean_dyn_rmse
+                td_residual = max(td_residual, threshold * (mean_dyn_rmse_full / dyn_thr))
+        return td_residual, threshold, pred_return, raw_td_residual, raw_spread_scalar, mean_dyn_rmse_full
 
     @torch.no_grad()
     def compute_td_residual(self, current_state: Tensor) -> tuple[float, float] | None:
         """Return (r_t, calibrated_threshold) once w executed transitions are buffered."""
-        details = self._compute_td_residual_details(current_state)
+        self._force_full_td_details = True
+        try:
+            details = self._compute_td_residual_details(current_state)
+        finally:
+            self._force_full_td_details = False
         if details is None:
             return None
         return details[0], details[1]
@@ -843,7 +861,11 @@ class DualProcessAgent:
                             else:
                                 cur_s_k = cur_s_k + (buf_g * deltas_k + buf_b)
                             if step_idx < w:
-                                spreads_g.append((cur_s_k / anchor.obs_std).std(dim=0, unbiased=False).mean(dim=-1))
+                                spreads_g.append(
+                                    ((cur_s_k / anchor.obs_std).std(dim=0, unbiased=False) * anchor.spread_weights).sum(
+                                        dim=-1
+                                    )
+                                )
                             fac *= gamma_f
                             if step_idx == w - 1:
                                 w_z_k_cached = self.world_model.encode(cur_s_k, detach=True)
@@ -948,11 +970,11 @@ class DualProcessAgent:
             )
             lat_head_returns: Tensor | None = None
             obs_std = anchor.obs_std.to(device=wm_device, dtype=wm_dtype)
+            spread_w = anchor.spread_weights.to(device=wm_device, dtype=wm_dtype)
             active_idx: Tensor | None = None
             cur_descs = descs
             cur_desc_emb = desc_emb_eager
             cur_nom_pos = nom_pos
-            full_w_head_mean: Tensor | None = None
             factor = 1.0
             for step_idx in range(sel_horizon):
                 if step_idx == 0:
@@ -990,7 +1012,7 @@ class DualProcessAgent:
                 else:
                     cur_s_k = cur_s_k + deltas_k
                 if step_idx < w:
-                    spreads.append((cur_s_k / obs_std).std(dim=0, unbiased=False).mean(dim=-1))
+                    spreads.append(((cur_s_k / obs_std).std(dim=0, unbiased=False) * spread_w).sum(dim=-1))
                 factor *= gamma_f
                 if step_idx == w - 1:
                     w_z_k_cached = self.world_model.encode(cur_s_k, detach=True)
@@ -1006,12 +1028,11 @@ class DualProcessAgent:
                     prune_k = self.config.tier2_prune_top_k
                     if allow_prune and adapted and sel_horizon > w and prune_k > 0 and num_batch > prune_k + 1:
                         w_scores = head_returns.mean(dim=0)
-                        top_k = min(prune_k, num_batch)
+                        top_k = min(max(prune_k, 2), num_batch)
                         top_indices = torch.topk(w_scores, k=top_k, largest=True).indices.tolist()
                         keep_set = {self.nominal_niche, self._active_niche}
                         keep_list = sorted(keep_set.union(top_indices))
                         active_idx = torch.tensor(keep_list, device=wm_device, dtype=torch.long)
-                        full_w_head_mean = (head_returns / max(1.0 - (gamma_f ** w), 1e-3)).mean(dim=0)
                         cur_s_k = cur_s_k.index_select(1, active_idx)
                         w_z_k_cached = w_z_k_cached.index_select(1, active_idx)
                         head_returns = head_returns.index_select(1, active_idx)
@@ -1033,8 +1054,8 @@ class DualProcessAgent:
                     head_returns = head_returns + (eta * factor) * self.world_model.predict_values_k(
                         end_z_k, end_desc_k
                     )
-                if active_idx is not None and full_w_head_mean is not None:
-                    q_full = full_w_head_mean.clone()
+                if active_idx is not None:
+                    q_full = torch.full((num_batch,), -math.inf, device=wm_device, dtype=wm_dtype)
                     q_full.index_copy_(0, active_idx, head_returns.mean(dim=0))
                     q_mean_t = q_full
                 else:
@@ -1115,6 +1136,14 @@ class DualProcessAgent:
             s, descs, self.nominal_niche, dynamic_descs=False, graph_tag="all", allow_prune=True
         )
 
+    @staticmethod
+    def _unpack_ucb_selection(
+        sel: tuple[Any, ...],
+    ) -> tuple[int, float, float, float, float, float | None]:
+        if len(sel) == 6:
+            return int(sel[0]), float(sel[1]), float(sel[2]), float(sel[3]), float(sel[4]), float(sel[5])
+        return int(sel[0]), float(sel[1]), float(sel[2]), float(sel[3]), float(sel[1]), None
+
     @torch.no_grad()
     def _select_niche_ucb_with_scores(
         self,
@@ -1123,8 +1152,8 @@ class DualProcessAgent:
         exclude_niche: int | None = None,
         *,
         update_counts: bool = False,
-    ) -> tuple[int, float, float, float]:
-        """Single-pass UCB niche selection returning (best_idx, min_u_cal, best_ucb, current_ucb)."""
+    ) -> tuple[int, float, float, float, float, float]:
+        """Single-pass UCB selection returning (best_idx, min_u_cal, best_ucb, cur_ucb, best_u_cal, cur_u_cal)."""
         q_np, u_cal = self._evaluate_niches(state)
         best_idx, min_u_cal, best_ucb, cur_ucb, _ = self.tier2_selector.select_backup(
             q_np,
@@ -1135,9 +1164,7 @@ class DualProcessAgent:
             exclude_niche=exclude_niche,
             update_counts=update_counts,
         )
-        self._last_best_u_cal = float(u_cal[best_idx])
-        self._last_current_u_cal = float(u_cal[self._active_niche])
-        return best_idx, min_u_cal, best_ucb, cur_ucb
+        return best_idx, min_u_cal, best_ucb, cur_ucb, float(u_cal[best_idx]), float(u_cal[self._active_niche])
 
     @torch.no_grad()
     def select_niche_ucb(
@@ -1147,9 +1174,9 @@ class DualProcessAgent:
         exclude_niche: int | None = None,
     ) -> tuple[int, float]:
         """Score all archive descriptors via w-step closed-loop rollouts of LatentActor."""
-        best_idx, min_u_cal, _, _ = self._select_niche_ucb_with_scores(
+        best_idx, min_u_cal = self._select_niche_ucb_with_scores(
             state, tau_oos=tau_oos, exclude_niche=exclude_niche, update_counts=True
-        )
+        )[:2]
         return best_idx, min_u_cal
 
     @torch.no_grad()
@@ -1253,6 +1280,28 @@ class DualProcessAgent:
             for idx in range(1, limit):
                 self._s2_queue.append(self._prev_mppi_mean[idx].clone())
 
+    def _pop_s2_queue(self, device: torch.device, dtype: torch.dtype) -> Tensor:
+        action = self._s2_queue.popleft()
+        if action.device != device or action.dtype != dtype:
+            action = action.to(device=device, dtype=dtype)
+        if self._prev_mppi_mean is not None and self._prev_mppi_mean.shape[0] > 1:
+            self._prev_mppi_mean = self._prev_mppi_mean[1:]
+        return action
+
+    def _run_s2_plan(
+        self, s: Tensor, warm_niche: int, device: torch.device, dtype: torch.dtype
+    ) -> tuple[Tensor, bool]:
+        self._last_s2_warm_niche = warm_niche
+        desc = self._archive_descs_for(device, dtype)[warm_niche]
+        action, adapted = self.plan_mppi(
+            s,
+            desc,
+            use_base_warmstart=(warm_niche == self.nominal_niche),
+        )
+        self._last_s2_adapted = adapted
+        self._fill_s2_queue()
+        return action, adapted
+
     def _clear_s2_state(self) -> None:
         self._prev_mppi_mean = None
         self._s2_queue.clear()
@@ -1311,19 +1360,23 @@ class DualProcessAgent:
                 and self.archive_descriptors.shape[0] > 1
             ):
                 tau_oos = self.config.tau_oos_multiplier * self.calibrator.u_max(w)
-                self._last_best_u_cal = math.inf
-                best_alt_idx, min_u_cal, best_alt_ucb, current_ucb = self._select_niche_ucb_with_scores(
-                    s, tau_oos=tau_oos, exclude_niche=self._active_niche
+                best_alt_idx, min_u_cal, best_alt_ucb, current_ucb, best_u_cal, current_u_cal = (
+                    self._unpack_ucb_selection(
+                        self._select_niche_ucb_with_scores(
+                            s, tau_oos=tau_oos, exclude_niche=self._active_niche
+                        )
+                    )
                 )
                 if not self._allow_system2 or self.tier2_selector.should_switch(
                     best_alt_idx=best_alt_idx,
                     active_niche=self._active_niche,
                     nominal_niche=self.nominal_niche,
                     min_u_cal=min_u_cal,
-                    best_u_cal=getattr(self, "_last_best_u_cal", min_u_cal),
+                    best_u_cal=best_u_cal,
                     tau_oos=tau_oos,
                     best_alt_ucb=best_alt_ucb,
                     current_ucb=current_ucb,
+                    current_u_cal=current_u_cal,
                 ):
                     return self._commit_niche_switch(
                         best_alt_idx, s, td_res=None, thresh=None, u_cal_val=min_u_cal, t0=t0
@@ -1338,26 +1391,14 @@ class DualProcessAgent:
             self._last_alert_td = None
             self._last_alert_thresh = None
             warm_niche = self.nominal_niche if self._switched_from_nominal else self._active_niche
-            self._last_s2_warm_niche = warm_niche
-            desc = self._archive_descs_for(device, dtype)[warm_niche]
-            action, adapted = self.plan_mppi(
-                s,
-                desc,
-                use_base_warmstart=(warm_niche == self.nominal_niche),
-            )
-            self._last_s2_adapted = adapted
-            self._fill_s2_queue()
+            action, adapted = self._run_s2_plan(s, warm_niche, device, dtype)
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             return action, StepInfo("system2_ra_mppi", self._active_niche, None, None, None, adapted, elapsed_ms)
 
         if details is None:
             if self._in_alert and self._allow_system2:
                 if self._s2_queue:
-                    action = self._s2_queue.popleft()
-                    if action.device != device or action.dtype != dtype:
-                        action = action.to(device=device, dtype=dtype)
-                    if self._prev_mppi_mean is not None and self._prev_mppi_mean.shape[0] > 1:
-                        self._prev_mppi_mean = self._prev_mppi_mean[1:]
+                    action = self._pop_s2_queue(device, dtype)
                     elapsed_ms = (time.perf_counter() - t0) * 1000.0
                     return action, StepInfo(
                         "system2_ra_mppi",
@@ -1368,15 +1409,7 @@ class DualProcessAgent:
                         self._last_s2_adapted,
                         elapsed_ms,
                     )
-                warm_niche = self._last_s2_warm_niche
-                desc = self._archive_descs_for(device, dtype)[warm_niche]
-                action, adapted = self.plan_mppi(
-                    s,
-                    desc,
-                    use_base_warmstart=(warm_niche == self.nominal_niche),
-                )
-                self._last_s2_adapted = adapted
-                self._fill_s2_queue()
+                action, adapted = self._run_s2_plan(s, self._last_s2_warm_niche, device, dtype)
                 elapsed_ms = (time.perf_counter() - t0) * 1000.0
                 return action, StepInfo(
                     "system2_ra_mppi",
@@ -1563,11 +1596,7 @@ class DualProcessAgent:
             self._last_alert_td = td_res
             self._last_alert_thresh = thresh
             if self.config.tier2_defer_mppi_on_reject and self._s2_queue:
-                action = self._s2_queue.popleft()
-                if action.device != device or action.dtype != dtype:
-                    action = action.to(device=device, dtype=dtype)
-                if self._prev_mppi_mean is not None and self._prev_mppi_mean.shape[0] > 1:
-                    self._prev_mppi_mean = self._prev_mppi_mean[1:]
+                action = self._pop_s2_queue(device, dtype)
                 elapsed_ms = (time.perf_counter() - t0) * 1000.0
                 return action, StepInfo(
                     "system2_ra_mppi", self._active_niche, td_res, thresh, None, self._last_s2_adapted, elapsed_ms
@@ -1586,15 +1615,7 @@ class DualProcessAgent:
                 )
                 if nom_s >= act_s:
                     warm_niche = self.nominal_niche
-            self._last_s2_warm_niche = warm_niche
-            desc = self._archive_descs_for(device, dtype)[warm_niche]
-            action, adapted = self.plan_mppi(
-                s,
-                desc,
-                use_base_warmstart=(warm_niche == self.nominal_niche),
-            )
-            self._last_s2_adapted = adapted
-            self._fill_s2_queue()
+            action, adapted = self._run_s2_plan(s, warm_niche, device, dtype)
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             return action, StepInfo("system2_ra_mppi", self._active_niche, td_res, thresh, None, adapted, elapsed_ms)
 
@@ -1603,10 +1624,12 @@ class DualProcessAgent:
 
         tau_oos = self.config.tau_oos_multiplier * self.calibrator.u_max(w)
         exclude_niche = self._active_niche if self.archive_descriptors.shape[0] > 1 else None
-        self._last_best_u_cal = math.inf
-        self._last_current_u_cal = 0.0
-        best_alt_idx, min_u_cal, best_alt_ucb, current_ucb = self._select_niche_ucb_with_scores(
-            s, tau_oos=tau_oos, exclude_niche=exclude_niche
+        best_alt_idx, min_u_cal, best_alt_ucb, current_ucb, best_u_cal, current_u_cal = (
+            self._unpack_ucb_selection(
+                self._select_niche_ucb_with_scores(
+                    s, tau_oos=tau_oos, exclude_niche=exclude_niche
+                )
+            )
         )
 
         if not self._allow_system2 or (
@@ -1616,11 +1639,11 @@ class DualProcessAgent:
                 active_niche=self._active_niche,
                 nominal_niche=self.nominal_niche,
                 min_u_cal=min_u_cal,
-                best_u_cal=getattr(self, "_last_best_u_cal", min_u_cal),
+                best_u_cal=best_u_cal,
                 tau_oos=tau_oos,
                 best_alt_ucb=best_alt_ucb,
                 current_ucb=current_ucb,
-                current_u_cal=getattr(self, "_last_current_u_cal", None),
+                current_u_cal=current_u_cal,
             )
         ):
             self.shift_detector.tier2_reject_cooldown = 0
@@ -1638,25 +1661,16 @@ class DualProcessAgent:
         self._last_s2_warm_niche = warm_niche
         if self.config.tier2_defer_mppi_on_reject:
             if self._s2_queue:
-                action = self._s2_queue.popleft()
-                if action.device != device or action.dtype != dtype:
-                    action = action.to(device=device, dtype=dtype)
-                if self._prev_mppi_mean is not None and self._prev_mppi_mean.shape[0] > 1:
-                    self._prev_mppi_mean = self._prev_mppi_mean[1:]
+                action = self._pop_s2_queue(device, dtype)
+                mode_out = "system2_ra_mppi"
                 adapted_out = self._last_s2_adapted
             else:
                 action = self._system1_action(s, self._active_niche)
+                mode_out = "system1"
                 adapted_out = False
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
-            return action, StepInfo("system2_ra_mppi", self._active_niche, td_res, thresh, min_u_cal, adapted_out, elapsed_ms)
+            return action, StepInfo(mode_out, self._active_niche, td_res, thresh, min_u_cal, adapted_out, elapsed_ms)
 
-        desc = self._archive_descs_for(device, dtype)[warm_niche]
-        action, adapted = self.plan_mppi(
-            s,
-            desc,
-            use_base_warmstart=(warm_niche == self.nominal_niche),
-        )
-        self._last_s2_adapted = adapted
-        self._fill_s2_queue()
+        action, adapted = self._run_s2_plan(s, warm_niche, device, dtype)
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         return action, StepInfo("system2_ra_mppi", self._active_niche, td_res, thresh, min_u_cal, adapted, elapsed_ms)

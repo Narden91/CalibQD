@@ -54,7 +54,7 @@ find_python312() {
 
 if [[ ! -d "${REPO_ROOT}/.venv" ]]; then
     if command -v uv >/dev/null 2>&1; then
-        uv venv --python 3.12 "${REPO_ROOT}/.venv"
+        uv venv --seed --python 3.12 "${REPO_ROOT}/.venv"
     else
         PY_BIN="$(find_python312 || true)"
         if [[ -z "${PY_BIN}" ]]; then

@@ -79,6 +79,7 @@ class Episode:
     descriptor: Float32Array   # [Dc]
     aux_targets: Float32Array  # [T, Daux]
     episode_id: str
+    truncated: bool = False
 
     def __post_init__(self) -> None:
         if not self.episode_id:
@@ -241,13 +242,18 @@ def pen_descriptor(states: ArrayLike, actions: ArrayLike) -> Float32Array:
 
 
 def ant_descriptor(states: ArrayLike, actions: ArrayLike) -> Float32Array:
-    """Compute limb-asymmetric [front/back torque share, left/right torque share] in [0, 1]^2.
+    """Compute limb-asymmetric [+y/-y left/right share, diagonal leg-pair share] in [0, 1]^2.
 
-    Verified MuJoCo Ant-v5 actuator order: (0,1)=leg4 back-right, (2,3)=leg1 front-left,
-    (4,5)=leg2 front-right, (6,7)=leg3 back-left.
+    Verified live MuJoCo ``Ant-v5`` ``qpos0`` actuator->leg mapping:
+    ``(0,1)=leg4`` (+x, -y front-right), ``(2,3)=leg1`` (+x, +y front-left),
+    ``(4,5)=leg2`` (-x, +y back-left), ``(6,7)=leg3`` (-x, -y back-right).
+    Indices ``2:6`` vs ``(0,1,6,7)`` therefore measure the ``+y`` vs ``-y`` (left/right)
+    torque share, and ``(2,3,6,7)`` vs ``(0,1,4,5)`` measure the diagonal leg-pair
+    (``leg1+leg3`` vs ``leg4+leg2``) torque share. Numerical indices remain unchanged.
     """
     _s, a = _validate_state_action_pair(states, actions)
     if a.shape[1] >= 8:
+        # +y (leg1+leg2: 2:6) vs -y (leg4+leg3: 0,1,6,7); diagonal (leg1+leg3) vs (leg4+leg2).
         front = float(np.sqrt(np.mean(np.square(a[:, 2:6])) + 1e-12))
         back = float(np.sqrt(np.mean(np.square(a[:, (0, 1, 6, 7)])) + 1e-12))
         left = float(np.sqrt(np.mean(np.square(a[:, (2, 3, 6, 7)])) + 1e-12))
@@ -463,6 +469,11 @@ def _load_episodes_from_disk_cache(
             aux_all = np.asarray(data["aux_targets"], dtype=np.float32)
             descs_all = np.asarray(data["descriptors"], dtype=np.float32)
             offsets = np.asarray(data["offsets"], dtype=np.int64)
+            truncated_all = (
+                np.asarray(data["truncated"], dtype=np.bool_)
+                if "truncated" in data.files
+                else None
+            )
         for arr in (
             states_all,
             actions_all,
@@ -476,6 +487,7 @@ def _load_episodes_from_disk_cache(
             arr.setflags(write=False)
         if offsets.shape[0] != len(episode_ids) + 1:
             return None
+        has_trunc = truncated_all is not None and truncated_all.shape[0] == len(episode_ids)
         episodes = [
             Episode(
                 states=states_all[int(offsets[i]) : int(offsets[i + 1])],
@@ -487,6 +499,7 @@ def _load_episodes_from_disk_cache(
                 descriptor=descs_all[i],
                 aux_targets=aux_all[int(offsets[i]) : int(offsets[i + 1])],
                 episode_id=str(episode_ids[i]),
+                truncated=bool(truncated_all[i]) if has_trunc and truncated_all is not None else False,
             )
             for i in range(len(episode_ids))
         ]
@@ -525,6 +538,7 @@ def _save_episodes_to_disk_cache(
                 aux_targets=np.concatenate([ep.aux_targets for ep in episodes], axis=0),
                 descriptors=np.stack([ep.descriptor for ep in episodes], axis=0),
                 offsets=offsets,
+                truncated=np.array([ep.truncated for ep in episodes], dtype=np.bool_),
             )
             fh.flush()
             os.fsync(fh.fileno())
@@ -688,6 +702,7 @@ def load_minari_episodes(
                         descriptor=descriptor,
                         aux_targets=aux_targets,
                         episode_id=f"{dataset_id}::ep_{raw_ep.id}",
+                        truncated=is_truncated,
                     )
                 )
             )
@@ -840,8 +855,14 @@ def sample_uniform_transitions(
     episodes: Sequence[Episode],
     max_samples: int,
     rng: np.random.Generator,
+    *,
+    ignore_timeouts: bool = False,
 ) -> tuple[Float32Array, Float32Array, Float32Array, Float32Array, NDArray[np.bool_]]:
-    """Sample paired (s, a, r, s', done) transitions uniformly across training episodes."""
+    """Sample paired (s, a, r, s', done) transitions uniformly across training episodes.
+
+    When ``ignore_timeouts=True``, clears ``done[-1]`` on time-limit-truncated episodes
+    (``ep.truncated is True``) so Q-learning backups bootstrap cleanly across time limits.
+    """
     if not episodes:
         raise ValueError("episodes must be non-empty.")
     if max_samples < 1:
@@ -850,7 +871,16 @@ def sample_uniform_transitions(
     actions = np.concatenate([ep.actions for ep in episodes], axis=0)
     rewards = np.concatenate([ep.rewards for ep in episodes], axis=0)
     next_states = np.concatenate([ep.next_states for ep in episodes], axis=0)
-    dones = np.concatenate([ep.dones for ep in episodes], axis=0)
+    if ignore_timeouts:
+        dones_parts: list[NDArray[np.bool_]] = []
+        for ep in episodes:
+            d = np.array(ep.dones, dtype=np.bool_, copy=True)
+            if d.size > 0 and d[-1] and ep.truncated:
+                d[-1] = False
+            dones_parts.append(d)
+        dones = np.concatenate(dones_parts, axis=0)
+    else:
+        dones = np.concatenate([ep.dones for ep in episodes], axis=0)
     if states.shape[0] <= max_samples:
         return states, actions, rewards, next_states, dones
     idx = rng.choice(states.shape[0], size=max_samples, replace=False)

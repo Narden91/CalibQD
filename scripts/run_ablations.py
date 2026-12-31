@@ -14,11 +14,11 @@ import gc
 import inspect
 import json
 import math
-import os
 import subprocess
 import time
 from collections.abc import Mapping, Sequence
-from dataclasses import asdict, replace
+from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -58,8 +58,10 @@ from calibqd import (
     set_seed,
     split_episodes,
 )
+from calibqd._runtime import apply_torch_thread_env
 from calibqd.checkpoints import (
     CHECKPOINT_SCHEMA_VERSION,
+    compute_stage_fingerprints,
     load_actor_stage,
     load_archive_stage,
     load_calibrators_stage,
@@ -67,6 +69,7 @@ from calibqd.checkpoints import (
     load_world_model_stage,
     stage_fingerprint,
 )
+from calibqd.checkpoints import _atomic_write_json as _checkpoints_atomic_write_json
 from calibqd.datasets import Episode, EpisodeSplit
 from calibqd.environments import (
     DynamicsPerturbation,
@@ -171,38 +174,7 @@ def _get_git_sha() -> str:
         return "unknown"
 
 
-def _sanitize_json(obj: Any) -> Any:
-    """Recursively convert NumPy scalars and non-finite floats for strict JSON."""
-    if isinstance(obj, bool):
-        return obj
-    if isinstance(obj, (float, np.floating)):
-        val = float(obj)
-        return None if not math.isfinite(val) else val
-    if isinstance(obj, np.integer):
-        return int(obj)
-    if isinstance(obj, np.bool_):
-        return bool(obj)
-    if isinstance(obj, Mapping):
-        return {str(k): _sanitize_json(v) for k, v in obj.items()}
-    if isinstance(obj, (list, tuple)):
-        return [_sanitize_json(v) for v in obj]
-    return obj
-
-
-def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> Path:
-    """Atomically write strict finite JSON via sibling temp file + os.replace."""
-    target = Path(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
-    text = json.dumps(_sanitize_json(payload), indent=2, allow_nan=False) + "\n"
-    try:
-        tmp.write_text(text, encoding="utf-8")
-        os.replace(tmp, target)
-    except Exception:
-        if tmp.exists():
-            tmp.unlink(missing_ok=True)
-        raise
-    return target
+_atomic_write_json = partial(_checkpoints_atomic_write_json, sanitize=True)
 
 
 def clopper_pearson_ci(k: int, n: int, alpha: float = 0.05) -> list[float]:
@@ -494,187 +466,6 @@ def _call_load_episodes(
 # ---------------------------------------------------------------------------
 
 
-def compute_stage_fingerprints(
-    *,
-    task: str,
-    dataset_ids: Sequence[str],
-    cfg_seed: CalibQDConfig,
-    splits_cfg: Mapping[str, float],
-    seed: int,
-    action_dim: int,
-    max_episodes: int | None = None,
-    uncertainty_source: str = "rms",
-    priors_cfg: Mapping[str, Any] | None = None,
-    wm_train_eps: Sequence[Episode] | None = None,
-) -> tuple[dict[str, str], PolicySpec]:
-    """Compute exact SHA-256 stage fingerprints matching ``scripts/run_benchmark.py``."""
-    h = cfg_seed.world_model.horizon
-    gamma = cfg_seed.world_model.gamma
-    train_frac = float(splits_cfg.get("train_frac", 0.80))
-    cal_frac = float(splits_cfg.get("cal_frac", 0.15))
-    has_anchor = bool(cfg_seed.world_model.use_state_delta_anchor)
-    cal_sources: tuple[str, ...] = ("value", "state_delta", "max", "rms") if has_anchor else ("value",)
-    p_cfg = priors_cfg or {}
-    wm_val_frac = float(p_cfg.get("wm_val_frac", _WM_VAL_FRAC))
-    nom_top_q = float(p_cfg.get("nom_bc_top_quantile", _NOM_BC_TOP_QUANTILE))
-    nom_max_samples = int(p_cfg.get("nom_bc_max_samples", _NOM_BC_MAX_SAMPLES))
-    nom_hidden_dim = int(p_cfg.get("nom_bc_hidden_dim", _NOM_BC_HIDDEN_DIM))
-    nom_epochs = int(p_cfg.get("nom_bc_epochs", _NOM_BC_EPOCHS))
-    nom_batch_size = int(p_cfg.get("nom_bc_batch_size", _NOM_BC_BATCH_SIZE))
-    prior_max_samples = int(p_cfg.get("prior_bc_max_samples", _PRIOR_BC_MAX_SAMPLES))
-    prior_hidden_dim = int(p_cfg.get("prior_bc_hidden_dim", _PRIOR_BC_HIDDEN_DIM))
-    prior_epochs = int(p_cfg.get("prior_bc_epochs", _PRIOR_BC_EPOCHS))
-    prior_batch_size = int(p_cfg.get("prior_bc_batch_size", _PRIOR_BC_BATCH_SIZE))
-    qd_start_states_count = int(p_cfg.get("qd_start_states_count", _QD_START_STATES_COUNT))
-    policy_hidden_dim = int(p_cfg.get("policy_hidden_dim", _POLICY_HIDDEN_DIM))
-    policy_action_scale = float(p_cfg.get("policy_action_scale", _POLICY_ACTION_SCALE))
-    distill_max_states = int(p_cfg.get("distill_max_states", _DISTILL_MAX_STATES))
-    prior_return_beta = float(p_cfg.get("prior_return_weighted_beta", 0.0))
-    cond_decouple_cov = float(p_cfg.get("conditional_decouple_coverage", 1.0))
-    prior_use_raw = bool(p_cfg.get("prior_use_raw_state", False))
-
-    fp_data = stage_fingerprint(
-        {
-            "stage": "data",
-            "task": task,
-            "dataset_ids": list(dataset_ids),
-            "max_episodes": max_episodes,
-            "min_episode_length": h,
-            "gamma": gamma,
-            "splits": {"train_frac": train_frac, "cal_frac": cal_frac, "wm_val_frac": wm_val_frac},
-            "seed": seed,
-        }
-    )
-    fp_wm = stage_fingerprint(
-        {
-            "stage": "world_model",
-            "upstream": fp_data,
-            "world_model": asdict(cfg_seed.world_model),
-            "train_wm": {
-                "batch_size": cfg_seed.train.batch_size,
-                "epochs": cfg_seed.train.epochs,
-                "steps_per_epoch": cfg_seed.train.steps_per_epoch,
-                "lr": cfg_seed.train.lr,
-                "weight_decay": cfg_seed.train.weight_decay,
-                "grad_clip": cfg_seed.train.grad_clip,
-                "val_batches": cfg_seed.train.val_batches,
-                "patience": cfg_seed.train.patience,
-            },
-            "train_sampler_seed": seed + 1,
-            "val_sampler_seed": seed + 2,
-            "wm_train_seed": seed,
-        }
-    )
-    fp_cal = stage_fingerprint(
-        {
-            "stage": "calibrators",
-            "upstream": fp_wm,
-            "conformal": asdict(cfg_seed.conformal),
-            "cal_rng_seed": seed + 3,
-            "sources": list(cal_sources),
-            "val_fitted_preprocessing": True,
-            "mc_targets_for_horizon": True,
-        }
-    )
-    fp_priors = stage_fingerprint(
-        {
-            "stage": "priors",
-            "upstream": fp_wm,
-            "nom_top_quantile": nom_top_q,
-            "nom_max_samples": nom_max_samples,
-            "nom_sample_seed": seed + 7,
-            "nom_hidden_dim": nom_hidden_dim,
-            "nom_epochs": nom_epochs,
-            "nom_batch_size": nom_batch_size,
-            "nom_train_seed": seed,
-            "nom_use_raw_state": True,
-            "nom_cosine_lr": True,
-            "nom_fit_obs_norm_from_data": True,
-            "prior_max_samples": prior_max_samples,
-            "prior_sample_seed": seed + 17,
-            "prior_hidden_dim": prior_hidden_dim,
-            "prior_epochs": prior_epochs,
-            "prior_batch_size": prior_batch_size,
-            "prior_train_seed": seed + 1,
-            "prior_use_raw_state": prior_use_raw,
-            **(
-                {"prior_return_weighted_beta": prior_return_beta}
-                if prior_return_beta > 0.0
-                else {}
-            ),
-            **(
-                {"conditional_decouple_coverage": cond_decouple_cov}
-                if cond_decouple_cov < 1.0
-                else {}
-            ),
-        }
-    )
-    residual_scale = float(getattr(cfg_seed.qd, "residual_scale", 0.5))
-    policy_spec = PolicySpec(
-        cfg_seed.world_model.latent_dim,
-        policy_hidden_dim,
-        action_dim,
-        action_scale=policy_action_scale,
-        residual_scale=residual_scale,
-    )
-    qd_cfg_eff = cfg_seed.qd
-    if qd_cfg_eff.auto_desc_ranges and wm_train_eps is not None:
-        from calibqd.datasets import compute_train_desc_ranges
-
-        qd_cfg_eff = replace(qd_cfg_eff, desc_ranges=compute_train_desc_ranges(wm_train_eps))
-    fp_archive = stage_fingerprint(
-        {
-            "stage": "archive",
-            "upstream_wm": fp_wm,
-            "upstream_cal": fp_cal,
-            "upstream_priors": fp_priors,
-            "uncertainty_source": uncertainty_source,
-            "qd": asdict(qd_cfg_eff),
-            "horizon": h,
-            "start_states_count": qd_start_states_count,
-            "start_states_seed": seed + 8,
-            "policy_spec": asdict(policy_spec),
-            "qd_seed": seed,
-            "unpenalized": False,
-            "threshold_min": None,
-            "require_state_anchor": has_anchor,
-            "mid_states": None,
-        }
-    )
-    fp_actor = stage_fingerprint(
-        {
-            "stage": "actor",
-            "upstream_archive": fp_archive,
-            "upstream_priors": fp_priors,
-            "actor_hidden_dim": cfg_seed.world_model.hidden_dim,
-            "residual_scale": policy_spec.residual_scale,
-            "distill_max_states": distill_max_states,
-            "distill_sample_seed": seed + 6,
-            "distill_train_seed": seed,
-            "train_distill": {
-                "distill_epochs": cfg_seed.train.distill_epochs,
-                "distill_steps_per_epoch": cfg_seed.train.distill_steps_per_epoch,
-                "distill_batch_size": cfg_seed.train.distill_batch_size,
-                "distill_lr": cfg_seed.train.distill_lr,
-                "weight_decay": cfg_seed.train.weight_decay,
-                "grad_clip": cfg_seed.train.grad_clip,
-                "val_batches": cfg_seed.train.val_batches,
-            },
-        }
-    )
-    return (
-        {
-            "data": fp_data,
-            "world_model": fp_wm,
-            "calibrators": fp_cal,
-            "priors": fp_priors,
-            "archive": fp_archive,
-            "actor": fp_actor,
-        },
-        policy_spec,
-    )
-
-
 def _describe_checkpoint_issue(path: Path, expected_fp: str, *, is_json: bool) -> str:
     if not path.is_file():
         return f"Missing required checkpoint: {path}"
@@ -822,6 +613,7 @@ def load_seed_context(
         uncertainty_source=uncertainty_source,
         priors_cfg=priors_cfg,
         wm_train_eps=wm_train_eps,
+        descriptor_fn=descriptor_fn,
     )
     stage_dir = benchmark_dir / task / "checkpoints" / f"seed_{seed}"
     return SeedContext(
@@ -3538,6 +3330,7 @@ def run_ablation_posthoc_switch(
 
 
 def main(argv: list[str] | None = None) -> int:
+    apply_torch_thread_env()
     parser = argparse.ArgumentParser(description="Run Priority 1 controlled multi-seed CalibQD ablations (1.1-1.4).")
     parser.add_argument(
         "--ablations",

@@ -113,7 +113,7 @@ def paired_permutation_pvalue(
     if np.all(diffs == 0.0):
         return 1.0
 
-    threshold = obs_stat - 1e-12 * max(obs_stat, 1.0)
+    threshold = obs_stat * (1.0 - 1e-12)
     # Exact 2^n sign-flip enumeration for small seed counts (n <= 12) removes Monte Carlo jitter.
     if diffs.size <= 12:
         n_bits = diffs.size
@@ -227,6 +227,7 @@ def fit_calibrators(
     *,
     val_episodes: Sequence[Episode] | None = None,
     use_mc_targets_for_horizon: bool = False,
+    use_pac_horizons: tuple[int, ...] | None = None,
 ) -> dict[str, MondrianEnsembleCalibrator]:
     """Fit paired offline Mondrian calibrators across (online_window, horizon) on cal_episodes.
 
@@ -271,8 +272,9 @@ def fit_calibrators(
         }
 
     calibrators = {src: MondrianEnsembleCalibrator(cfg.conformal) for src in sources}
+    pac_horizons = (w,) if use_pac_horizons is None else tuple(use_pac_horizons)
     for horizon, slices in slices_by_h.items():
-        use_pac = horizon == w
+        use_pac = horizon in pac_horizons
         use_mc = bool(use_mc_targets_for_horizon and horizon == h)
         dyn_rmse_threshold: float | None = None
         step_dyn_rmse_threshold: float | None = None

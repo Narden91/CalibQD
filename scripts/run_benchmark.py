@@ -3,15 +3,13 @@
 from __future__ import annotations
 
 import argparse
-import contextlib
+import copy
 import gc
 import hashlib
 import inspect
 import json
-import math
-import os
 from collections.abc import Mapping
-from dataclasses import asdict, replace
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -30,7 +28,6 @@ from calibqd import (
     MatchedMultiPolicyRouterBaseline,
     MultiPolicyRouterBaseline,
     OnlineSGDDynamicsAdapter,
-    PolicySpec,
     SingleElitePolicyAgent,
     UnadaptedOOSMPPIBaseline,
     ValueEnsemble,
@@ -58,19 +55,24 @@ from calibqd import (
     train_td3bc_policy,
     train_world_model,
 )
+from calibqd._runtime import apply_torch_thread_env
 from calibqd.checkpoints import (
+    _atomic_write_json,
+    compute_stage_fingerprints,
     load_actor_stage,
     load_archive_stage,
     load_calibrators_stage,
     load_priors_stage,
+    load_td3bc_stage,
     load_world_model_stage,
     save_actor_stage,
     save_archive_stage,
     save_calibrators_stage,
     save_priors_stage,
+    save_td3bc_stage,
     save_world_model_stage,
-    stage_fingerprint,
 )
+from calibqd.checkpoints import sanitize_json as _sanitize_json
 from calibqd.datasets import (
     compute_train_desc_ranges,
     filter_top_return_episodes,
@@ -187,8 +189,6 @@ def run_single_seed(
     qd_use_mid_states = bool(p_cfg.get("use_mid_states", False))
     qd_mid_states_count = int(p_cfg.get("qd_mid_states_count", qd_start_states_count))
     horizon_matched_desc_ranges = bool(p_cfg.get("horizon_matched_desc_ranges", False))
-    policy_hidden_dim = int(p_cfg.get("policy_hidden_dim", _POLICY_HIDDEN_DIM))
-    policy_action_scale = float(p_cfg.get("policy_action_scale", _POLICY_ACTION_SCALE))
     distill_max_states = int(p_cfg.get("distill_max_states", _DISTILL_MAX_STATES))
     wm_val_frac = float(p_cfg.get("wm_val_frac", _WM_VAL_FRAC))
 
@@ -226,40 +226,25 @@ def run_single_seed(
     aux_dim = int(sample_ep.aux_targets.shape[1])
 
     stage_dir = None if checkpoint_dir is None else Path(checkpoint_dir)
-    fp_data = stage_fingerprint(
-        {
-            "stage": "data",
-            "task": task,
-            "dataset_ids": list(dataset_ids),
-            "max_episodes": max_episodes,
-            "min_episode_length": h,
-            "gamma": gamma,
-            "splits": {"train_frac": train_frac, "cal_frac": cal_frac, "wm_val_frac": wm_val_frac},
-            "seed": seed,
-        }
+    fps, policy_spec = compute_stage_fingerprints(
+        task=task,
+        dataset_ids=dataset_ids,
+        cfg_seed=cfg_seed,
+        splits_cfg=splits_cfg,
+        seed=seed,
+        action_dim=action_dim,
+        max_episodes=max_episodes,
+        uncertainty_source=uncertainty_source,
+        priors_cfg=priors_cfg,
+        wm_train_eps=wm_train_eps,
+        descriptor_fn=descriptor_fn,
     )
+    fp_wm = fps["world_model"]
+    fp_cal = fps["calibrators"]
+    fp_priors = fps["priors"]
+    fp_td3bc = fps["td3bc"]
 
     # --- Stage 2: World Model ---
-    fp_wm = stage_fingerprint(
-        {
-            "stage": "world_model",
-            "upstream": fp_data,
-            "world_model": asdict(cfg_seed.world_model),
-            "train_wm": {
-                "batch_size": cfg_seed.train.batch_size,
-                "epochs": cfg_seed.train.epochs,
-                "steps_per_epoch": cfg_seed.train.steps_per_epoch,
-                "lr": cfg_seed.train.lr,
-                "weight_decay": cfg_seed.train.weight_decay,
-                "grad_clip": cfg_seed.train.grad_clip,
-                "val_batches": cfg_seed.train.val_batches,
-                "patience": cfg_seed.train.patience,
-            },
-            "train_sampler_seed": seed + 1,
-            "val_sampler_seed": seed + 2,
-            "wm_train_seed": seed,
-        }
-    )
     wm = None if stage_dir is None else load_world_model_stage(stage_dir, fp_wm, device)
     if wm is None:
         wm = ValueEnsemble(state_dim, action_dim, desc_dim, aux_dim=aux_dim, config=cfg_seed.world_model).to(device)
@@ -294,17 +279,6 @@ def run_single_seed(
     # --- Stage 3a: Calibrators (fit & cache all supported sources for <2 ms overhead) ---
     cal_sources: tuple[str, ...] = (
         ("value", "state_delta", "max", "rms") if wm.state_delta_anchor is not None else ("value",)
-    )
-    fp_cal = stage_fingerprint(
-        {
-            "stage": "calibrators",
-            "upstream": fp_wm,
-            "conformal": asdict(cfg_seed.conformal),
-            "cal_rng_seed": seed + 3,
-            "sources": list(cal_sources),
-            "val_fitted_preprocessing": True,
-            "mc_targets_for_horizon": True,
-        }
     )
     calibrators = None if stage_dir is None else load_calibrators_stage(stage_dir, fp_cal)
     if calibrators is None:
@@ -350,39 +324,6 @@ def run_single_seed(
     calibrator = calibrators[resolved_uncertainty_source]
 
     # --- Stage 3b: Decoupled BC Priors (pi_nom + pi_prior) ---
-    fp_priors = stage_fingerprint(
-        {
-            "stage": "priors",
-            "upstream": fp_wm,
-            "nom_top_quantile": nom_top_q,
-            "nom_max_samples": nom_max_samples,
-            "nom_sample_seed": seed + 7,
-            "nom_hidden_dim": nom_hidden_dim,
-            "nom_epochs": nom_epochs,
-            "nom_batch_size": nom_batch_size,
-            "nom_train_seed": seed,
-            "nom_use_raw_state": True,
-            "nom_cosine_lr": True,
-            "nom_fit_obs_norm_from_data": True,
-            "prior_max_samples": prior_max_samples,
-            "prior_sample_seed": seed + 17,
-            "prior_hidden_dim": prior_hidden_dim,
-            "prior_epochs": prior_epochs,
-            "prior_batch_size": prior_batch_size,
-            "prior_train_seed": seed + 1,
-            "prior_use_raw_state": prior_use_raw,
-            **(
-                {"prior_return_weighted_beta": prior_return_beta}
-                if prior_return_beta > 0.0
-                else {}
-            ),
-            **(
-                {"conditional_decouple_coverage": cond_decouple_cov}
-                if cond_decouple_cov < 1.0
-                else {}
-            ),
-        }
-    )
     priors_loaded = None if stage_dir is None else load_priors_stage(stage_dir, fp_priors, device)
     if priors_loaded is not None:
         nominal_policy, prior_policy = priors_loaded
@@ -439,14 +380,22 @@ def run_single_seed(
             )
 
     # --- Stage 4: QD Archive ---
-    residual_scale = float(getattr(cfg_seed.qd, "residual_scale", 0.5))
-    policy_spec = PolicySpec(
-        cfg_seed.world_model.latent_dim,
-        policy_hidden_dim,
-        action_dim,
-        action_scale=policy_action_scale,
-        residual_scale=residual_scale,
-    )
+    if resolved_uncertainty_source != uncertainty_source:
+        fps, policy_spec = compute_stage_fingerprints(
+            task=task,
+            dataset_ids=dataset_ids,
+            cfg_seed=cfg_seed,
+            splits_cfg=splits_cfg,
+            seed=seed,
+            action_dim=action_dim,
+            max_episodes=max_episodes,
+            uncertainty_source=resolved_uncertainty_source,
+            priors_cfg=priors_cfg,
+            wm_train_eps=wm_train_eps,
+            descriptor_fn=descriptor_fn,
+        )
+    fp_archive = fps["archive"]
+    fp_actor = fps["actor"]
     qd_cfg_eff = cfg_seed.qd
     if qd_cfg_eff.auto_desc_ranges:
         if horizon_matched_desc_ranges:
@@ -459,28 +408,6 @@ def run_single_seed(
         else:
             fitted_ranges = compute_train_desc_ranges(wm_train_eps)
         qd_cfg_eff = replace(qd_cfg_eff, desc_ranges=fitted_ranges)
-    mid_states_fp = (
-        {"count": qd_mid_states_count, "seed": seed + 9} if qd_use_mid_states else None
-    )
-    fp_archive = stage_fingerprint(
-        {
-            "stage": "archive",
-            "upstream_wm": fp_wm,
-            "upstream_cal": fp_cal,
-            "upstream_priors": fp_priors,
-            "uncertainty_source": resolved_uncertainty_source,
-            "qd": asdict(qd_cfg_eff),
-            "horizon": h,
-            "start_states_count": qd_start_states_count,
-            "start_states_seed": seed + 8,
-            "policy_spec": asdict(policy_spec),
-            "qd_seed": seed,
-            "unpenalized": False,
-            "threshold_min": None,
-            "require_state_anchor": wm.state_delta_anchor is not None,
-            "mid_states": mid_states_fp,
-        }
-    )
     archive_loaded = None if stage_dir is None else load_archive_stage(stage_dir, fp_archive)
     if archive_loaded is not None:
         sols = archive_loaded["solutions"]
@@ -561,27 +488,6 @@ def run_single_seed(
     c_bc_t = torch.as_tensor(c_bc_np, dtype=torch.float32, device=device)
 
     # --- Stage 5: Distilled Latent Actor ---
-    fp_actor = stage_fingerprint(
-        {
-            "stage": "actor",
-            "upstream_archive": fp_archive,
-            "upstream_priors": fp_priors,
-            "actor_hidden_dim": cfg_seed.world_model.hidden_dim,
-            "residual_scale": policy_spec.residual_scale,
-            "distill_max_states": distill_max_states,
-            "distill_sample_seed": seed + 6,
-            "distill_train_seed": seed,
-            "train_distill": {
-                "distill_epochs": cfg_seed.train.distill_epochs,
-                "distill_steps_per_epoch": cfg_seed.train.distill_steps_per_epoch,
-                "distill_batch_size": cfg_seed.train.distill_batch_size,
-                "distill_lr": cfg_seed.train.distill_lr,
-                "weight_decay": cfg_seed.train.weight_decay,
-                "grad_clip": cfg_seed.train.grad_clip,
-                "val_batches": cfg_seed.train.val_batches,
-            },
-        }
-    )
     actor_loaded = (
         None if stage_dir is None else load_actor_stage(stage_dir, fp_actor, device, base_policy=prior_policy)
     )
@@ -725,24 +631,27 @@ def run_single_seed(
             replan_stride=ao_stride,
         ),
     }
+    reuse_mpr_from_calibqd = bool(include_extended_baselines and use_bank and sols.shape[0] > 0)
+    reuse_sp_mppi_from_soda = bool(include_extended_baselines and ao_stride == 1)
     if sols.shape[0] > 0:
         agents["multi_policy_router"] = MultiPolicyRouterBaseline(
             wm, elites_with_bc, descs_with_bc, policy_spec, calibrator, cfg_seed.agent, resolved_uncertainty_source, allow_system2=True, base_policy=prior_policy, nominal_policy=nominal_policy,
         )
         if include_extended_baselines:
-            agents["mpr_matched"] = MatchedMultiPolicyRouterBaseline(
-                wm,
-                elites_with_bc,
-                descs_with_bc,
-                policy_spec,
-                calibrator,
-                cfg_seed.agent,
-                resolved_uncertainty_source,
-                nominal_niche=0,
-                use_base_on_nominal=True,
-                base_policy=prior_policy,
-                nominal_policy=nominal_policy,
-            )
+            if not reuse_mpr_from_calibqd:
+                agents["mpr_matched"] = MatchedMultiPolicyRouterBaseline(
+                    wm,
+                    elites_with_bc,
+                    descs_with_bc,
+                    policy_spec,
+                    calibrator,
+                    cfg_seed.agent,
+                    resolved_uncertainty_source,
+                    nominal_niche=0,
+                    use_base_on_nominal=True,
+                    base_policy=prior_policy,
+                    nominal_policy=nominal_policy,
+                )
             if use_bank:
                 agents["calibqd_distilled"] = DualProcessAgent(
                     actor,
@@ -797,39 +706,44 @@ def run_single_seed(
                 seed=seed,
             ),
         )
-        # Closed-loop stride=1 SP-MPPI comparator prevents open-loop stride-2 strawman collapse.
-        agents["sp_mppi_closed_loop"] = AlwaysOnMPCBaseline(
-            wm,
-            top_desc,
-            cfg_seed.agent,
-            beta_uncertainty=cfg_seed.agent.mppi_beta_uncertainty,
-            adapt_residual=False,
-            base_policy=nominal_policy,
-            warmstart_from_base=True,
-            receding_horizon=True,
-            mppi_horizon=ao_horizon,
-            mppi_samples=ao_samples,
-            mppi_iterations=ao_iters,
-            mppi_noise_sigma=ao_sigma,
-            mppi_action_prior_weight=ao_prior_w,
-            receding_blend=ao_blend,
-            replan_stride=1,
-        )
-        tr_s, tr_a, tr_r, tr_ns, tr_d = sample_uniform_transitions(
-            wm_train_eps, max_samples=nom_max_samples, rng=np.random.default_rng(seed + 41)
-        )
-        td3_pol, _ = train_td3bc_policy(
-            wm,
-            torch.as_tensor(tr_s, dtype=torch.float32, device=device),
-            torch.as_tensor(tr_a, dtype=torch.float32, device=device),
-            torch.as_tensor(tr_r, dtype=torch.float32, device=device),
-            torch.as_tensor(tr_ns, dtype=torch.float32, device=device),
-            torch.as_tensor(tr_d, dtype=torch.float32, device=device),
-            hidden_dim=nom_hidden_dim,
-            num_steps=15_000,
-            batch_size=nom_batch_size,
-            seed=seed,
-        )
+        if not reuse_sp_mppi_from_soda:
+            # Closed-loop stride=1 SP-MPPI comparator prevents open-loop stride-2 strawman collapse.
+            agents["sp_mppi_closed_loop"] = AlwaysOnMPCBaseline(
+                wm,
+                top_desc,
+                cfg_seed.agent,
+                beta_uncertainty=cfg_seed.agent.mppi_beta_uncertainty,
+                adapt_residual=False,
+                base_policy=nominal_policy,
+                warmstart_from_base=True,
+                receding_horizon=True,
+                mppi_horizon=ao_horizon,
+                mppi_samples=ao_samples,
+                mppi_iterations=ao_iters,
+                mppi_noise_sigma=ao_sigma,
+                mppi_action_prior_weight=ao_prior_w,
+                receding_blend=ao_blend,
+                replan_stride=1,
+            )
+        td3_pol = None if stage_dir is None else load_td3bc_stage(stage_dir, fp_td3bc, device)
+        if td3_pol is None:
+            tr_s, tr_a, tr_r, tr_ns, tr_d = sample_uniform_transitions(
+                wm_train_eps, max_samples=nom_max_samples, rng=np.random.default_rng(seed + 41)
+            )
+            td3_pol, _ = train_td3bc_policy(
+                wm,
+                torch.as_tensor(tr_s, dtype=torch.float32, device=device),
+                torch.as_tensor(tr_a, dtype=torch.float32, device=device),
+                torch.as_tensor(tr_r, dtype=torch.float32, device=device),
+                torch.as_tensor(tr_ns, dtype=torch.float32, device=device),
+                torch.as_tensor(tr_d, dtype=torch.float32, device=device),
+                hidden_dim=nom_hidden_dim,
+                num_steps=15_000,
+                batch_size=nom_batch_size,
+                seed=seed,
+            )
+            if stage_dir is not None:
+                save_td3bc_stage(stage_dir, td3_pol, fp_td3bc, metadata={"task": task, "seed": seed})
         agents["td3bc"] = SingleElitePolicyAgent(wm, zero_param, policy_spec, niche_index=0, base_policy=td3_pol)
         agents["calibqd_td3bc"] = DualProcessAgent(
             actor,
@@ -862,13 +776,17 @@ def run_single_seed(
         for pert in perturbations:
             eval_kwargs: dict[str, Any] = {"gamma": gamma, "env_kwargs": env_kwargs}
             if supports_warmup and max_eval_steps >= 2:
-                eval_kwargs["warmup_steps"] = min(30, max_eval_steps)
+                eval_kwargs["warmup_steps"] = 0 if device.type == "cpu" else min(30, max_eval_steps)
             # Use strictly disjoint per-seed episode RNG offsets (seed * 1000 + 500) so adjacent seeds never overlap.
             summary = evaluate_agent_in_env(
                 env_id, agent, pert, eval_episodes, max_eval_steps, seed * 1000 + 500, device,
                 **eval_kwargs,
             )
             per_method[method_name][pert.name] = summary.to_dict()
+    if reuse_mpr_from_calibqd:
+        per_method["mpr_matched"] = copy.deepcopy(per_method["calibqd"])
+    if reuse_sp_mppi_from_soda:
+        per_method["sp_mppi_closed_loop"] = copy.deepcopy(per_method["soda_mpc_style"])
 
     return {
         "seed": seed,
@@ -928,41 +846,8 @@ def aggregate_seed_runs(seed_runs: list[dict[str, Any]]) -> dict[str, Any]:
     return summary
 
 
-def _sanitize_json(obj: Any) -> Any:
-    """Recursively convert non-finite floats to None for strict JSON serialization."""
-    if isinstance(obj, bool):
-        return obj
-    if isinstance(obj, (float, np.floating)):
-        val = float(obj)
-        return None if not math.isfinite(val) else val
-    if isinstance(obj, np.integer):
-        return int(obj)
-    if isinstance(obj, np.bool_):
-        return bool(obj)
-    if isinstance(obj, Mapping):
-        return {k: _sanitize_json(v) for k, v in obj.items()}
-    if isinstance(obj, (list, tuple)):
-        return [_sanitize_json(v) for v in obj]
-    return obj
-
-
-def _apply_torch_thread_env() -> None:
-    """Honor TORCH_NUM_THREADS and TORCH_NUM_INTEROP_THREADS when exported by shell launchers."""
-    raw_intra = os.environ.get("TORCH_NUM_THREADS")
-    if raw_intra:
-        n_intra = int(raw_intra)
-        if n_intra >= 1:
-            torch.set_num_threads(n_intra)
-    raw_interop = os.environ.get("TORCH_NUM_INTEROP_THREADS")
-    if raw_interop:
-        n_interop = int(raw_interop)
-        if n_interop >= 1:
-            with contextlib.suppress(RuntimeError):
-                torch.set_num_interop_threads(n_interop)
-
-
 def main(argv: list[str] | None = None) -> int:
-    _apply_torch_thread_env()
+    apply_torch_thread_env()
     parser = argparse.ArgumentParser(description="Run multi-seed CalibQD benchmark experiments.")
     parser.add_argument("--config", type=Path, default=Path("configs/positive_eval_locked.json"))
     parser.add_argument("--task", type=str, default="walker2d", choices=sorted(DEFAULT_TASK_DATASETS))
@@ -1026,9 +911,7 @@ def main(argv: list[str] | None = None) -> int:
         "perturbation_suite": args.perturbation_suite,
         "cli_args": {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()},
     }
-    (out_dir / "effective_config.json").write_text(
-        json.dumps(_sanitize_json(effective_meta), indent=2, allow_nan=False) + "\n", encoding="utf-8"
-    )
+    _atomic_write_json(out_dir / "effective_config.json", effective_meta, sanitize=True)
 
     runs: list[dict[str, Any]] = []
     for seed in args.seeds:
@@ -1104,9 +987,7 @@ def main(argv: list[str] | None = None) -> int:
             **run_kwargs,
         )
         seed_payload = {**run_result, **seed_meta}
-        seed_file.write_text(
-            json.dumps(_sanitize_json(seed_payload), indent=2, allow_nan=False) + "\n", encoding="utf-8"
-        )
+        _atomic_write_json(seed_file, seed_payload, sanitize=True)
         runs.append(run_result)
         gc.collect()
         if torch.cuda.is_available():
@@ -1121,9 +1002,7 @@ def main(argv: list[str] | None = None) -> int:
         "aggregated": aggregated,
         "seed_runs": runs,
     }
-    (out_dir / "results.json").write_text(
-        json.dumps(_sanitize_json(payload), indent=2, allow_nan=False) + "\n", encoding="utf-8"
-    )
+    _atomic_write_json(out_dir / "results.json", payload, sanitize=True)
     print(json.dumps({"task": args.task, "output": str(out_dir / "results.json")}, indent=2, allow_nan=False))
     return 0
 

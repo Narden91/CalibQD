@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
 import time
 from collections.abc import Mapping
 from dataclasses import replace
@@ -51,6 +50,9 @@ from calibqd import (
     train_base_bc_policy,
     train_world_model,
 )
+from calibqd._runtime import apply_torch_thread_env
+from calibqd.checkpoints import _atomic_write_json
+from calibqd.checkpoints import sanitize_json as _sanitize_json  # noqa: F401
 from calibqd.datasets import filter_top_return_episodes
 
 
@@ -863,25 +865,8 @@ def run_task_validation(
     }
 
 
-def _sanitize_json(obj: Any) -> Any:
-    """Recursively convert non-finite floats to None for strict JSON serialization."""
-    if isinstance(obj, bool):
-        return obj
-    if isinstance(obj, (float, np.floating)):
-        val = float(obj)
-        return None if not math.isfinite(val) else val
-    if isinstance(obj, np.integer):
-        return int(obj)
-    if isinstance(obj, np.bool_):
-        return bool(obj)
-    if isinstance(obj, Mapping):
-        return {k: _sanitize_json(v) for k, v in obj.items()}
-    if isinstance(obj, (list, tuple)):
-        return [_sanitize_json(v) for v in obj]
-    return obj
-
-
 def main(argv: list[str] | None = None) -> int:
+    apply_torch_thread_env()
     parser = argparse.ArgumentParser(description="Run single-seed CalibQD validation suite.")
     parser.add_argument("--config", type=Path, default=Path("configs/walker2d_validation.json"))
     parser.add_argument("--tasks", nargs="+", default=["walker2d"])
@@ -912,9 +897,7 @@ def main(argv: list[str] | None = None) -> int:
         "thresholds": thresholds,
         "cli_args": {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()},
     }
-    (args.output_dir / "effective_config.json").write_text(
-        json.dumps(_sanitize_json(effective_meta), indent=2, allow_nan=False) + "\n", encoding="utf-8"
-    )
+    _atomic_write_json(args.output_dir / "effective_config.json", effective_meta, sanitize=True)
 
     datasets_map: dict[str, list[str]] = raw_cfg.get("datasets", {})
     splits_cfg: dict[str, float] = raw_cfg.get("splits", {"train_frac": 0.80, "cal_frac": 0.15})
@@ -940,7 +923,7 @@ def main(argv: list[str] | None = None) -> int:
     overall = "GO" if all(r["verdict"] == "GO" for r in results.values()) else "NO_GO"
     payload = {"overall_verdict": overall, "tasks": results}
     out_file = args.output_dir / "results.json"
-    out_file.write_text(json.dumps(_sanitize_json(payload), indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    _atomic_write_json(out_file, payload, sanitize=True)
     print(json.dumps({"overall_verdict": overall, "output": str(out_file)}, indent=2, allow_nan=False))
     return 0
 

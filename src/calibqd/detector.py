@@ -53,6 +53,50 @@ def _table_cal_dyn_median(table: Any) -> float:
     return 0.0
 
 
+@torch.no_grad()
+def compute_window_pred_return(
+    world_model: ValueEnsemble,
+    window: Sequence[tuple[Tensor, Tensor, float]],
+    descriptor: Tensor,
+    config: AgentConfig,
+) -> float | None:
+    """Compute latent w-step predicted return for Mondrian bin lookup without spread/value-end overhead."""
+    w = config.online_window
+    if len(window) < w:
+        return None
+    wm_device, wm_dtype = _world_model_device_dtype(world_model)
+    start_state = _align_flat_tensor(
+        window[0][0], world_model.state_dim, "window[0][0]", wm_device, wm_dtype
+    ).unsqueeze(0)
+    actions = torch.stack(
+        [
+            _align_flat_tensor(entry[1], world_model.action_dim, "window_action", wm_device, wm_dtype)
+            for entry in window
+        ],
+        dim=0,
+    ).unsqueeze(0)
+    desc = _align_flat_tensor(descriptor, world_model.desc_dim, "descriptor", wm_device, wm_dtype).reshape(1, -1)
+
+    gamma_f = float(config.gamma)
+    k = world_model.config.ensemble_size
+    z_cur = world_model.encode_k(start_state)
+    z_steps: list[Tensor] = [z_cur]
+    for step in range(w):
+        act_k = actions[:, step, :].unsqueeze(0).expand(k, -1, -1)
+        z_cur = z_cur + world_model.dynamics_heads(torch.cat([z_cur, act_k], dim=-1))
+        z_steps.append(z_cur)
+
+    z_prev = torch.stack(z_steps[:-1], dim=2)
+    act_all = actions.unsqueeze(0).expand(k, -1, -1, -1)
+    rewards_all = world_model.predict_rewards_k(z_prev, act_all)
+    discounts = world_model._get_discounts(w, gamma_f, wm_device, wm_dtype)
+    returns = torch.sum(rewards_all * discounts.view(1, 1, w), dim=2)
+    desc_k = desc.unsqueeze(0).expand(k, -1, -1)
+    v_end = world_model.predict_values_k(z_steps[-1], desc_k)
+    returns = returns + (gamma_f ** w) * v_end
+    return float(returns.mean(dim=0).reshape(()).item())
+
+
 def _compute_window_td_details(
     world_model: ValueEnsemble,
     calibrator: MondrianEnsembleCalibrator,
@@ -514,29 +558,6 @@ class Tier2Selector:
         nom_score, cur_score = self.score_pair(
             q_nom, q_act, u_nom, u_act, step=step, nominal_niche=nominal_niche, active_niche=active_niche
         )
-        if margin is not None:
-            return nom_score >= cur_score + margin if margin > 0.0 else nom_score > cur_score
-        if self.config.switch_margin is not None and self.config.switch_margin > 0.0:
-            return nom_score >= cur_score + self.config.switch_margin
-        return nom_score > cur_score
-
-    def nominal_beats_active(
-        self,
-        q_np: NDArray[np.floating],
-        u_cal: NDArray[np.floating],
-        *,
-        step: int,
-        nominal_niche: int,
-        active_niche: int,
-        tau_oos: float,
-        margin: float | None = None,
-    ) -> bool:
-        """Check whether nominal_niche is in support and beats active_niche by margin."""
-        if not (np.isfinite(u_cal[nominal_niche]) and float(u_cal[nominal_niche]) <= tau_oos):
-            return False
-        safe_scores = self.score_all(q_np, u_cal, step)
-        nom_score = float(safe_scores[nominal_niche])
-        cur_score = float(safe_scores[active_niche])
         if margin is not None:
             return nom_score >= cur_score + margin if margin > 0.0 else nom_score > cur_score
         if self.config.switch_margin is not None and self.config.switch_margin > 0.0:

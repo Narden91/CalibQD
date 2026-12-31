@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import os
 from collections.abc import Callable
 from typing import Any
 
@@ -12,6 +14,21 @@ from torch import Tensor
 from calibqd.world_model import ValueEnsemble, cuda_graph_capture_guard
 
 _MAX_EVAL_GRAPH_CACHE_ENTRIES = 24
+
+
+def apply_torch_thread_env() -> None:
+    """Honor TORCH_NUM_THREADS and TORCH_NUM_INTEROP_THREADS when exported by shell launchers."""
+    raw_intra = os.environ.get("TORCH_NUM_THREADS")
+    if raw_intra:
+        n_intra = int(raw_intra)
+        if n_intra >= 1:
+            torch.set_num_threads(n_intra)
+    raw_interop = os.environ.get("TORCH_NUM_INTEROP_THREADS")
+    if raw_interop:
+        n_interop = int(raw_interop)
+        if n_interop >= 1:
+            with contextlib.suppress(RuntimeError):
+                torch.set_num_interop_threads(n_interop)
 
 
 def _world_model_device_dtype(world_model: ValueEnsemble) -> tuple[torch.device, torch.dtype]:

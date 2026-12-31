@@ -27,11 +27,12 @@ while [[ $# -gt 0 ]]; do
         --cpu) SETUP_ARGS+=(--cpu); shift ;;
         --cuda) SETUP_ARGS+=(--cuda "${2:-cu124}"); shift 2 ;;
         --threads) CALIBQD_THREADS="$2"; shift 2 ;;
+        --seed-workers) CALIBQD_SEED_WORKERS="$2"; shift 2 ;;
         --tasks) CALIBQD_TASKS="$2"; shift 2 ;;
         --seeds) CALIBQD_SEEDS="$2"; shift 2 ;;
         --uncertainty-source) CALIBQD_UNCERTAINTY_SOURCE="$2"; shift 2 ;;
         -h|--help)
-            echo "Usage: $0 [--tmux] [--parallel|--sequential] [--threads 4] [--cpu|--cuda cu124] [--skip-setup] [--skip-latency] [--skip-sync] [--tasks '...'] [--seeds '...'] [--uncertainty-source auto]"
+            echo "Usage: $0 [--tmux] [--parallel|--sequential] [--threads 4] [--seed-workers 1] [--cpu|--cuda cu124] [--skip-setup] [--skip-latency] [--skip-sync] [--tasks '...'] [--seeds '...'] [--uncertainty-source auto]"
             exit 0
             ;;
         *) echo "Unknown arg: $1" >&2; exit 2 ;;
@@ -49,7 +50,7 @@ if [[ "${USE_TMUX}" -eq 1 ]]; then
         echo "  Status: bash scripts/linux/launch_status.sh"
         exit 0
     fi
-    FORWARD_ARGS=(--"${MODE}" --threads "${CALIBQD_THREADS}" --uncertainty-source "${CALIBQD_UNCERTAINTY_SOURCE}")
+    FORWARD_ARGS=(--"${MODE}" --threads "${CALIBQD_THREADS}" --seed-workers "${CALIBQD_SEED_WORKERS}" --uncertainty-source "${CALIBQD_UNCERTAINTY_SOURCE}")
     if [[ "${SKIP_SETUP}" -eq 1 ]]; then FORWARD_ARGS+=(--skip-setup); fi
     if [[ "${SKIP_LATENCY}" -eq 1 ]]; then FORWARD_ARGS+=(--skip-latency); fi
     if [[ "${SKIP_SYNC}" -eq 1 ]]; then FORWARD_ARGS+=(--skip-sync); fi
@@ -71,6 +72,8 @@ if [[ "${USE_TMUX}" -eq 1 ]]; then
             CALIBQD_EVAL_EPISODES \
             CALIBQD_SUITE \
             CALIBQD_THREADS \
+            CALIBQD_SEED_WORKERS \
+            CALIBQD_STRICT_LOCKED \
             CALIBQD_EXTENDED \
             CALIBQD_UNCERTAINTY_SOURCE \
             CALIBQD_CAUSAL_SEEDS \
@@ -102,14 +105,14 @@ fi
 
 activate_venv
 verify_locked_config
-log_ts "=== CalibQD Master Run Starting (mode=${MODE}, threads=${CALIBQD_THREADS}, src=${CALIBQD_UNCERTAINTY_SOURCE}) ==="
+log_ts "=== CalibQD Master Run Starting (mode=${MODE}, threads=${CALIBQD_THREADS}, seed_workers=${CALIBQD_SEED_WORKERS}, src=${CALIBQD_UNCERTAINTY_SOURCE}) ==="
 log_ts "Tasks: ${CALIBQD_TASKS}"
 log_ts "Seeds: ${CALIBQD_SEEDS}"
 log_ts "Bench output: ${CALIBQD_OUT_BENCH}"
 log_ts "Ablation output: ${CALIBQD_OUT_ABL}"
 
-bash "${SCRIPT_DIR}/launch_benchmark.sh" "--${MODE}" --threads "${CALIBQD_THREADS}"
-bash "${SCRIPT_DIR}/launch_ablations.sh" "--${MODE}" --threads "${CALIBQD_THREADS}"
+bash "${SCRIPT_DIR}/launch_benchmark.sh" "--${MODE}" --threads "${CALIBQD_THREADS}" --seed-workers "${CALIBQD_SEED_WORKERS}"
+bash "${SCRIPT_DIR}/launch_ablations.sh" "--${MODE}" --threads "${CALIBQD_THREADS}" --seed-workers "${CALIBQD_SEED_WORKERS}"
 
 if [[ "${SKIP_LATENCY}" -eq 0 ]]; then
     LAT_FLAGS=()

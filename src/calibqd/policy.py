@@ -318,6 +318,7 @@ def train_base_bc_policy(
     z_eval = z_all[eval_idx].contiguous()
     a_eval = a_all[eval_idx].contiguous()
     s_eval = s_all[eval_idx].contiguous() if use_raw_state else None
+    w_eval = w_all[eval_idx].unsqueeze(-1).contiguous() if w_all is not None else None
 
     n_train = z_train.shape[0]
     n_full = n_train // batch_size
@@ -329,9 +330,13 @@ def train_base_bc_policy(
     lr_tensor: Tensor | None = None
     if use_cuda_fused:
         lr_tensor = torch.tensor(float(lr), device=device, dtype=torch.float32)
-        opt = torch.optim.AdamW(params, lr=lr_tensor, weight_decay=1e-4, fused=True, capturable=True)
+        opt = _make_adam_optimizer(
+            torch.optim.AdamW, params, lr=lr_tensor, device=device, dtype=dtype, weight_decay=1e-4, capturable=True
+        )
     else:
-        opt = torch.optim.AdamW(params, lr=lr, weight_decay=1e-4)
+        opt = _make_adam_optimizer(
+            torch.optim.AdamW, params, lr=lr, device=device, dtype=dtype, weight_decay=1e-4
+        )
 
     history: dict[str, list[float]] = {"train_mse": [], "val_mse": []}
     best_val = math.inf
@@ -467,7 +472,11 @@ def train_base_bc_policy(
         policy.eval()
         with torch.no_grad():
             eval_pred = policy(z_eval, state=s_eval) if use_raw_state else policy(z_eval)
-            val_mse = float(F.mse_loss(eval_pred, a_eval).item())
+            eval_sq = (eval_pred - a_eval).pow(2)
+            if w_eval is not None:
+                val_mse = float(((w_eval * eval_sq).mean() / w_eval.mean().clamp_min(1e-8)).item())
+            else:
+                val_mse = float(eval_sq.mean().item())
         history["val_mse"].append(val_mse)
         if val_mse < best_val:
             best_val = val_mse
@@ -481,6 +490,133 @@ def train_base_bc_policy(
         policy.load_state_dict(best_state)
     policy.eval()
     return policy, history
+
+
+def _make_adam_optimizer(
+    opt_cls: type[torch.optim.AdamW] | type[torch.optim.Adam],
+    params: list[nn.Parameter],
+    *,
+    lr: float | Tensor,
+    device: torch.device,
+    dtype: torch.dtype,
+    weight_decay: float = 0.0,
+    capturable: bool = False,
+) -> torch.optim.Optimizer:
+    """Create Adam/AdamW with fused kernels on CUDA/CPU float32 and safe non-fused fallback."""
+    kwargs: dict[str, Any] = {"lr": lr, "weight_decay": weight_decay}
+    if capturable and device.type == "cuda":
+        kwargs["capturable"] = True
+    if device.type in {"cuda", "cpu"} and dtype == torch.float32:
+        try:
+            return opt_cls(params, fused=True, **kwargs)
+        except (RuntimeError, TypeError, ValueError):
+            pass
+    return opt_cls(params, **kwargs)
+
+
+def _prepare_offline_rl_transitions(
+    world_model: ValueEnsemble,
+    states: Tensor | NDArray[Any],
+    actions: Tensor | NDArray[Any],
+    rewards: Tensor | NDArray[Any],
+    next_states: Tensor | NDArray[Any],
+    dones: Tensor | NDArray[Any],
+    *,
+    hidden_dim: int,
+    action_scale: float,
+    seed: int,
+    check_finite: bool = False,
+) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, BaseBCPolicy, torch.device, torch.dtype]:
+    """Validate offline RL transitions, fit train-only obs normalizers, and initialize BaseBCPolicy."""
+    wm_param = next(world_model.parameters())
+    device, dtype = wm_param.device, wm_param.dtype
+    s_t = torch.as_tensor(states)
+    a_t = torch.as_tensor(actions)
+    r_t = torch.as_tensor(rewards)
+    ns_t = torch.as_tensor(next_states)
+    d_t = torch.as_tensor(dones)
+
+    if s_t.ndim != 2 or s_t.shape[0] < 2 or s_t.shape[1] != world_model.state_dim:
+        raise ValueError(
+            f"states must have shape [N, {world_model.state_dim}] with N >= 2; got {tuple(s_t.shape)}."
+        )
+    n_total = int(s_t.shape[0])
+    if a_t.shape != (n_total, world_model.action_dim) or ns_t.shape != s_t.shape:
+        raise ValueError("actions and next_states shapes must align with states.")
+    if r_t.reshape(-1).shape[0] != n_total or d_t.reshape(-1).shape[0] != n_total:
+        raise ValueError("rewards and dones must match states length.")
+
+    s_all = s_t.detach().to(device=device, dtype=dtype)
+    a_all = a_t.detach().to(device=device, dtype=dtype)
+    r_all = r_t.detach().to(device=device, dtype=dtype).reshape(-1, 1)
+    ns_all = ns_t.detach().to(device=device, dtype=dtype)
+    d_raw = d_t.detach().to(device=device, dtype=dtype).reshape(-1, 1)
+    if check_finite and not (
+        torch.all(torch.isfinite(s_all))
+        and torch.all(torch.isfinite(a_all))
+        and torch.all(torch.isfinite(r_all))
+        and torch.all(torch.isfinite(ns_all))
+        and torch.all(torch.isfinite(d_raw))
+    ):
+        raise ValueError("Offline RL inputs (states, actions, rewards, next_states, dones) must be finite.")
+    not_done_all = (1.0 - d_raw).clamp(0.0, 1.0)
+
+    set_seed(seed)
+
+    obs_mean = s_all.mean(dim=0)
+    obs_std = torch.clamp(s_all.std(dim=0, unbiased=False), min=1e-3)
+    s_norm_all = (s_all - obs_mean) / obs_std
+    ns_norm_all = (ns_all - obs_mean) / obs_std
+
+    policy = BaseBCPolicy(
+        latent_dim=world_model.config.latent_dim,
+        action_dim=world_model.action_dim,
+        hidden_dim=hidden_dim,
+        action_scale=action_scale,
+        state_dim=world_model.state_dim,
+        obs_mean=obs_mean,
+        obs_std=obs_std,
+    ).to(device=device, dtype=dtype)
+    if policy.state_net is None:
+        raise RuntimeError("BaseBCPolicy failed to initialize raw-state network.")
+    return s_all, a_all, r_all, ns_all, not_done_all, s_norm_all, ns_norm_all, policy, device, dtype
+
+
+def _align_latent_head(
+    world_model: ValueEnsemble,
+    policy: BaseBCPolicy,
+    s_all: Tensor,
+    s_norm_all: Tensor,
+    *,
+    action_scale: float,
+    eff_bs: int,
+    device: torch.device,
+    dtype: torch.dtype,
+) -> None:
+    """Align BaseBCPolicy's latent fallback head to its trained raw-state actions."""
+    if policy.state_net is None:
+        raise RuntimeError("BaseBCPolicy raw-state network is required for latent-head alignment.")
+    n_total = int(s_all.shape[0])
+    was_training = world_model.training
+    world_model.eval()
+    n_align = min(n_total, 20_000)
+    align_idx = torch.randperm(n_total, device=device)[:n_align]
+    with torch.no_grad():
+        z_align = world_model.encode(s_all[align_idx], detach=True)
+        a_target = torch.tanh(policy.state_net(s_norm_all[align_idx])) * action_scale
+    world_model.train(was_training)
+    lat_opt = _make_adam_optimizer(
+        torch.optim.AdamW, list(policy.net.parameters()), lr=1e-3, device=device, dtype=dtype, weight_decay=1e-4
+    )
+    policy.net.train()
+    for _ in range(10):
+        perm_a = torch.randperm(n_align, device=device)
+        for st_i in range(0, n_align, eff_bs):
+            b_idx = perm_a[st_i : st_i + eff_bs]
+            lat_opt.zero_grad(set_to_none=True)
+            loss_lat = F.mse_loss(torch.tanh(policy.net(z_align[b_idx])) * action_scale, a_target[b_idx])
+            loss_lat.backward()
+            lat_opt.step()
 
 
 def train_td3bc_policy(
@@ -508,43 +644,32 @@ def train_td3bc_policy(
 
     All observation normalizers fit strictly on ``states`` (zero validation/calibration/test leakage).
     """
-    if states.ndim != 2 or states.shape[0] < 2 or states.shape[1] != world_model.state_dim:
-        raise ValueError(
-            f"states must have shape [N, {world_model.state_dim}] with N >= 2; got {tuple(states.shape)}."
-        )
-    n_total = int(states.shape[0])
-    if actions.shape != (n_total, world_model.action_dim) or next_states.shape != states.shape:
-        raise ValueError("actions and next_states shapes must align with states.")
-    if rewards.reshape(-1).shape[0] != n_total or dones.reshape(-1).shape[0] != n_total:
-        raise ValueError("rewards and dones must match states length.")
     if num_steps < 1 or batch_size < 1 or policy_freq < 1:
         raise ValueError("num_steps, batch_size, and policy_freq must be >= 1.")
-
-    set_seed(seed)
-    wm_param = next(world_model.parameters())
-    device, dtype = wm_param.device, wm_param.dtype
-
-    s_all = states.detach().to(device=device, dtype=dtype)
-    a_all = actions.detach().to(device=device, dtype=dtype)
-    r_all = rewards.detach().to(device=device, dtype=dtype).reshape(-1, 1)
-    ns_all = next_states.detach().to(device=device, dtype=dtype)
-    not_done_all = (1.0 - dones.detach().to(device=device, dtype=dtype).reshape(-1, 1)).clamp(0.0, 1.0)
-
-    obs_mean = s_all.mean(dim=0)
-    obs_std = torch.clamp(s_all.std(dim=0, unbiased=False), min=1e-3)
-    s_norm_all = (s_all - obs_mean) / obs_std
-    ns_norm_all = (ns_all - obs_mean) / obs_std
-
-    policy = BaseBCPolicy(
-        latent_dim=world_model.config.latent_dim,
-        action_dim=world_model.action_dim,
+    (
+        s_all,
+        a_all,
+        r_all,
+        _ns_all,
+        not_done_all,
+        s_norm_all,
+        ns_norm_all,
+        policy,
+        device,
+        dtype,
+    ) = _prepare_offline_rl_transitions(
+        world_model,
+        states,
+        actions,
+        rewards,
+        next_states,
+        dones,
         hidden_dim=hidden_dim,
         action_scale=action_scale,
-        state_dim=world_model.state_dim,
-        obs_mean=obs_mean,
-        obs_std=obs_std,
-    ).to(device=device, dtype=dtype)
+        seed=seed,
+    )
     assert policy.state_net is not None
+    n_total = int(s_all.shape[0])
     target_state_net = _build_mlp(world_model.state_dim, hidden_dim, world_model.action_dim).to(
         device=device, dtype=dtype
     )
@@ -560,16 +685,11 @@ def train_td3bc_policy(
 
     critic_params = list(q1.parameters()) + list(q2.parameters())
     actor_params = list(policy.state_net.parameters())
-    use_fused = device.type == "cuda" and dtype == torch.float32
-    critic_opt = (
-        torch.optim.AdamW(critic_params, lr=lr, weight_decay=1e-4, fused=True)
-        if use_fused
-        else torch.optim.AdamW(critic_params, lr=lr, weight_decay=1e-4)
+    critic_opt = _make_adam_optimizer(
+        torch.optim.AdamW, critic_params, lr=lr, device=device, dtype=dtype, weight_decay=1e-4
     )
-    actor_opt = (
-        torch.optim.AdamW(actor_params, lr=lr, weight_decay=1e-4, fused=True)
-        if use_fused
-        else torch.optim.AdamW(actor_params, lr=lr, weight_decay=1e-4)
+    actor_opt = _make_adam_optimizer(
+        torch.optim.AdamW, actor_params, lr=lr, device=device, dtype=dtype, weight_decay=1e-4
     )
 
     eff_bs = min(batch_size, n_total)
@@ -633,26 +753,311 @@ def train_td3bc_policy(
             if bc_mse_val is not None:
                 history["bc_mse"].append(bc_mse_val)
 
-    # Align latent head to TD3+BC raw-state actions so latent fallback callers stay consistent.
-    was_training = world_model.training
-    world_model.eval()
-    n_align = min(n_total, 20_000)
-    align_idx = torch.randperm(n_total, device=device)[:n_align]
-    with torch.no_grad():
-        z_align = world_model.encode(s_all[align_idx], detach=True)
-        a_target = torch.tanh(policy.state_net(s_norm_all[align_idx])) * action_scale
-    world_model.train(was_training)
-    lat_opt = torch.optim.AdamW(policy.net.parameters(), lr=1e-3, weight_decay=1e-4)
-    policy.net.train()
-    for _ in range(10):
-        perm_a = torch.randperm(n_align, device=device)
-        for st_i in range(0, n_align, eff_bs):
-            b_idx = perm_a[st_i : st_i + eff_bs]
-            lat_opt.zero_grad(set_to_none=True)
-            loss_lat = F.mse_loss(torch.tanh(policy.net(z_align[b_idx])) * action_scale, a_target[b_idx])
-            loss_lat.backward()
-            lat_opt.step()
+    _align_latent_head(
+        world_model,
+        policy,
+        s_all,
+        s_norm_all,
+        action_scale=action_scale,
+        eff_bs=eff_bs,
+        device=device,
+        dtype=dtype,
+    )
+    policy.eval()
+    return policy, history
 
+
+def _build_relu_mlp(in_dim: int, hidden_dim: int, out_dim: int) -> nn.Sequential:
+    return nn.Sequential(
+        nn.Linear(in_dim, hidden_dim),
+        nn.ReLU(),
+        nn.Linear(hidden_dim, hidden_dim),
+        nn.ReLU(),
+        nn.Linear(hidden_dim, out_dim),
+    )
+
+
+def train_iql_policy(
+    world_model: ValueEnsemble,
+    states: Tensor | NDArray[Any],
+    actions: Tensor | NDArray[Any],
+    rewards: Tensor | NDArray[Any],
+    next_states: Tensor | NDArray[Any],
+    dones: Tensor | NDArray[Any],
+    *,
+    hidden_dim: int = 256,
+    action_scale: float = 1.0,
+    num_steps: int = 40_000,
+    batch_size: int = 256,
+    lr: float = 3e-4,
+    actor_lr: float = 5e-4,
+    gamma: float = 0.99,
+    tau: float = 0.005,
+    expectile: float = 0.7,
+    actor_mode: str = "ddpg_bc",
+    q_alpha: float = 0.5,
+    beta: float = 3.0,
+    max_weight: float = 100.0,
+    warmup_vq_steps: int | None = None,
+    reward_scale: float | None = None,
+    seed: int = 42,
+) -> tuple[BaseBCPolicy, dict[str, list[float]]]:
+    """Train offline Implicit Q-Learning (Kostrikov et al., 2022) returning BaseBCPolicy.
+
+    Fits an expectile state-value critic V(s) and twin Q-critics with constant critic LR and
+    cosine actor LR, then extracts the actor via BC-regularized target-Q maximization
+    (``actor_mode='ddpg_bc'``) or advantage-weighted regression (``actor_mode='awr'``).
+    All normalizers fit strictly on training transitions (zero validation/calibration/test leakage).
+    """
+    if num_steps < 1 or batch_size < 1:
+        raise ValueError("num_steps and batch_size must be >= 1.")
+    if not (0.0 < expectile < 1.0):
+        raise ValueError(f"expectile must be in (0, 1); got {expectile}.")
+    if actor_mode not in {"ddpg_bc", "awr"}:
+        raise ValueError(f"actor_mode must be 'ddpg_bc' or 'awr'; got {actor_mode!r}.")
+    if q_alpha < 0.0 or not math.isfinite(q_alpha):
+        raise ValueError(f"q_alpha must be finite and >= 0; got {q_alpha}.")
+    if beta <= 0.0 or max_weight < 1.0:
+        raise ValueError(f"Require beta > 0 and max_weight >= 1; got beta={beta}, max_weight={max_weight}.")
+    if not (0.0 < tau <= 1.0) or not (0.0 <= gamma < 1.0):
+        raise ValueError(f"Require tau in (0, 1] and gamma in [0, 1); got tau={tau}, gamma={gamma}.")
+    if reward_scale is not None and (not math.isfinite(reward_scale) or reward_scale <= 0.0):
+        raise ValueError(f"reward_scale must be finite and > 0; got {reward_scale}.")
+
+    (
+        s_all,
+        a_all,
+        r_all,
+        _ns_all,
+        not_done_all,
+        s_norm_all,
+        ns_norm_all,
+        policy,
+        device,
+        dtype,
+    ) = _prepare_offline_rl_transitions(
+        world_model,
+        states,
+        actions,
+        rewards,
+        next_states,
+        dones,
+        hidden_dim=hidden_dim,
+        action_scale=action_scale,
+        seed=seed,
+        check_finite=True,
+    )
+    assert policy.state_net is not None
+    n_total = int(s_all.shape[0])
+    sa_all = torch.cat([s_norm_all, a_all], dim=-1)
+
+    # Scale rewards strictly on train statistics without mean-shifting so terminal done=1 targets stay exact.
+    if reward_scale is not None:
+        r_scale = float(reward_scale)
+    else:
+        r_std = float(r_all.std(unbiased=False).item())
+        r_abs = float(r_all.abs().mean().item())
+        r_scale = max(r_std, r_abs, 1e-3)
+    r_scaled_all = r_all / r_scale
+
+    q_in_dim = world_model.state_dim + world_model.action_dim
+    v_net = _build_relu_mlp(world_model.state_dim, hidden_dim, 1).to(device=device, dtype=dtype)
+    q1 = _build_relu_mlp(q_in_dim, hidden_dim, 1).to(device=device, dtype=dtype)
+    q2 = _build_relu_mlp(q_in_dim, hidden_dim, 1).to(device=device, dtype=dtype)
+    q1_targ = _build_relu_mlp(q_in_dim, hidden_dim, 1).to(device=device, dtype=dtype)
+    q2_targ = _build_relu_mlp(q_in_dim, hidden_dim, 1).to(device=device, dtype=dtype)
+    q1_targ.load_state_dict(q1.state_dict())
+    q2_targ.load_state_dict(q2.state_dict())
+    for p_t in list(q1_targ.parameters()) + list(q2_targ.parameters()):
+        p_t.requires_grad_(False)
+
+    v_params = list(v_net.parameters())
+    q_src_params = list(q1.parameters()) + list(q2.parameters())
+    q_targ_params = list(q1_targ.parameters()) + list(q2_targ.parameters())
+    vq_params = v_params + q_src_params
+    actor_params = list(policy.state_net.parameters())
+
+    use_cuda_graph = device.type == "cuda" and dtype == torch.float32 and num_steps >= 2
+    act_lr_t = torch.tensor(float(actor_lr), device=device, dtype=torch.float32) if use_cuda_graph else None
+    q_w_buf = torch.tensor(0.0, device=device, dtype=dtype)
+    warm_vq = min(5_000, max(1, num_steps // 4)) if warmup_vq_steps is None else max(0, int(warmup_vq_steps))
+    if warm_vq == 0:
+        q_w_buf.fill_(float(q_alpha))
+
+    opt_vq = _make_adam_optimizer(
+        torch.optim.Adam, vq_params, lr=lr, device=device, dtype=dtype, capturable=use_cuda_graph
+    )
+    opt_act = _make_adam_optimizer(
+        torch.optim.Adam,
+        actor_params,
+        lr=act_lr_t if act_lr_t is not None else actor_lr,
+        device=device,
+        dtype=dtype,
+        capturable=use_cuda_graph,
+    )
+
+    eff_bs = min(batch_size, n_total)
+    history: dict[str, list[float]] = {"v_loss": [], "q_loss": [], "actor_loss": []}
+    log_every = max(1, num_steps // 20)
+    lr_update_every = max(1, min(500, num_steps // 20))
+    zero_loss = torch.zeros((), device=device, dtype=dtype)
+
+    def _vq_step(
+        sb: Tensor, rb: Tensor, nsb: Tensor, ndb: Tensor, sa: Tensor
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+        with torch.no_grad():
+            q_t = torch.minimum(q1_targ(sa), q2_targ(sa))
+            target_q = rb + ndb * gamma * v_net(nsb)
+
+        v_pred = v_net(sb)
+        diff = q_t - v_pred
+        v_weight = torch.where(diff > 0.0, expectile, 1.0 - expectile)
+        v_loss = (v_weight * diff.pow(2)).mean()
+        q_loss = F.mse_loss(q1(sa), target_q) + F.mse_loss(q2(sa), target_q)
+
+        opt_vq.zero_grad(set_to_none=True)
+        (v_loss + q_loss).backward()
+        nn.utils.clip_grad_norm_(vq_params, 10.0)
+        opt_vq.step()
+
+        with torch.no_grad():
+            torch._foreach_lerp_(q_targ_params, q_src_params, tau)
+        return v_loss.detach(), q_loss.detach(), q_t, v_pred.detach()
+
+    def _actor_step(sb: Tensor, ab: Tensor, q_t: Tensor, v_pred_det: Tensor) -> Tensor:
+        assert policy.state_net is not None
+        pi_a = torch.tanh(policy.state_net(sb)) * action_scale
+        if actor_mode == "ddpg_bc":
+            sa_pi = torch.cat([sb, pi_a], dim=-1)
+            q_pi = torch.minimum(q1_targ(sa_pi), q2_targ(sa_pi))
+            lmbda = q_w_buf / q_pi.abs().mean().detach().clamp_min(1e-3)
+            actor_loss = -lmbda * q_pi.mean() + F.mse_loss(pi_a, ab)
+        else:
+            with torch.no_grad():
+                adv = q_t - v_pred_det
+                weights = torch.exp((beta * adv).clamp(max=20.0)).clamp(max=max_weight)
+            actor_loss = (weights * (pi_a - ab).pow(2).mean(dim=-1, keepdim=True)).mean()
+
+        opt_act.zero_grad(set_to_none=True)
+        actor_loss.backward()
+        nn.utils.clip_grad_norm_(actor_params, 10.0)
+        opt_act.step()
+        return actor_loss.detach()
+
+    def _record_losses(vl_t: Tensor, ql_t: Tensor, al_t: Tensor) -> None:
+        v_val = float(vl_t.item())
+        q_val = float(ql_t.item())
+        a_val = float(al_t.item())
+        if not (math.isfinite(v_val) and math.isfinite(q_val) and math.isfinite(a_val)):
+            raise FloatingPointError("Non-finite loss encountered during IQL training.")
+        history["v_loss"].append(v_val)
+        history["q_loss"].append(q_val)
+        history["actor_loss"].append(a_val)
+
+    if use_cuda_graph:
+        if act_lr_t is None:
+            raise RuntimeError("CUDA graph actor LR tensor was not initialized.")
+        idx_buf = torch.empty((eff_bs,), device=device, dtype=torch.long)
+        v_out = torch.empty((), device=device, dtype=dtype)
+        q_out = torch.empty((), device=device, dtype=dtype)
+        a_out = torch.empty((), device=device, dtype=dtype)
+        graph_stream = torch.cuda.Stream(device=device)
+        vq_graph: torch.cuda.CUDAGraph | None = None
+        vq_warmed = False
+        cuda_graph: torch.cuda.CUDAGraph | None = None
+        full_warmed = False
+
+        def _vq_graph_body() -> None:
+            vl, ql, _qt, _vp = _vq_step(
+                s_norm_all.index_select(0, idx_buf),
+                r_scaled_all.index_select(0, idx_buf),
+                ns_norm_all.index_select(0, idx_buf),
+                not_done_all.index_select(0, idx_buf),
+                sa_all.index_select(0, idx_buf),
+            )
+            v_out.copy_(vl)
+            q_out.copy_(ql)
+            a_out.zero_()
+
+        def _full_graph_body() -> None:
+            sb = s_norm_all.index_select(0, idx_buf)
+            ab = a_all.index_select(0, idx_buf)
+            vl, ql, qt, vp = _vq_step(
+                sb,
+                r_scaled_all.index_select(0, idx_buf),
+                ns_norm_all.index_select(0, idx_buf),
+                not_done_all.index_select(0, idx_buf),
+                sa_all.index_select(0, idx_buf),
+            )
+            al = _actor_step(sb, ab, qt, vp)
+            v_out.copy_(vl)
+            q_out.copy_(ql)
+            a_out.copy_(al)
+
+        graph_stream.wait_stream(torch.cuda.current_stream(device))
+        with torch.cuda.stream(graph_stream):
+            for step in range(1, num_steps + 1):
+                if step == warm_vq:
+                    q_w_buf.fill_(float(q_alpha))
+                if step % lr_update_every == 0:
+                    cos_f = 0.5 * (1.0 + math.cos(math.pi * float(step) / float(num_steps)))
+                    act_lr_t.fill_(float(actor_lr) * max(0.05, cos_f))
+                idx_buf.random_(0, n_total)
+                update_actor = (actor_mode == "ddpg_bc") or (step >= warm_vq)
+                if not update_actor:
+                    if not vq_warmed:
+                        _vq_graph_body()
+                        vq_warmed = True
+                    elif vq_graph is None:
+                        vq_graph = torch.cuda.CUDAGraph()
+                        with cuda_graph_capture_guard(), torch.cuda.graph(vq_graph, stream=graph_stream):
+                            _vq_graph_body()
+                        vq_graph.replay()
+                    else:
+                        vq_graph.replay()
+                else:
+                    if not full_warmed:
+                        _full_graph_body()
+                        full_warmed = True
+                    elif cuda_graph is None:
+                        cuda_graph = torch.cuda.CUDAGraph()
+                        with cuda_graph_capture_guard(), torch.cuda.graph(cuda_graph, stream=graph_stream):
+                            _full_graph_body()
+                        cuda_graph.replay()
+                    else:
+                        cuda_graph.replay()
+
+                if step % log_every == 0 or step == num_steps:
+                    _record_losses(v_out, q_out, a_out)
+        torch.cuda.current_stream(device).wait_stream(graph_stream)
+    else:
+        for step in range(1, num_steps + 1):
+            if step == warm_vq:
+                q_w_buf.fill_(float(q_alpha))
+            if step % lr_update_every == 0:
+                cos_f = 0.5 * (1.0 + math.cos(math.pi * float(step) / float(num_steps)))
+                cur_alr = float(actor_lr) * max(0.05, cos_f)
+                for pg in opt_act.param_groups:
+                    pg["lr"] = cur_alr
+            idx = torch.randint(0, n_total, (eff_bs,), device=device)
+            sb = s_norm_all[idx]
+            vl, ql, qt, vp = _vq_step(
+                sb, r_scaled_all[idx], ns_norm_all[idx], not_done_all[idx], sa_all[idx]
+            )
+            al = _actor_step(sb, a_all[idx], qt, vp) if actor_mode == "ddpg_bc" or step >= warm_vq else zero_loss
+            if step % log_every == 0 or step == num_steps:
+                _record_losses(vl, ql, al)
+
+    _align_latent_head(
+        world_model,
+        policy,
+        s_all,
+        s_norm_all,
+        action_scale=action_scale,
+        eff_bs=eff_bs,
+        device=device,
+        dtype=dtype,
+    )
     policy.eval()
     return policy, history
 
@@ -881,20 +1286,15 @@ def distill_archive(
 
     trainable_params = [p for p in actor.parameters() if p.requires_grad]
     use_cuda_fused = device.type == "cuda" and dtype == torch.float32
-    if use_cuda_fused:
-        optimizer = torch.optim.AdamW(
-            trainable_params,
-            lr=train_cfg.distill_lr,
-            weight_decay=train_cfg.weight_decay,
-            fused=True,
-            capturable=True,
-        )
-    else:
-        optimizer = torch.optim.AdamW(
-            trainable_params,
-            lr=train_cfg.distill_lr,
-            weight_decay=train_cfg.weight_decay,
-        )
+    optimizer = _make_adam_optimizer(
+        torch.optim.AdamW,
+        trainable_params,
+        lr=train_cfg.distill_lr,
+        device=device,
+        dtype=dtype,
+        weight_decay=train_cfg.weight_decay,
+        capturable=use_cuda_fused,
+    )
 
     history: dict[str, list[float]] = {"train_mse": [], "val_mse": []}
     best_val = math.inf

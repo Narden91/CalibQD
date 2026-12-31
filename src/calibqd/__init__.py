@@ -88,6 +88,7 @@ from calibqd.policy import (
     distill_archive,
     distill_step,
     train_base_bc_policy,
+    train_iql_policy,
     train_td3bc_policy,
 )
 from calibqd.qd import (
@@ -200,6 +201,7 @@ __all__ = [
     "spearman_rho",
     "split_episodes",
     "train_base_bc_policy",
+    "train_iql_policy",
     "train_td3bc_policy",
     "train_world_model",
 ]
