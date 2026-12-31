@@ -6,6 +6,21 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck disable=SC1091
 source "${SCRIPT_DIR}/common.sh"
 
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --stage1) apply_stage1_defaults; shift ;;
+        --stage2) apply_stage2_defaults; shift ;;
+        --all-5-tasks) export CALIBQD_TASKS="walker2d hopper halfcheetah pen ant"; shift ;;
+        --tasks) export CALIBQD_TASKS="$2"; shift 2 ;;
+        --seeds) export CALIBQD_SEEDS="$2"; shift 2 ;;
+        -h|--help)
+            echo "Usage: $0 [--stage1|--stage2] [--all-5-tasks] [--tasks '...'] [--seeds '...']"
+            exit 0
+            ;;
+        *) echo "Unknown arg: $1" >&2; exit 2 ;;
+    esac
+done
+
 echo "=================================================================="
 echo " CalibQD Run Status — $(date -u '+%Y-%m-%dT%H:%M:%SZ')"
 echo " Config : ${CALIBQD_CONFIG}"

@@ -556,12 +556,8 @@ def _rollout_candidates_packed(
         dyn_delta = world_model.dynamics_heads(za)
         z_cur = z_cur + dyn_delta
         if step < horizon - 1:
-            # At step 0 all K heads share z_start == z_pol, so dyn_delta.mean(dim=0) matches step_canonical_latent.
-            z_pol = (
-                z_pol + dyn_delta.mean(dim=0)
-                if step == 0
-                else world_model.step_canonical_latent(z_pol, act_pb)
-            )
+            # Use the K-head ensemble mean latent directly (exact at step 0, saves H-1 extra dynamics_heads passes).
+            z_pol = z_cur.mean(dim=0)
 
         if cur_states is not None and anchor is not None:
             if state_returns is not None:
@@ -995,6 +991,8 @@ def evaluate_candidates_in_world_model(
         )
         finite_mask = finite_0 & finite_mid
         j_hat_np = (1.0 - mid_weight) * j_0 + mid_weight * j_mid
+        b_hat_np = b_mid
+        sigma_b_np = np.maximum(sigma_b_np, sigma_b_mid)
         u_cal_h = np.maximum(u_0, u_mid)
     else:
         finite_mask = finite_0
@@ -1008,6 +1006,84 @@ def evaluate_candidates_in_world_model(
         u_cal_h = np.where(finite_mask, u_cal_h, np.inf)
 
     return j_hat_np, b_hat_np, u_cal_h, sigma_b_np
+
+
+@torch.inference_mode()
+def _rollout_elites_closed_loop_per_head(
+    world_model: ValueEnsemble,
+    params: Tensor,
+    combined_s: Tensor,
+    policy_spec: PolicySpec,
+    horizon: int,
+    descriptor_fn: Callable[[Tensor, Tensor], Tensor],
+    base_policy: nn.Module | None,
+    split_b: int | None,
+) -> tuple[FloatArray, FloatArray]:
+    """Roll out each ensemble head k closed-loop so action-only descriptors reflect state-feedback spread."""
+    anchor = world_model.state_delta_anchor
+    p_count = int(params.shape[0])
+    b_count = int(combined_s.shape[0])
+    k = world_model.config.ensemble_size
+    d_z = world_model.config.latent_dim
+    d_a = world_model.action_dim
+    device, dtype = params.device, params.dtype
+
+    w1, b1, w2, b2 = _unpack_policy_params(params, policy_spec)
+    bp_dev, bp_dt, uses_raw_state = _resolve_base_policy_meta(base_policy)
+
+    z_start = world_model.encode(combined_s, detach=True)
+    z_cur = z_start.view(1, 1, b_count, d_z).expand(k, p_count, b_count, d_z)
+    cur_states = (
+        combined_s.view(1, 1, b_count, world_model.state_dim).expand(k, p_count, b_count, world_model.state_dim)
+        if anchor is not None
+        else None
+    )
+    traj_steps: list[Tensor] = [cur_states if cur_states is not None else z_cur]
+    act_steps: list[Tensor] = []
+
+    w1_k = w1.unsqueeze(0).expand(k, p_count, d_z, policy_spec.hidden_dim).reshape(k * p_count, d_z, policy_spec.hidden_dim)
+    b1_k = b1.unsqueeze(0).expand(k, p_count, 1, policy_spec.hidden_dim).reshape(k * p_count, 1, policy_spec.hidden_dim)
+    w2_k = w2.unsqueeze(0).expand(k, p_count, policy_spec.hidden_dim, d_a).reshape(k * p_count, policy_spec.hidden_dim, d_a)
+    b2_k = b2.unsqueeze(0).expand(k, p_count, 1, d_a).reshape(k * p_count, 1, d_a)
+
+    for _ in range(horizon):
+        z_kp = z_cur.reshape(k * p_count, b_count, d_z)
+        s_kp = cur_states.reshape(k * p_count, b_count, world_model.state_dim) if (uses_raw_state and cur_states is not None) else None
+        act_kp = _eval_unpacked_policy_actions(
+            w1_k, b1_k, w2_k, b2_k, z_kp, policy_spec, base_policy, bp_dev, bp_dt, uses_raw_state, s_kp
+        )
+        act_k = act_kp.reshape(k, p_count, b_count, d_a)
+        act_steps.append(act_k)
+        za = torch.cat([z_cur, act_k], dim=-1)
+        z_cur = z_cur + world_model.dynamics_heads(za)
+        if cur_states is not None and anchor is not None:
+            cur_states = cur_states + anchor.predict_deltas_per_head(cur_states, act_k)
+            traj_steps.append(cur_states)
+        else:
+            traj_steps.append(z_cur)
+
+    imagined_traj = torch.stack(traj_steps, dim=3)
+    imagined_actions = torch.stack(act_steps, dim=3)
+    desc_raw = descriptor_fn(imagined_traj, imagined_actions)
+    if desc_raw.device != device or desc_raw.dtype != dtype:
+        desc_raw = desc_raw.to(device=device, dtype=dtype)
+    desc_k = (
+        desc_raw.unsqueeze(0).expand(k, p_count, b_count, -1)
+        if desc_raw.ndim == 3
+        else desc_raw
+    )
+
+    def _slice_stats(b_lo: int, b_hi: int) -> tuple[FloatArray, FloatArray]:
+        sl = desc_k[:, :, b_lo:b_hi, :]
+        mean_np = sl.mean(dim=(0, 2)).detach().cpu().numpy().astype(np.float64)
+        std_np = sl.std(dim=0, unbiased=False).mean(dim=1).detach().cpu().numpy().astype(np.float64)
+        return mean_np, std_np
+
+    if split_b is None:
+        return _slice_stats(0, b_count)
+    b0, s0 = _slice_stats(0, split_b)
+    bm, sm = _slice_stats(split_b, b_count)
+    return np.maximum(b0, bm), np.maximum(s0, sm)
 
 
 @torch.no_grad()
@@ -1025,44 +1101,37 @@ def compute_elite_descriptor_uncertainty(
     base_policy: nn.Module | None = None,
     mid_states: Tensor | None = None,
 ) -> tuple[FloatArray, FloatArray]:
-    """Compute (d_hat_upper_WM, u_desc_cal^(H)) covering both start and steady-state mid_states."""
+    """Compute (d_hat_upper_WM, u_desc_cal^(H)) with closed-loop per-head epistemic spread."""
+    del uncertainty_source, gamma
     sols = np.asarray(elite_solutions, dtype=np.float64)
     if sols.ndim != 2 or sols.shape[0] < 1:
         raise ValueError(f"elite_solutions must have shape [M>=1, P]; got {sols.shape}.")
-    _, b_start, _, sigma_start = evaluate_candidates_in_world_model(
-        world_model=world_model,
-        calibrator=calibrator,
-        solutions=sols,
-        start_states=start_states,
-        policy_spec=policy_spec,
-        horizon=horizon,
-        descriptor_fn=descriptor_fn,
-        uncertainty_source=uncertainty_source,
-        gamma=gamma,
-        require_state_anchor=world_model.state_delta_anchor is not None,
-        base_policy=base_policy,
-        mid_states=None,
-    )
-    if mid_states is not None:
-        _, b_mid, _, sigma_mid = evaluate_candidates_in_world_model(
+    wm_param = next(world_model.parameters())
+    wm_device, wm_dtype = wm_param.device, wm_param.dtype
+    was_training = world_model.training
+    world_model.eval()
+    try:
+        start_s0 = _prepare_start_states(start_states, world_model.state_dim, wm_device, wm_dtype)
+        if mid_states is not None:
+            mid_s = _prepare_start_states(mid_states, world_model.state_dim, wm_device, wm_dtype)
+            combined_s = torch.cat([start_s0, mid_s], dim=0)
+            split_b: int | None = int(start_s0.shape[0])
+        else:
+            combined_s = start_s0
+            split_b = None
+        params_t = torch.as_tensor(sols, device=wm_device, dtype=wm_dtype)
+        b_upper, sigma_upper = _rollout_elites_closed_loop_per_head(
             world_model=world_model,
-            calibrator=calibrator,
-            solutions=sols,
-            start_states=mid_states,
+            params=params_t,
+            combined_s=combined_s,
             policy_spec=policy_spec,
             horizon=horizon,
             descriptor_fn=descriptor_fn,
-            uncertainty_source=uncertainty_source,
-            gamma=gamma,
-            require_state_anchor=world_model.state_delta_anchor is not None,
             base_policy=base_policy,
-            mid_states=None,
+            split_b=split_b,
         )
-        b_upper = np.maximum(b_start, b_mid)
-        sigma_upper = np.maximum(sigma_start, sigma_mid)
-    else:
-        b_upper = b_start
-        sigma_upper = sigma_start
+    finally:
+        world_model.train(was_training)
     u_desc_cal = calibrator.scale_descriptor(horizon, np.maximum(sigma_upper, 0.0))
     return b_upper, np.asarray(u_desc_cal, dtype=np.float64)
 
@@ -1078,9 +1147,10 @@ def compute_bc_descriptor(
     uncertainty_source: str = "value",
     base_policy: nn.Module | None = None,
     *,
+    mid_states: Tensor | None = None,
     _precomputed_states: tuple[Tensor, Tensor, int | None] | None = None,
 ) -> FloatArray:
-    """Evaluate theta=0 inside the world model on start_states to obtain descriptor c_bc."""
+    """Evaluate theta=0 inside the world model (using mid_states when supplied) to obtain c_bc."""
     zero_param = np.zeros((1, policy_spec.param_dim), dtype=np.float64)
     _, b_hat, _, _ = evaluate_candidates_in_world_model(
         world_model=world_model,
@@ -1092,6 +1162,7 @@ def compute_bc_descriptor(
         descriptor_fn=descriptor_fn,
         uncertainty_source=uncertainty_source,
         base_policy=base_policy,
+        mid_states=mid_states,
         _precomputed_states=_precomputed_states,
     )
     c_bc = np.asarray(b_hat[0], dtype=np.float64).reshape(-1)
@@ -1200,9 +1271,7 @@ def evolve_repertoire(
             combined_s = start_s0
             split_b = None
         z_start_combined = world_model.encode(combined_s, detach=True)
-        z_start0 = z_start_combined if split_b is None else z_start_combined[:split_b]
     precomputed_combined = (combined_s, z_start_combined, split_b)
-    precomputed_start_only = (start_s0, z_start0, None)
 
     resolved_threshold_min = (
         _estimate_threshold_min(
@@ -1277,7 +1346,8 @@ def evolve_repertoire(
             horizon=horizon,
             uncertainty_source=uncertainty_source,
             base_policy=nominal_policy,
-            _precomputed_states=precomputed_start_only,
+            mid_states=mid_states,
+            _precomputed_states=precomputed_combined,
         )
         if nominal_policy is not None and nominal_policy is not base_policy
         else seed_b[0]

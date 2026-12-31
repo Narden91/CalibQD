@@ -800,6 +800,9 @@ def train_iql_policy(
     max_weight: float = 100.0,
     warmup_vq_steps: int | None = None,
     reward_scale: float | None = None,
+    policy_freq: int = 1,
+    second_pool_start: int | None = None,
+    first_pool_ratio: float | None = None,
     seed: int = 42,
 ) -> tuple[BaseBCPolicy, dict[str, list[float]]]:
     """Train offline Implicit Q-Learning (Kostrikov et al., 2022) returning BaseBCPolicy.
@@ -823,6 +826,8 @@ def train_iql_policy(
         raise ValueError(f"Require tau in (0, 1] and gamma in [0, 1); got tau={tau}, gamma={gamma}.")
     if reward_scale is not None and (not math.isfinite(reward_scale) or reward_scale <= 0.0):
         raise ValueError(f"reward_scale must be finite and > 0; got {reward_scale}.")
+    if policy_freq < 1:
+        raise ValueError(f"policy_freq must be >= 1; got {policy_freq}.")
 
     (
         s_all,
@@ -897,6 +902,19 @@ def train_iql_policy(
     )
 
     eff_bs = min(batch_size, n_total)
+    use_mixed_pool = (
+        second_pool_start is not None
+        and first_pool_ratio is not None
+        and 0 < int(second_pool_start) < n_total
+        and 0.0 < float(first_pool_ratio) < 1.0
+        and eff_bs >= 2
+    )
+    pool_split = int(second_pool_start) if use_mixed_pool and second_pool_start is not None else 0
+    n_pool_first = (
+        max(1, min(eff_bs - 1, round(eff_bs * float(first_pool_ratio))))
+        if use_mixed_pool and first_pool_ratio is not None
+        else eff_bs
+    )
     history: dict[str, list[float]] = {"v_loss": [], "q_loss": [], "actor_loss": []}
     log_every = max(1, num_steps // 20)
     lr_update_every = max(1, min(500, num_steps // 20))
@@ -924,14 +942,19 @@ def train_iql_policy(
             torch._foreach_lerp_(q_targ_params, q_src_params, tau)
         return v_loss.detach(), q_loss.detach(), q_t, v_pred.detach()
 
-    def _actor_step(sb: Tensor, ab: Tensor, q_t: Tensor, v_pred_det: Tensor) -> Tensor:
+    def _actor_step(
+        sb: Tensor, ab: Tensor, q_t: Tensor, v_pred_det: Tensor, *, use_q_term: bool = True
+    ) -> Tensor:
         assert policy.state_net is not None
         pi_a = torch.tanh(policy.state_net(sb)) * action_scale
         if actor_mode == "ddpg_bc":
-            sa_pi = torch.cat([sb, pi_a], dim=-1)
-            q_pi = torch.minimum(q1_targ(sa_pi), q2_targ(sa_pi))
-            lmbda = q_w_buf / q_pi.abs().mean().detach().clamp_min(1e-3)
-            actor_loss = -lmbda * q_pi.mean() + F.mse_loss(pi_a, ab)
+            if use_q_term:
+                sa_pi = torch.cat([sb, pi_a], dim=-1)
+                q_pi = torch.minimum(q1_targ(sa_pi), q2_targ(sa_pi))
+                lmbda = q_w_buf / q_pi.abs().mean().detach().clamp_min(1e-3)
+                actor_loss = -lmbda * q_pi.mean() + F.mse_loss(pi_a, ab)
+            else:
+                actor_loss = F.mse_loss(pi_a, ab)
         else:
             with torch.no_grad():
                 adv = q_t - v_pred_det
@@ -1002,8 +1025,12 @@ def train_iql_policy(
                 if step % lr_update_every == 0:
                     cos_f = 0.5 * (1.0 + math.cos(math.pi * float(step) / float(num_steps)))
                     act_lr_t.fill_(float(actor_lr) * max(0.05, cos_f))
-                idx_buf.random_(0, n_total)
-                update_actor = (actor_mode == "ddpg_bc") or (step >= warm_vq)
+                if use_mixed_pool:
+                    idx_buf[:n_pool_first].random_(0, pool_split)
+                    idx_buf[n_pool_first:].random_(pool_split, n_total)
+                else:
+                    idx_buf.random_(0, n_total)
+                update_actor = ((actor_mode == "ddpg_bc") or (step >= warm_vq)) and (step % policy_freq == 0)
                 if not update_actor:
                     if not vq_warmed:
                         _vq_graph_body()
@@ -1031,6 +1058,8 @@ def train_iql_policy(
                     _record_losses(v_out, q_out, a_out)
         torch.cuda.current_stream(device).wait_stream(graph_stream)
     else:
+        idx_buf_cpu = torch.empty((eff_bs,), device=device, dtype=torch.long)
+        last_al = zero_loss
         for step in range(1, num_steps + 1):
             if step == warm_vq:
                 q_w_buf.fill_(float(q_alpha))
@@ -1039,14 +1068,24 @@ def train_iql_policy(
                 cur_alr = float(actor_lr) * max(0.05, cos_f)
                 for pg in opt_act.param_groups:
                     pg["lr"] = cur_alr
-            idx = torch.randint(0, n_total, (eff_bs,), device=device)
-            sb = s_norm_all[idx]
+            if use_mixed_pool:
+                idx_buf_cpu[:n_pool_first].random_(0, pool_split)
+                idx_buf_cpu[n_pool_first:].random_(pool_split, n_total)
+            else:
+                idx_buf_cpu.random_(0, n_total)
+            sb = s_norm_all.index_select(0, idx_buf_cpu)
             vl, ql, qt, vp = _vq_step(
-                sb, r_scaled_all[idx], ns_norm_all[idx], not_done_all[idx], sa_all[idx]
+                sb,
+                r_scaled_all.index_select(0, idx_buf_cpu),
+                ns_norm_all.index_select(0, idx_buf_cpu),
+                not_done_all.index_select(0, idx_buf_cpu),
+                sa_all.index_select(0, idx_buf_cpu),
             )
-            al = _actor_step(sb, a_all[idx], qt, vp) if actor_mode == "ddpg_bc" or step >= warm_vq else zero_loss
+            if (actor_mode == "ddpg_bc" or step >= warm_vq) and (step % policy_freq == 0):
+                use_q = (step >= warm_vq) and (q_alpha > 0.0)
+                last_al = _actor_step(sb, a_all.index_select(0, idx_buf_cpu), qt, vp, use_q_term=use_q)
             if step % log_every == 0 or step == num_steps:
-                _record_losses(vl, ql, al)
+                _record_losses(vl, ql, last_al)
 
     _align_latent_head(
         world_model,
@@ -1284,8 +1323,10 @@ def train_mobile_mopo_policy(
     rng = np.random.default_rng(seed)
     r_min, r_max = float(np.min(r_np)), float(np.max(r_np))
 
-    # Generate batched h-step uncertainty-penalized imagined transitions strictly offline (0 env steps).
+    # Generate chunked h-step uncertainty-penalized imagined transitions strictly offline (0 env steps).
     anchor = world_model.state_delta_anchor
+    second_pool_start: int | None = None
+    first_pool_ratio: float | None = None
     if anchor is not None and real_ratio < 1.0:
         was_wm_train = world_model.training
         world_model.eval()
@@ -1293,61 +1334,66 @@ def train_mobile_mopo_policy(
             with torch.no_grad():
                 n_starts = min(num_rollout_starts, n_real)
                 start_idx = rng.choice(n_real, size=n_starts, replace=False)
-                cur_s = torch.as_tensor(s_np[start_idx], device=device, dtype=dtype)
                 k = world_model.config.ensemble_size
                 obs_std = anchor.obs_std.to(device=device, dtype=dtype)
                 spread_w = anchor.spread_weights.to(device=device, dtype=dtype)
-                syn_s: list[Tensor] = []
-                syn_a: list[Tensor] = []
-                syn_r: list[Tensor] = []
-                syn_ns: list[Tensor] = []
-                for _ in range(rollout_horizon):
-                    z_cur = world_model.encode(cur_s, detach=True)
-                    if base_policy is not None:
-                        bp_dev = next(base_policy.parameters()).device
-                        a_base = base_policy(
-                            z_cur.to(bp_dev),
-                            state=cur_s.to(bp_dev) if base_policy.uses_raw_state else None,
-                        ).to(device=device, dtype=dtype)
-                    else:
-                        a_base = torch.zeros((n_starts, world_model.action_dim), device=device, dtype=dtype)
-                    a_step = torch.clamp(
-                        a_base + torch.randn_like(a_base) * float(rollout_noise_std * action_scale),
-                        -action_scale,
-                        action_scale,
-                    )
-                    s_k = cur_s.unsqueeze(0).expand(k, -1, -1)
-                    a_k = a_step.unsqueeze(0).expand(k, -1, -1)
-                    deltas_k = anchor.predict_deltas_per_head(s_k, a_k)
-                    ns_k = s_k + deltas_k
-                    ns_mean = ns_k.mean(dim=0)
-                    u_dyn = ((ns_k / obs_std).std(dim=0, unbiased=False) * spread_w).sum(dim=-1)
-                    z_k = z_cur.unsqueeze(0).expand(k, -1, -1)
-                    r_k = world_model.predict_rewards_k(z_k, a_k)
-                    r_pen = (r_k.mean(dim=0) - float(penalty_coef) * (u_dyn + r_k.std(dim=0, unbiased=False))).clamp(
-                        min=r_min - abs(r_max - r_min), max=r_max
-                    )
-                    syn_s.append(cur_s)
-                    syn_a.append(a_step)
-                    syn_r.append(r_pen)
-                    syn_ns.append(ns_mean)
-                    cur_s = ns_mean
-                s_syn = torch.cat(syn_s, dim=0).cpu().numpy().astype(np.float32)
-                a_syn = torch.cat(syn_a, dim=0).cpu().numpy().astype(np.float32)
-                r_syn = torch.cat(syn_r, dim=0).cpu().numpy().astype(np.float32)
-                ns_syn = torch.cat(syn_ns, dim=0).cpu().numpy().astype(np.float32)
+                bp_dev = next(base_policy.parameters()).device if base_policy is not None else None
+                chunk_size = 1024
+                syn_s_chunks: list[NDArray[np.float32]] = []
+                syn_a_chunks: list[NDArray[np.float32]] = []
+                syn_r_chunks: list[NDArray[np.float32]] = []
+                syn_ns_chunks: list[NDArray[np.float32]] = []
+                for c_lo in range(0, n_starts, chunk_size):
+                    c_idx = start_idx[c_lo : c_lo + chunk_size]
+                    cur_s = torch.as_tensor(s_np[c_idx], device=device, dtype=dtype)
+                    c_n = int(cur_s.shape[0])
+                    for _ in range(rollout_horizon):
+                        z_cur = world_model.encode(cur_s, detach=True)
+                        if base_policy is not None and bp_dev is not None:
+                            a_base = base_policy(
+                                z_cur.to(bp_dev),
+                                state=cur_s.to(bp_dev) if base_policy.uses_raw_state else None,
+                            ).to(device=device, dtype=dtype)
+                        else:
+                            a_base = torch.zeros((c_n, world_model.action_dim), device=device, dtype=dtype)
+                        a_step = torch.clamp(
+                            a_base + torch.randn_like(a_base) * float(rollout_noise_std * action_scale),
+                            -action_scale,
+                            action_scale,
+                        )
+                        s_k = cur_s.unsqueeze(0).expand(k, -1, -1)
+                        a_k = a_step.unsqueeze(0).expand(k, -1, -1)
+                        deltas_k = anchor.predict_deltas_per_head(s_k, a_k)
+                        ns_k = s_k + deltas_k
+                        ns_mean = ns_k.mean(dim=0)
+                        u_dyn = ((ns_k / obs_std).std(dim=0, unbiased=False) * spread_w).sum(dim=-1)
+                        z_k = z_cur.unsqueeze(0).expand(k, -1, -1)
+                        r_k = world_model.predict_rewards_k(z_k, a_k)
+                        r_pen = (r_k.mean(dim=0) - float(penalty_coef) * (u_dyn + r_k.std(dim=0, unbiased=False))).clamp(
+                            min=r_min - abs(r_max - r_min), max=r_max
+                        )
+                        syn_s_chunks.append(cur_s.cpu().numpy().astype(np.float32))
+                        syn_a_chunks.append(a_step.cpu().numpy().astype(np.float32))
+                        syn_r_chunks.append(r_pen.cpu().numpy().astype(np.float32))
+                        syn_ns_chunks.append(ns_mean.cpu().numpy().astype(np.float32))
+                        cur_s = ns_mean
+                s_syn = np.concatenate(syn_s_chunks, axis=0)
+                a_syn = np.concatenate(syn_a_chunks, axis=0)
+                r_syn = np.concatenate(syn_r_chunks, axis=0)
+                ns_syn = np.concatenate(syn_ns_chunks, axis=0)
                 d_syn = np.zeros(s_syn.shape[0], dtype=np.bool_)
         finally:
             world_model.train(was_wm_train)
 
-        # Mix real and penalized imagined transitions according to real_ratio.
-        n_syn_keep = min(int(s_syn.shape[0]), max(1, round(n_real * (1.0 - real_ratio) / real_ratio)))
-        syn_sel = rng.choice(s_syn.shape[0], size=n_syn_keep, replace=False) if n_syn_keep < s_syn.shape[0] else np.arange(s_syn.shape[0])
-        s_mix = np.concatenate([s_np, s_syn[syn_sel]], axis=0)
-        a_mix = np.concatenate([a_np, a_syn[syn_sel]], axis=0)
-        r_mix = np.concatenate([r_np, r_syn[syn_sel]], axis=0)
-        ns_mix = np.concatenate([ns_np, ns_syn[syn_sel]], axis=0)
-        d_mix = np.concatenate([d_np, d_syn[syn_sel]], axis=0)
+        # Keep all real and imagined transitions without duplication and sample exact real_ratio per minibatch.
+        s_mix = np.concatenate([s_np, s_syn], axis=0)
+        a_mix = np.concatenate([a_np, a_syn], axis=0)
+        r_mix = np.concatenate([r_np, r_syn], axis=0)
+        ns_mix = np.concatenate([ns_np, ns_syn], axis=0)
+        d_mix = np.concatenate([d_np, d_syn], axis=0)
+        if s_syn.shape[0] > 0:
+            second_pool_start = n_real
+            first_pool_ratio = float(real_ratio)
     else:
         s_mix, a_mix, r_mix, ns_mix, d_mix = s_np, a_np, r_np, ns_np, d_np
 
@@ -1363,6 +1409,8 @@ def train_mobile_mopo_policy(
         num_steps=num_steps,
         batch_size=batch_size,
         gamma=gamma,
+        second_pool_start=second_pool_start,
+        first_pool_ratio=first_pool_ratio,
         seed=seed,
     )
 

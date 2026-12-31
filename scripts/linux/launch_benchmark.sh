@@ -25,15 +25,26 @@ while [[ $# -gt 0 ]]; do
         --threads) CALIBQD_THREADS="$2"; shift 2 ;;
         --seed-workers) SEED_WORKERS="$2"; shift 2 ;;
         -h|--help)
-            echo "Usage: $0 [--parallel|--sequential] [--no-extended] [--smoke] [--tasks 'walker2d ...'] [--seeds '16 17 ...'] [--suite full] [--uncertainty-source auto] [--threads 4] [--seed-workers 1]"
+            echo "Usage: $0 [--parallel|--sequential] [--no-extended] [--smoke] [--tasks 'walker2d ...'] [--seeds '16 17 ...'] [--suite full|dual] [--uncertainty-source auto] [--threads auto|4] [--seed-workers auto|1]"
             exit 0
             ;;
         *) echo "Unknown arg: $1" >&2; exit 2 ;;
     esac
 done
 
+# shellcheck disable=SC2206
+TASKS=(${CALIBQD_TASKS})
+# shellcheck disable=SC2206
+SEEDS=(${CALIBQD_SEEDS})
+
+export CALIBQD_SEED_WORKERS="${SEED_WORKERS}"
+if [[ "${CALIBQD_THREADS}" == "auto" || "${CALIBQD_SEED_WORKERS}" == "auto" ]]; then
+    auto_size_multithread "${#TASKS[@]}" "${#SEEDS[@]}" "${MODE}"
+    SEED_WORKERS="${CALIBQD_SEED_WORKERS}"
+fi
+
 if ! [[ "${SEED_WORKERS}" =~ ^[1-9][0-9]*$ ]]; then
-    echo "[ERROR] --seed-workers must be a positive integer; got '${SEED_WORKERS}'." >&2
+    echo "[ERROR] --seed-workers must be a positive integer or 'auto'; got '${SEED_WORKERS}'." >&2
     exit 2
 fi
 
@@ -63,11 +74,6 @@ if [[ "${SMOKE}" -eq 1 ]]; then
     log_ts "=== Smoke check passed ==="
     exit 0
 fi
-
-# shellcheck disable=SC2206
-TASKS=(${CALIBQD_TASKS})
-# shellcheck disable=SC2206
-SEEDS=(${CALIBQD_SEEDS})
 
 TASK_WORKERS=1
 if [[ "${MODE}" == "parallel" ]]; then

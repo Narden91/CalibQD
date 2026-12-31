@@ -720,28 +720,40 @@ class ActionProjectedPolicyAgent:
 
         c = self._active_constraint
         if c is not None:
+            from calibqd.datasets import descriptor_to_physical
+
             if self.task in {"walker2d", "hopper", "halfcheetah", "pen"} and c.size >= 2 and math.isfinite(float(c[1])):
-                c_rms = max(float(c[1]), 0.0)
+                c_rms = max(descriptor_to_physical(self.task, 1, float(min(max(c[1], 0.0), 1.0))), 0.0)
                 rms = float(torch.sqrt(torch.mean(a * a) + 1e-12).item())
                 if rms > c_rms and rms > 1e-8:
                     a = a * (c_rms / rms)
             elif self.task == "ant" and a.numel() >= 8:
                 a = a.clone()
                 # Dim 0: true +x front share (0:4 vs 4:8); Dim 1: true +y left share (2:6 vs 0,1,6,7).
-                if c.size >= 1 and math.isfinite(float(c[0])):
-                    c_fb = min(max(float(c[0]), 1e-3), 1.0 - 1e-3)
-                    r_f = float(torch.sqrt(torch.mean(a[0:4] ** 2) + 1e-12).item())
-                    r_b = float(torch.sqrt(torch.mean(a[4:8] ** 2) + 1e-12).item())
-                    r_f_max = (c_fb / (1.0 - c_fb)) * r_b
-                    if r_f > r_f_max and r_f > 1e-8:
-                        a[0:4] = a[0:4] * (r_f_max / r_f)
-                if c.size >= 2 and math.isfinite(float(c[1])):
-                    c_lr = min(max(float(c[1]), 1e-3), 1.0 - 1e-3)
-                    r_l = float(torch.sqrt(torch.mean(a[2:6] ** 2) + 1e-12).item())
-                    r_r = float(torch.sqrt(torch.mean(torch.cat([a[0:2], a[6:8]]) ** 2) + 1e-12).item())
-                    r_l_max = (c_lr / (1.0 - c_lr)) * r_r
-                    if r_l > r_l_max and r_l > 1e-8:
-                        a[2:6] = a[2:6] * (r_l_max / r_l)
+                # Iterate alternating projections so simultaneous front+left caps converge cleanly on overlap (2:4).
+                has_fb = c.size >= 1 and math.isfinite(float(c[0]))
+                has_lr = c.size >= 2 and math.isfinite(float(c[1]))
+                c_fb = min(max(descriptor_to_physical("ant", 0, float(min(max(c[0], 0.0), 1.0))), 1e-3), 1.0 - 1e-3) if has_fb else 1.0
+                c_lr = min(max(descriptor_to_physical("ant", 1, float(min(max(c[1], 0.0), 1.0))), 1e-3), 1.0 - 1e-3) if has_lr else 1.0
+                n_passes = 8 if (has_fb and has_lr) else 1
+                for _ in range(n_passes):
+                    changed = False
+                    if has_fb:
+                        r_f = float(torch.sqrt(torch.mean(a[0:4] ** 2) + 1e-12).item())
+                        r_b = float(torch.sqrt(torch.mean(a[4:8] ** 2) + 1e-12).item())
+                        r_f_max = (c_fb / (1.0 - c_fb)) * r_b
+                        if r_f > r_f_max + 1e-7 and r_f > 1e-8:
+                            a[0:4] = a[0:4] * (r_f_max / r_f)
+                            changed = True
+                    if has_lr:
+                        r_l = float(torch.sqrt(torch.mean(a[2:6] ** 2) + 1e-12).item())
+                        r_r = float(torch.sqrt(torch.mean(torch.cat([a[0:2], a[6:8]]) ** 2) + 1e-12).item())
+                        r_l_max = (c_lr / (1.0 - c_lr)) * r_r
+                        if r_l > r_l_max + 1e-7 and r_l > 1e-8:
+                            a[2:6] = a[2:6] * (r_l_max / r_l)
+                            changed = True
+                    if not changed:
+                        break
 
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         return a, StepInfo("system1", 0, None, None, None, False, elapsed_ms)
@@ -875,6 +887,8 @@ class MatchedMultiPolicyRouterBaseline(DualProcessAgent):
         nominal_policy: nn.Module | None = None,
         adapted_niche_value_weight: float = 0.0,
         residual_adapter: ResidualDynamicsAdapter | None = None,
+        archive_desc_uncertainty: ArrayLike | Tensor | None = None,
+        tensor_descriptor_fn: Callable[[Tensor, Tensor], Tensor] | None = None,
     ) -> None:
         solutions, descriptors = _validate_elite_bank(
             world_model, elite_solutions, elite_descriptors, policy_spec, uncertainty_source
@@ -899,6 +913,8 @@ class MatchedMultiPolicyRouterBaseline(DualProcessAgent):
             nominal_policy=nominal_policy,
             adapted_niche_value_weight=adapted_niche_value_weight,
             residual_adapter=residual_adapter,
+            archive_desc_uncertainty=archive_desc_uncertainty,
+            tensor_descriptor_fn=tensor_descriptor_fn,
         )
         self._elite_actor = elite_actor
         self.policy_spec = policy_spec

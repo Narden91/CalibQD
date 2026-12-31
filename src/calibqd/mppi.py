@@ -542,7 +542,8 @@ def score_mppi_batch(
 
     if anchor is not None:
         k = world_model.config.ensemble_size
-        cur_s_k = s.view(1, 1, -1).expand(k, samples, -1)
+        s0_expand = s.view(1, 1, -1).expand(k, samples, -1)
+        cur_s_k = s0_expand
         s_next_steps: list[Tensor] = []
         for step in range(horizon):
             act_k = actions_aligned[:, step, :].unsqueeze(0).expand(k, -1, -1)
@@ -553,12 +554,17 @@ def score_mppi_batch(
                 cur_s_k = cur_s_k + deltas_k
             s_next_steps.append(cur_s_k)
 
-        # Encode step-0 state once (1 vs K*N copies) and batch steps 1..H encode + rewards.
-        z0 = world_model.encode(s.view(1, -1), detach=True).view(1, 1, 1, -1).expand(k, 1, samples, -1)
-        s_rest = torch.stack(s_next_steps, dim=1)
+        # Single contiguous [K, N, H+1, Ds] stack avoids duplicate cat+transpose copies when constrained.
+        z0 = world_model.encode(s.view(1, -1), detach=True).view(1, 1, 1, -1).expand(k, samples, 1, -1)
+        if c_upper_t is not None and tensor_descriptor_fn is not None:
+            s_traj = torch.stack([s0_expand, *s_next_steps], dim=2)  # [K, N, H+1, Ds]
+            s_rest = s_traj[:, :, 1:, :]
+        else:
+            s_traj = None
+            s_rest = torch.stack(s_next_steps, dim=2)  # [K, N, H, Ds]
         z_rest = world_model.encode(s_rest, detach=True)
-        z_prev = torch.cat([z0, z_rest[:, :-1, :, :]], dim=1) if horizon > 1 else z0
-        act_all = actions_aligned.transpose(0, 1).unsqueeze(0).expand(k, horizon, samples, -1)
+        z_prev = torch.cat([z0, z_rest[:, :, :-1, :]], dim=2) if horizon > 1 else z0
+        act_all = actions_aligned.unsqueeze(0).expand(k, samples, horizon, -1)
         rewards_all = world_model.predict_rewards_k(z_prev, act_all)
         discounts = (
             world_model._get_discounts(horizon, float(config.gamma), wm_device, wm_dtype)
@@ -568,19 +574,17 @@ def score_mppi_batch(
                 torch.arange(horizon, device=wm_device, dtype=wm_dtype),
             )
         )
-        head_returns = torch.sum(rewards_all * discounts.view(1, horizon, 1), dim=1)
-        desc_k = desc_aligned.unsqueeze(0).expand(k, -1, -1)
-        head_returns = head_returns + ((float(config.gamma) ** horizon) * lambda_v) * world_model.predict_values_k(
-            z_rest[:, -1, :, :], desc_k
-        )
+        head_returns = torch.sum(rewards_all * discounts.view(1, 1, horizon), dim=2)
+        if lambda_v != 0.0:
+            desc_k = desc_aligned.unsqueeze(0).expand(k, -1, -1)
+            head_returns = head_returns + ((float(config.gamma) ** horizon) * lambda_v) * world_model.predict_values_k(
+                z_rest[:, :, -1, :], desc_k
+            )
         mean_ret = head_returns.mean(dim=0)
         spread = head_returns.std(dim=0, unbiased=False)
         scores = mean_ret - beta * spread
-        if c_upper_t is not None and tensor_descriptor_fn is not None:
-            s0_k = s.view(1, 1, 1, -1).expand(k, 1, samples, -1)
-            s_traj = torch.cat([s0_k, s_rest], dim=1).transpose(1, 2)  # [K, N, H+1, Ds]
-            a_traj = actions_aligned.unsqueeze(0).expand(k, -1, -1, -1)  # [K, N, H, Da]
-            d_k = tensor_descriptor_fn(s_traj, a_traj)  # [K, N, Dc]
+        if s_traj is not None and c_upper_t is not None and tensor_descriptor_fn is not None:
+            d_k = tensor_descriptor_fn(s_traj, act_all)  # [K, N, Dc]
             d_cons = d_k.mean(dim=0) + d_k.std(dim=0, unbiased=False)
             finite_c = torch.isfinite(c_upper_t)
             safe_c = torch.where(finite_c, c_upper_t, torch.zeros_like(c_upper_t))

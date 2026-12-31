@@ -26,9 +26,11 @@ from calibqd.checkpoints import (
     load_actor_stage,
     load_archive_stage,
     load_calibrators_stage,
+    load_iql_stage,
     load_priors_stage,
     load_td3bc_stage,
     load_world_model_stage,
+    resolve_training_priors,
     save_td3bc_stage,
 )
 from calibqd.config import CalibQDConfig
@@ -48,7 +50,12 @@ from calibqd.datasets import (
     sample_uniform_transitions,
     split_episodes,
 )
-from calibqd.environments import evaluate_agent_in_env, get_task_perturbations
+from calibqd.environments import (
+    STANDARD_PERTURBATIONS,
+    evaluate_agent_in_env,
+    get_task_constraints,
+    get_task_perturbations,
+)
 from calibqd.metrics import (
     compute_bootstrapped_td_targets,
     evaluate_uncertainty_ranking,
@@ -56,7 +63,7 @@ from calibqd.metrics import (
     paired_permutation_pvalue,
 )
 from calibqd.policy import LatentActor, distill_archive, train_base_bc_policy, train_td3bc_policy
-from calibqd.qd import compute_bc_descriptor, evolve_repertoire
+from calibqd.qd import compute_bc_descriptor, compute_elite_descriptor_uncertainty, evolve_repertoire
 from calibqd.world_model import set_seed
 
 DEFAULT_DATASETS: dict[str, list[str]] = {
@@ -199,6 +206,7 @@ def _build_seed_bundle(
             sources=("value", "state_delta", "max", "rms"),
             val_episodes=wm_val_eps,
             use_mc_targets_for_horizon=True,
+            tensor_descriptor_fn=tensor_desc_fn,
         )
     val_sl = sample_calibration_slices(
         wm_val_eps, horizon=w, rng=np.random.default_rng(seed + 5), device=device, descriptor_fn=desc_fn, gamma=gamma
@@ -232,25 +240,26 @@ def _build_seed_bundle(
             descriptor_fn=desc_fn,
         )
 
-    # Load locked Stage-3b priors checkpoint when available (eliminates retrain drift vs run_benchmark.py).
+    # Load locked Stage-3b priors (and IQL Tier-1 policy when configured).
+    p_res = resolve_training_priors(priors_cfg)
     loaded_p = load_priors_stage(ck_dir, fps["priors"], device)
     if loaded_p is not None:
-        nom_pol, prior_pol = loaded_p
+        bc_pol, prior_pol = loaded_p
     else:
-        nom_top_q = float(priors_cfg.get("nom_bc_top_quantile", 0.20))
-        nom_max_samples = int(priors_cfg.get("nom_bc_max_samples", 200_000))
-        nom_epochs = int(priors_cfg.get("nom_bc_epochs", 60))
-        nom_hidden = int(priors_cfg.get("nom_bc_hidden_dim", 256))
-        prior_max_samples = int(priors_cfg.get("prior_bc_max_samples", 80_000))
-        prior_epochs = int(priors_cfg.get("prior_bc_epochs", 30))
-        prior_hidden = int(priors_cfg.get("prior_bc_hidden_dim", 128))
-        prior_beta = float(priors_cfg.get("prior_return_weighted_beta", 0.0))
-        cond_cov = float(priors_cfg.get("conditional_decouple_coverage", 1.0))
-        prior_use_raw = bool(priors_cfg.get("prior_use_raw_state", False))
+        nom_top_q = float(p_res["nom_bc_top_quantile"])
+        nom_max_samples = int(p_res["nom_bc_max_samples"])
+        nom_epochs = int(p_res["nom_bc_epochs"])
+        nom_hidden = int(p_res["nom_bc_hidden_dim"])
+        prior_max_samples = int(p_res["prior_bc_max_samples"])
+        prior_epochs = int(p_res["prior_bc_epochs"])
+        prior_hidden = int(p_res["prior_bc_hidden_dim"])
+        prior_beta = float(p_res["prior_return_weighted_beta"])
+        cond_cov = float(p_res["conditional_decouple_coverage"])
+        prior_use_raw = bool(p_res["prior_use_raw_state"])
 
         bc_eps = filter_top_return_episodes(wm_train_eps, top_quantile=nom_top_q)
         bc_s, bc_a = sample_uniform_state_actions(bc_eps, max_samples=nom_max_samples, rng=np.random.default_rng(seed + 7))
-        nom_pol, _ = train_base_bc_policy(
+        bc_pol, _ = train_base_bc_policy(
             wm,
             torch.as_tensor(bc_s, dtype=torch.float32, device=device),
             torch.as_tensor(bc_a, dtype=torch.float32, device=device),
@@ -288,6 +297,11 @@ def _build_seed_bundle(
             cosine_lr=True,
             fit_obs_norm_from_data=prior_use_raw,
         )
+    nom_pol = bc_pol
+    if p_res["nominal_policy_type"] == "iql":
+        loaded_iql = load_iql_stage(ck_dir, fps["iql"], device)
+        if loaded_iql is not None:
+            nom_pol = loaded_iql
 
     # Load locked Stage-4 archive checkpoint when available.
     qd_starts = int(priors_cfg.get("qd_start_states_count", 16))
@@ -307,6 +321,22 @@ def _build_seed_bundle(
             qd_cfg = replace(qd_cfg, desc_ranges=compute_train_desc_ranges(wm_train_eps))
 
     arch_loaded = load_archive_stage(ck_dir, fps["archive"])
+    u_desc_elites = None
+    u_desc_nom = None
+    start_states = torch.as_tensor(
+        sample_initial_states(wm_train_eps, count=qd_starts, rng=np.random.default_rng(seed + 8)),
+        dtype=torch.float32,
+        device=device,
+    )
+    mid_states_t = (
+        torch.as_tensor(
+            sample_mixed_states(wm_train_eps, count=qd_mid_count, horizon=h, rng=np.random.default_rng(seed + 9)),
+            dtype=torch.float32,
+            device=device,
+        )
+        if qd_use_mid
+        else None
+    )
 
     if arch_loaded is not None:
         sols = arch_loaded["solutions"]
@@ -314,21 +344,9 @@ def _build_seed_bundle(
         objs = arch_loaded["objectives"]
         c_bc_np = np.asarray(arch_loaded["bc_descriptor"], dtype=np.float32).reshape(-1)
         policy_spec = arch_loaded["policy_spec"]
+        u_desc_elites = arch_loaded.get("desc_uncertainty")
+        u_desc_nom = arch_loaded.get("bc_desc_uncertainty")
     else:
-        start_states = torch.as_tensor(
-            sample_initial_states(wm_train_eps, count=qd_starts, rng=np.random.default_rng(seed + 8)),
-            dtype=torch.float32,
-            device=device,
-        )
-        mid_states_t = (
-            torch.as_tensor(
-                sample_mixed_states(wm_train_eps, count=qd_mid_count, horizon=h, rng=np.random.default_rng(seed + 9)),
-                dtype=torch.float32,
-                device=device,
-            )
-            if qd_use_mid
-            else None
-        )
         qd, hist = evolve_repertoire(
             wm,
             cal,
@@ -350,8 +368,32 @@ def _build_seed_bundle(
             sols, descs, objs = sols[order], descs[order], objs[order]
         c_bc = hist.get("bc_descriptor")
         if c_bc is None:
-            c_bc = compute_bc_descriptor(wm, cal, start_states, policy_spec, tensor_desc_fn, h, src_resolved, nom_pol)
+            c_bc = compute_bc_descriptor(
+                wm, cal, start_states, policy_spec, tensor_desc_fn, h, src_resolved, nom_pol, mid_states=mid_states_t
+            )
         c_bc_np = np.asarray(c_bc, dtype=np.float32).reshape(-1)
+    if u_desc_nom is None:
+        b_nom_u, u_nom_2d = compute_elite_descriptor_uncertainty(
+            wm, cal, np.zeros((1, policy_spec.param_dim), dtype=np.float64),
+            start_states, policy_spec, h, tensor_desc_fn,
+            uncertainty_source=src_resolved, base_policy=nom_pol, mid_states=mid_states_t,
+        )
+        u_desc_nom = (u_nom_2d[0] + np.maximum(b_nom_u[0] - c_bc_np.astype(np.float64), 0.0)).astype(np.float32)
+    if u_desc_elites is None:
+        if sols.shape[0] > 0:
+            b_el_u, u_el_raw = compute_elite_descriptor_uncertainty(
+                wm, cal, sols, start_states, policy_spec, h, tensor_desc_fn,
+                uncertainty_source=src_resolved, base_policy=prior_pol, mid_states=mid_states_t,
+            )
+            u_desc_elites = u_el_raw + np.maximum(b_el_u - np.asarray(descs, dtype=np.float64), 0.0)
+        else:
+            u_desc_elites = np.zeros((0, int(c_bc_np.shape[0])), dtype=np.float64)
+    archive_u_desc_np = (
+        np.concatenate([np.asarray(u_desc_nom, dtype=np.float32)[None, :], np.asarray(u_desc_elites, dtype=np.float32)], axis=0)
+        if sols.shape[0] > 0
+        else np.asarray(u_desc_nom, dtype=np.float32)[None, :]
+    )
+    archive_u_desc_t = torch.as_tensor(archive_u_desc_np, dtype=torch.float32, device=device)
     c_bc_t = torch.as_tensor(c_bc_np, dtype=torch.float32, device=device)
 
     # Load locked Stage-5 actor checkpoint when available.
@@ -414,6 +456,7 @@ def _build_seed_bundle(
         "prior_pol": prior_pol,
         "actor": actor,
         "arch_descs": arch_descs,
+        "archive_u_desc_t": archive_u_desc_t,
         "elites_with_bc": elites_with_bc,
         "descs_with_bc": descs_with_bc,
         "policy_spec": policy_spec,
@@ -432,9 +475,12 @@ def _eval_controller_suite(
     *,
     eval_episodes: int,
     device: torch.device,
+    constraints: tuple[Any, ...] = (),
 ) -> dict[str, dict[str, Any]]:
     wm = bundle["wm"]
     out: dict[str, dict[str, Any]] = {}
+    nom_pert = STANDARD_PERTURBATIONS[0]
+    w_steps = 0 if device.type == "cpu" else 10
     for name, agent in controllers.items():
         if hasattr(wm, "_eval_graph_cache"):
             wm._eval_graph_cache.clear()
@@ -450,12 +496,29 @@ def _eval_controller_suite(
                 device=device,
                 gamma=bundle["cfg"].world_model.gamma,
                 env_kwargs=bundle["env_kwargs"],
-                warmup_steps=10,
+                warmup_steps=w_steps,
             )
             per_p[pert.name] = summ.to_dict()
+        for c_spec in constraints:
+            summ_c = evaluate_agent_in_env(
+                bundle["env_id"],
+                agent,
+                nom_pert,
+                num_episodes=eval_episodes,
+                max_steps=bundle["max_steps"],
+                seed=bundle["seed"] * 1000 + 500,
+                device=device,
+                gamma=bundle["cfg"].world_model.gamma,
+                env_kwargs=bundle["env_kwargs"],
+                warmup_steps=w_steps,
+                constraint=c_spec,
+                descriptor_fn=bundle["desc_fn"],
+            )
+            per_p[c_spec.name] = summ_c.to_dict()
         pers_keys = [p.name for p in perts if p.name != "nominal" and not p.name.startswith("sudden_")]
         sud_keys = [p.name for p in perts if p.name.startswith("sudden_")]
         all_sh = [p.name for p in perts if p.name != "nominal"]
+        c_keys = [c.name for c in constraints]
         out[name] = {
             "nominal_return": per_p["nominal"]["mean_return"] if "nominal" in per_p else None,
             "nominal_alarm_rate": (
@@ -470,6 +533,15 @@ def _eval_controller_suite(
             "shifted_step_ms": float(np.mean([per_p[k]["mean_step_ms"] for k in all_sh])) if all_sh else None,
             "shifted_s2_rate": float(np.mean([per_p[k]["s2_rate"] for k in all_sh])) if all_sh else None,
             "shifted_switch_rate": float(np.mean([per_p[k]["niche_switch_rate"] for k in all_sh])) if all_sh else None,
+            "suite_a_violation_rate": (
+                float(np.mean([per_p[k]["constraint_violation_rate"] for k in c_keys])) if c_keys else None
+            ),
+            "suite_a_fwr": (
+                float(np.mean([per_p[k]["feasibility_weighted_return"] for k in c_keys])) if c_keys else None
+            ),
+            "suite_a_constrained_return": (
+                float(np.mean([per_p[k]["constrained_return"] for k in c_keys])) if c_keys else None
+            ),
             "per_condition": per_p,
         }
     return out
@@ -546,6 +618,7 @@ def run_calibration_4tasks_leakfree(
                 sources=("value", "state_delta", "max", "rms"),
                 val_episodes=wm_val_eps,
                 use_mc_targets_for_horizon=True,
+                tensor_descriptor_fn=get_tensor_descriptor_fn(task),
             )
             val_sl = sample_calibration_slices(
                 wm_val_eps, horizon=w, rng=np.random.default_rng(seed + 5), device=device, descriptor_fn=desc_fn, gamma=gamma
@@ -646,8 +719,9 @@ def run_causal_suite(
     eta_res: dict[str, Any] = {"tasks": {}, "parameter_swept": "adapted_niche_value_weight (Lemma 1 stale-V_nom weight eta)"}
     qd_cal_res: dict[str, Any] = {"tasks": {}}
 
+    eff_pert_suite = "all" if perturbation_suite.strip().lower() == "dual" else perturbation_suite
     for task in tasks:
-        perts_all = get_task_perturbations(task, perturbation_suite)
+        perts_all = get_task_perturbations(task, eff_pert_suite)
         severe_perts = [p for p in perts_all if p.name in {"actuator_0.7x", "mass_1.5x", "friction_0.5x"}]
         det_seeds: dict[str, Any] = {}
         mpr_seeds: dict[str, Any] = {}
@@ -700,8 +774,16 @@ def run_causal_suite(
                     config=ag_cfg, uncertainty_source=b["src"], base_policy=b["prior_pol"], nominal_policy=b["nom_pol"],
                 ),
                 "calibqd_diagonal": DualProcessAgent(
-                    b["actor"], wm, b["cal"], b["arch_descs"], config=replace(ag_cfg, adapter_type="diagonal_affine"),
+                    b["actor"], wm, b["cal"], b["arch_descs"],
+                    config=replace(ag_cfg, adapter_type="diagonal_affine", adapter_validate_oos_mse=True),
                     uncertainty_source=b["src"], nominal_policy=b["nom_pol"],
+                    archive_desc_uncertainty=b["archive_u_desc_t"], tensor_descriptor_fn=b["tensor_desc_fn"],
+                ),
+                "calibqd_diagonal_no_oos_check": DualProcessAgent(
+                    b["actor"], wm, b["cal"], b["arch_descs"],
+                    config=replace(ag_cfg, adapter_type="diagonal_affine", adapter_validate_oos_mse=False),
+                    uncertainty_source=b["src"], nominal_policy=b["nom_pol"],
+                    archive_desc_uncertainty=b["archive_u_desc_t"], tensor_descriptor_fn=b["tensor_desc_fn"],
                 ),
                 "calibqd_coupled_ridge": DualProcessAgent(
                     b["actor"], wm, b["cal"], b["arch_descs"], config=ag_cfg,
@@ -738,6 +820,7 @@ def run_causal_suite(
             adp_seeds[str(seed)] = {
                 "bc": ev["bc"],
                 "calibqd_diagonal": ev["calibqd_diagonal"],
+                "calibqd_diagonal_no_oos_check": ev["calibqd_diagonal_no_oos_check"],
                 "calibqd_coupled_ridge": ev["calibqd_coupled_ridge"],
                 "calibqd_online_sgd": ev["calibqd_online_sgd"],
             }
@@ -777,6 +860,7 @@ def run_causal_suite(
                     val_episodes=b["wm_val_eps"],
                     use_mc_targets_for_horizon=True,
                     use_pac_horizons=(),
+                    tensor_descriptor_fn=b["tensor_desc_fn"],
                 )[b["src"]]
                 cal_pac = fit_calibrators(
                     wm,
@@ -789,6 +873,7 @@ def run_causal_suite(
                     val_episodes=b["wm_val_eps"],
                     use_mc_targets_for_horizon=True,
                     use_pac_horizons=(w_qd, h_qd),
+                    tensor_descriptor_fn=b["tensor_desc_fn"],
                 )[b["src"]]
                 qd_variants: dict[str, Any] = {}
                 for v_name, v_cal, v_unpen in (
@@ -821,18 +906,41 @@ def run_causal_suite(
                     else:
                         v_elites = b["zero_param"][None, :]
                         v_ds = b["descs_with_bc"][:1]
+                    v_u_desc: torch.Tensor | None = None
+                    if not v_unpen:
+                        b_v_nom, u_v_nom = compute_elite_descriptor_uncertainty(
+                            wm, v_cal, b["zero_param"][None, :], st_t, b["policy_spec"], h_qd, b["tensor_desc_fn"],
+                            uncertainty_source=b["src"], base_policy=b["nom_pol"], mid_states=mid_states_t,
+                        )
+                        u_v_nom_eff = u_v_nom[0] + np.maximum(b_v_nom[0] - b["descs_with_bc"][0].astype(np.float64), 0.0)
+                        if v_sols.shape[0] > 0:
+                            b_v_el, u_v_el = compute_elite_descriptor_uncertainty(
+                                wm, v_cal, v_sols, st_t, b["policy_spec"], h_qd, b["tensor_desc_fn"],
+                                uncertainty_source=b["src"], base_policy=b["prior_pol"], mid_states=mid_states_t,
+                            )
+                            u_v_el_eff = u_v_el + np.maximum(b_v_el - np.asarray(v_descs, dtype=np.float64), 0.0)
+                            u_v_all = np.concatenate([u_v_nom_eff[None, :], u_v_el_eff], axis=0)
+                        else:
+                            u_v_all = u_v_nom_eff[None, :]
+                        v_u_desc = torch.as_tensor(u_v_all, dtype=torch.float32, device=device)
+                    v_ag_cfg = replace(ag_cfg, use_conformal_desc_filter=not v_unpen)
                     qd_variants[v_name] = MatchedMultiPolicyRouterBaseline(
                         wm,
                         v_elites,
                         v_ds,
                         b["policy_spec"],
-                        b["cal"],
-                        config=ag_cfg,
+                        v_cal,
+                        config=v_ag_cfg,
                         uncertainty_source=b["src"],
                         base_policy=b["prior_pol"],
                         nominal_policy=b["nom_pol"],
+                        archive_desc_uncertainty=v_u_desc,
+                        tensor_descriptor_fn=b["tensor_desc_fn"],
                     )
-                ev_qd = _eval_controller_suite(b, qd_variants, severe_perts or perts_all, eval_episodes=eval_episodes, device=device)
+                ev_qd = _eval_controller_suite(
+                    b, qd_variants, severe_perts or perts_all, eval_episodes=eval_episodes, device=device,
+                    constraints=get_task_constraints(task),
+                )
                 qd_cal_seeds[str(seed)] = ev_qd
 
             if run_eta:
@@ -915,6 +1023,9 @@ def run_causal_suite(
                 ms_v = [seed_map[str(s)][m]["shifted_step_ms"] for s in seeds if seed_map[str(s)][m]["shifted_step_ms"] is not None]
                 s2_v = [seed_map[str(s)][m]["shifted_s2_rate"] for s in seeds if seed_map[str(s)][m]["shifted_s2_rate"] is not None]
                 al_v = [seed_map[str(s)][m]["nominal_alarm_rate"] for s in seeds if seed_map[str(s)][m]["nominal_alarm_rate"] is not None]
+                sa_viol = [seed_map[str(s)][m].get("suite_a_violation_rate") for s in seeds if seed_map[str(s)][m].get("suite_a_violation_rate") is not None]
+                sa_fwr = [seed_map[str(s)][m].get("suite_a_fwr") for s in seeds if seed_map[str(s)][m].get("suite_a_fwr") is not None]
+                sa_cret = [seed_map[str(s)][m].get("suite_a_constrained_return") for s in seeds if seed_map[str(s)][m].get("suite_a_constrained_return") is not None]
                 entry: dict[str, Any] = {
                     "nominal_return": _mean_sd(nom_v),
                     "nominal_alarm_rate": _mean_sd(al_v),
@@ -923,6 +1034,12 @@ def run_causal_suite(
                     "shifted_step_ms": _mean_sd(ms_v),
                     "shifted_s2_rate": _mean_sd(s2_v),
                 }
+                if sa_viol:
+                    entry["suite_a_violation_rate"] = _mean_sd(sa_viol)
+                if sa_fwr:
+                    entry["suite_a_fwr"] = _mean_sd(sa_fwr)
+                if sa_cret:
+                    entry["suite_a_constrained_return"] = _mean_sd(sa_cret)
                 if m != ref and len(pers_v) == len(seeds):
                     ref_v = [seed_map[str(s)][ref]["persistent_return"] for s in seeds]
                     deltas = [a - b for a, b in zip(pers_v, ref_v, strict=True)]
@@ -947,7 +1064,9 @@ def run_causal_suite(
             mpr_seeds, ["bc", "calibqd_distilled", "calibqd_combined", "mpr_matched"], "mpr_matched"
         )
         adp_res["tasks"][task] = _agg(
-            adp_seeds, ["bc", "calibqd_diagonal", "calibqd_coupled_ridge", "calibqd_online_sgd"], "calibqd_diagonal"
+            adp_seeds,
+            ["bc", "calibqd_diagonal", "calibqd_diagonal_no_oos_check", "calibqd_coupled_ridge", "calibqd_online_sgd"],
+            "calibqd_diagonal",
         )
         if run_eta:
             eta_res["tasks"][task] = _agg(
@@ -996,7 +1115,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--checkpoint-root", type=Path, default=Path("outputs/benchmarks_heldout"))
     parser.add_argument("--dataset-cache-dir", type=Path, default=Path("outputs/benchmarks_heldout/.dataset_cache"))
     parser.add_argument("--output-dir", type=Path, default=Path("outputs/ablations_heldout"))
-    parser.add_argument("--perturbation-suite", type=str, default="full", choices=["standard", "moderate", "faults", "all", "full"])
+    parser.add_argument(
+        "--perturbation-suite",
+        type=str,
+        default="full",
+        choices=["standard", "moderate", "faults", "all", "full", "dual"],
+    )
     parser.add_argument("--uncertainty-source", type=str, default="auto", choices=["auto", "value", "state_delta", "max", "rms"])
     parser.add_argument("--skip-calibration", action="store_true")
     parser.add_argument("--skip-causal", action="store_true")

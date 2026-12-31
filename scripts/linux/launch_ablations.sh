@@ -22,25 +22,17 @@ while [[ $# -gt 0 ]]; do
         --cal-seeds) CAL_SEEDS="$2"; shift 2 ;;
         --causal-seeds) CAUSAL_SEEDS="$2"; shift 2 ;;
         --eval-episodes) CAUSAL_EPISODES="$2"; shift 2 ;;
+        --suite) CALIBQD_SUITE="$2"; shift 2 ;;
         --uncertainty-source) CALIBQD_UNCERTAINTY_SOURCE="$2"; shift 2 ;;
         --threads) CALIBQD_THREADS="$2"; shift 2 ;;
         --seed-workers) SEED_WORKERS="$2"; shift 2 ;;
         -h|--help)
-            echo "Usage: $0 [--parallel|--sequential] [--tasks '...'] [--cal-seeds '16..25'] [--causal-seeds '16..20'] [--eval-episodes 5] [--uncertainty-source auto] [--threads 4] [--seed-workers 1]"
+            echo "Usage: $0 [--parallel|--sequential] [--tasks '...'] [--cal-seeds '16..25'] [--causal-seeds '16..20'] [--eval-episodes 5] [--suite full|dual] [--uncertainty-source auto] [--threads auto|4] [--seed-workers auto|1]"
             exit 0
             ;;
         *) echo "Unknown arg: $1" >&2; exit 2 ;;
     esac
 done
-
-if ! [[ "${SEED_WORKERS}" =~ ^[1-9][0-9]*$ ]]; then
-    echo "[ERROR] --seed-workers must be a positive integer; got '${SEED_WORKERS}'." >&2
-    exit 2
-fi
-
-activate_venv
-configure_threads "${CALIBQD_THREADS}"
-verify_locked_config
 
 # shellcheck disable=SC2206
 TASKS=(${CALIBQD_TASKS})
@@ -48,6 +40,21 @@ TASKS=(${CALIBQD_TASKS})
 CAL_S=(${CAL_SEEDS})
 # shellcheck disable=SC2206
 CAU_S=(${CAUSAL_SEEDS})
+
+export CALIBQD_SEED_WORKERS="${SEED_WORKERS}"
+if [[ "${CALIBQD_THREADS}" == "auto" || "${CALIBQD_SEED_WORKERS}" == "auto" ]]; then
+    auto_size_multithread "${#TASKS[@]}" "${#CAU_S[@]}" "${MODE}"
+    SEED_WORKERS="${CALIBQD_SEED_WORKERS}"
+fi
+
+if ! [[ "${SEED_WORKERS}" =~ ^[1-9][0-9]*$ ]]; then
+    echo "[ERROR] --seed-workers must be a positive integer or 'auto'; got '${SEED_WORKERS}'." >&2
+    exit 2
+fi
+
+activate_venv
+configure_threads "${CALIBQD_THREADS}"
+verify_locked_config
 
 TASK_WORKERS=1
 if [[ "${MODE}" == "parallel" ]]; then
@@ -97,7 +104,7 @@ seeds = [int(x) for x in os.environ['SEEDS_STR'].split()]
 specs = [
     ('detector_3way.json', ['bc', 'calibqd_combined', 'calibqd_rmse_only', 'calibqd_conformal_dyn', 'calibqd_conformal_only'], 'calibqd_conformal_dyn'),
     ('mpr_distillation.json', ['bc', 'calibqd_distilled', 'calibqd_combined', 'mpr_matched'], 'mpr_matched'),
-    ('online_adapter_cmp.json', ['bc', 'calibqd_diagonal', 'calibqd_coupled_ridge', 'calibqd_online_sgd'], 'calibqd_diagonal'),
+    ('online_adapter_cmp.json', ['bc', 'calibqd_diagonal', 'calibqd_diagonal_no_oos_check', 'calibqd_coupled_ridge', 'calibqd_online_sgd'], 'calibqd_diagonal'),
     ('eta_with_refs.json', ['bc', 'direct_takeover', 'eta_0.00', 'eta_0.25', 'eta_0.50', 'eta_1.00'], 'eta_0.00'),
     ('td3bc_plugin.json', ['bc', 'calibqd_bc', 'td3bc', 'calibqd_td3bc', 'dt_td3bc'], 'td3bc'),
     ('qd_calibration_ablation.json', ['qd_unpenalized_raw', 'qd_split_conformal', 'qd_pac_mondrian'], 'qd_unpenalized_raw'),
@@ -126,6 +133,9 @@ for fn, methods, ref in specs:
         ms_v = [seed_map[str(s)][m]['shifted_step_ms'] for s in seeds if str(s) in seed_map and seed_map[str(s)][m]['shifted_step_ms'] is not None]
         s2_v = [seed_map[str(s)][m]['shifted_s2_rate'] for s in seeds if str(s) in seed_map and seed_map[str(s)][m]['shifted_s2_rate'] is not None]
         al_v = [seed_map[str(s)][m]['nominal_alarm_rate'] for s in seeds if str(s) in seed_map and seed_map[str(s)][m]['nominal_alarm_rate'] is not None]
+        sa_viol = [seed_map[str(s)][m].get('suite_a_violation_rate') for s in seeds if str(s) in seed_map and seed_map[str(s)][m].get('suite_a_violation_rate') is not None]
+        sa_fwr = [seed_map[str(s)][m].get('suite_a_fwr') for s in seeds if str(s) in seed_map and seed_map[str(s)][m].get('suite_a_fwr') is not None]
+        sa_cret = [seed_map[str(s)][m].get('suite_a_constrained_return') for s in seeds if str(s) in seed_map and seed_map[str(s)][m].get('suite_a_constrained_return') is not None]
         entry = {
             'nominal_return': mod._mean_sd(nom_v),
             'nominal_alarm_rate': mod._mean_sd(al_v),
@@ -134,6 +144,12 @@ for fn, methods, ref in specs:
             'shifted_step_ms': mod._mean_sd(ms_v),
             'shifted_s2_rate': mod._mean_sd(s2_v),
         }
+        if sa_viol:
+            entry['suite_a_violation_rate'] = mod._mean_sd(sa_viol)
+        if sa_fwr:
+            entry['suite_a_fwr'] = mod._mean_sd(sa_fwr)
+        if sa_cret:
+            entry['suite_a_constrained_return'] = mod._mean_sd(sa_cret)
         if m != ref and len(pers_v) == len(seeds):
             ref_v = [seed_map[str(s)][ref]['persistent_return'] for s in seeds]
             deltas = [a - b for a, b in zip(pers_v, ref_v, strict=True)]

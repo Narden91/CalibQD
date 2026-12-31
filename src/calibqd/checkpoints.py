@@ -50,6 +50,63 @@ _DEFAULT_DISTILL_MAX_STATES: int = 20_000
 _DEFAULT_WM_VAL_FRAC: float = 0.10
 
 
+def resolve_training_priors(priors_cfg: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """Resolve all ``training_priors`` hyperparameters identically across fingerprinting and runners."""
+    p = priors_cfg or {}
+    nom_max_samples = int(p.get("nom_bc_max_samples", _DEFAULT_NOM_BC_MAX_SAMPLES))
+    nom_hidden_dim = int(p.get("nom_bc_hidden_dim", _DEFAULT_NOM_BC_HIDDEN_DIM))
+    qd_start_states_count = int(p.get("qd_start_states_count", _DEFAULT_QD_START_STATES_COUNT))
+    iql_max_samples = int(p.get("iql_max_samples", nom_max_samples))
+    iql_hidden_dim = int(p.get("iql_hidden_dim", nom_hidden_dim))
+    iql_batch_size = int(p.get("iql_batch_size", 256))
+    return {
+        "nominal_policy_type": str(p.get("nominal_policy_type", "bc")).strip().lower(),
+        "stage1_baselines": bool(p.get("stage1_baselines", False)),
+        "wm_val_frac": float(p.get("wm_val_frac", _DEFAULT_WM_VAL_FRAC)),
+        "nom_bc_top_quantile": float(p.get("nom_bc_top_quantile", _DEFAULT_NOM_BC_TOP_QUANTILE)),
+        "nom_bc_max_samples": nom_max_samples,
+        "nom_bc_hidden_dim": nom_hidden_dim,
+        "nom_bc_epochs": int(p.get("nom_bc_epochs", _DEFAULT_NOM_BC_EPOCHS)),
+        "nom_bc_batch_size": int(p.get("nom_bc_batch_size", _DEFAULT_NOM_BC_BATCH_SIZE)),
+        "prior_bc_max_samples": int(p.get("prior_bc_max_samples", _DEFAULT_PRIOR_BC_MAX_SAMPLES)),
+        "prior_bc_hidden_dim": int(p.get("prior_bc_hidden_dim", _DEFAULT_PRIOR_BC_HIDDEN_DIM)),
+        "prior_bc_epochs": int(p.get("prior_bc_epochs", _DEFAULT_PRIOR_BC_EPOCHS)),
+        "prior_bc_batch_size": int(p.get("prior_bc_batch_size", _DEFAULT_PRIOR_BC_BATCH_SIZE)),
+        "prior_return_weighted_beta": float(p.get("prior_return_weighted_beta", 0.0)),
+        "conditional_decouple_coverage": float(p.get("conditional_decouple_coverage", 1.0)),
+        "prior_use_raw_state": bool(p.get("prior_use_raw_state", False)),
+        "qd_start_states_count": qd_start_states_count,
+        "use_mid_states": bool(p.get("use_mid_states", False)),
+        "qd_mid_states_count": int(p.get("qd_mid_states_count", qd_start_states_count)),
+        "horizon_matched_desc_ranges": bool(p.get("horizon_matched_desc_ranges", False)),
+        "policy_hidden_dim": int(p.get("policy_hidden_dim", _DEFAULT_POLICY_HIDDEN_DIM)),
+        "policy_action_scale": float(p.get("policy_action_scale", _DEFAULT_POLICY_ACTION_SCALE)),
+        "distill_max_states": int(p.get("distill_max_states", _DEFAULT_DISTILL_MAX_STATES)),
+        "iql_max_samples": iql_max_samples,
+        "iql_hidden_dim": iql_hidden_dim,
+        "iql_num_steps": int(p.get("iql_num_steps", 40_000)),
+        "iql_batch_size": iql_batch_size,
+        "iql_lr": float(p.get("iql_lr", 3e-4)),
+        "iql_actor_lr": float(p.get("iql_actor_lr", 5e-4)),
+        "iql_expectile": float(p.get("iql_expectile", 0.7)),
+        "iql_actor_mode": str(p.get("iql_actor_mode", "ddpg_bc")),
+        "iql_q_alpha": float(p.get("iql_q_alpha", 0.5)),
+        "iql_beta": float(p.get("iql_beta", 3.0)),
+        "iql_policy_freq": int(p.get("iql_policy_freq", 1)),
+        "rvs_max_samples": int(p.get("rvs_max_samples", iql_max_samples)),
+        "rvs_hidden_dim": int(p.get("rvs_hidden_dim", iql_hidden_dim)),
+        "rvs_num_steps": int(p.get("rvs_num_steps", 25_000)),
+        "rvs_batch_size": int(p.get("rvs_batch_size", iql_batch_size)),
+        "mobile_max_samples": int(p.get("mobile_max_samples", iql_max_samples)),
+        "mobile_hidden_dim": int(p.get("mobile_hidden_dim", iql_hidden_dim)),
+        "mobile_num_steps": int(p.get("mobile_num_steps", 30_000)),
+        "mobile_batch_size": int(p.get("mobile_batch_size", iql_batch_size)),
+        "mobile_rollout_horizon": int(p.get("mobile_rollout_horizon", 5)),
+        "mobile_num_rollout_starts": int(p.get("mobile_num_rollout_starts", 4096)),
+        "mobile_penalty_coef": float(p.get("mobile_penalty_coef", 1.0)),
+    }
+
+
 def sanitize_json(obj: Any) -> Any:
     """Recursively convert NumPy scalars, arrays, and non-finite floats to strict JSON-safe values."""
     if isinstance(obj, bool):
@@ -153,27 +210,27 @@ def compute_stage_fingerprints(
     cal_frac = float(splits_cfg.get("cal_frac", 0.15))
     has_anchor = bool(cfg_seed.world_model.use_state_delta_anchor)
     cal_sources: tuple[str, ...] = ("value", "state_delta", "max", "rms") if has_anchor else ("value",)
-    p_cfg = priors_cfg or {}
-    wm_val_frac = float(p_cfg.get("wm_val_frac", _DEFAULT_WM_VAL_FRAC))
-    nom_top_q = float(p_cfg.get("nom_bc_top_quantile", _DEFAULT_NOM_BC_TOP_QUANTILE))
-    nom_max_samples = int(p_cfg.get("nom_bc_max_samples", _DEFAULT_NOM_BC_MAX_SAMPLES))
-    nom_hidden_dim = int(p_cfg.get("nom_bc_hidden_dim", _DEFAULT_NOM_BC_HIDDEN_DIM))
-    nom_epochs = int(p_cfg.get("nom_bc_epochs", _DEFAULT_NOM_BC_EPOCHS))
-    nom_batch_size = int(p_cfg.get("nom_bc_batch_size", _DEFAULT_NOM_BC_BATCH_SIZE))
-    prior_max_samples = int(p_cfg.get("prior_bc_max_samples", _DEFAULT_PRIOR_BC_MAX_SAMPLES))
-    prior_hidden_dim = int(p_cfg.get("prior_bc_hidden_dim", _DEFAULT_PRIOR_BC_HIDDEN_DIM))
-    prior_epochs = int(p_cfg.get("prior_bc_epochs", _DEFAULT_PRIOR_BC_EPOCHS))
-    prior_batch_size = int(p_cfg.get("prior_bc_batch_size", _DEFAULT_PRIOR_BC_BATCH_SIZE))
-    prior_return_beta = float(p_cfg.get("prior_return_weighted_beta", 0.0))
-    cond_decouple_cov = float(p_cfg.get("conditional_decouple_coverage", 1.0))
-    prior_use_raw = bool(p_cfg.get("prior_use_raw_state", False))
-    qd_start_states_count = int(p_cfg.get("qd_start_states_count", _DEFAULT_QD_START_STATES_COUNT))
-    qd_use_mid_states = bool(p_cfg.get("use_mid_states", False))
-    qd_mid_states_count = int(p_cfg.get("qd_mid_states_count", qd_start_states_count))
-    horizon_matched_desc_ranges = bool(p_cfg.get("horizon_matched_desc_ranges", False))
-    policy_hidden_dim = int(p_cfg.get("policy_hidden_dim", _DEFAULT_POLICY_HIDDEN_DIM))
-    policy_action_scale = float(p_cfg.get("policy_action_scale", _DEFAULT_POLICY_ACTION_SCALE))
-    distill_max_states = int(p_cfg.get("distill_max_states", _DEFAULT_DISTILL_MAX_STATES))
+    p_res = resolve_training_priors(priors_cfg)
+    wm_val_frac = float(p_res["wm_val_frac"])
+    nom_top_q = float(p_res["nom_bc_top_quantile"])
+    nom_max_samples = int(p_res["nom_bc_max_samples"])
+    nom_hidden_dim = int(p_res["nom_bc_hidden_dim"])
+    nom_epochs = int(p_res["nom_bc_epochs"])
+    nom_batch_size = int(p_res["nom_bc_batch_size"])
+    prior_max_samples = int(p_res["prior_bc_max_samples"])
+    prior_hidden_dim = int(p_res["prior_bc_hidden_dim"])
+    prior_epochs = int(p_res["prior_bc_epochs"])
+    prior_batch_size = int(p_res["prior_bc_batch_size"])
+    prior_return_beta = float(p_res["prior_return_weighted_beta"])
+    cond_decouple_cov = float(p_res["conditional_decouple_coverage"])
+    prior_use_raw = bool(p_res["prior_use_raw_state"])
+    qd_start_states_count = int(p_res["qd_start_states_count"])
+    qd_use_mid_states = bool(p_res["use_mid_states"])
+    qd_mid_states_count = int(p_res["qd_mid_states_count"])
+    horizon_matched_desc_ranges = bool(p_res["horizon_matched_desc_ranges"])
+    policy_hidden_dim = int(p_res["policy_hidden_dim"])
+    policy_action_scale = float(p_res["policy_action_scale"])
+    distill_max_states = int(p_res["distill_max_states"])
 
     fp_data = stage_fingerprint(
         {
@@ -218,6 +275,11 @@ def compute_stage_fingerprints(
             "val_fitted_preprocessing": True,
             "mc_targets_for_horizon": True,
             "desc_calibration": descriptor_fn is not None and has_anchor,
+            **(
+                {"desc_mid_slices": True}
+                if (descriptor_fn is not None and has_anchor)
+                else {}
+            ),
         }
     )
     fp_priors = stage_fingerprint(
@@ -275,17 +337,18 @@ def compute_stage_fingerprints(
         else:
             fitted_ranges = compute_train_desc_ranges(wm_train_eps)
         qd_cfg_eff = replace(qd_cfg_eff, desc_ranges=fitted_ranges)
-    nom_policy_type = str(p_cfg.get("nominal_policy_type", "bc")).strip().lower()
-    iql_max_samples = int(p_cfg.get("iql_max_samples", nom_max_samples))
-    iql_hidden_dim = int(p_cfg.get("iql_hidden_dim", nom_hidden_dim))
-    iql_num_steps = int(p_cfg.get("iql_num_steps", 40_000))
-    iql_batch_size = int(p_cfg.get("iql_batch_size", 256))
-    iql_lr = float(p_cfg.get("iql_lr", 3e-4))
-    iql_actor_lr = float(p_cfg.get("iql_actor_lr", 5e-4))
-    iql_expectile = float(p_cfg.get("iql_expectile", 0.7))
-    iql_actor_mode = str(p_cfg.get("iql_actor_mode", "ddpg_bc"))
-    iql_q_alpha = float(p_cfg.get("iql_q_alpha", 0.5))
-    iql_beta = float(p_cfg.get("iql_beta", 3.0))
+    nom_policy_type = str(p_res["nominal_policy_type"])
+    iql_max_samples = int(p_res["iql_max_samples"])
+    iql_hidden_dim = int(p_res["iql_hidden_dim"])
+    iql_num_steps = int(p_res["iql_num_steps"])
+    iql_batch_size = int(p_res["iql_batch_size"])
+    iql_lr = float(p_res["iql_lr"])
+    iql_actor_lr = float(p_res["iql_actor_lr"])
+    iql_expectile = float(p_res["iql_expectile"])
+    iql_actor_mode = str(p_res["iql_actor_mode"])
+    iql_q_alpha = float(p_res["iql_q_alpha"])
+    iql_beta = float(p_res["iql_beta"])
+    iql_policy_freq = int(p_res["iql_policy_freq"])
     fp_iql = stage_fingerprint(
         {
             "stage": "iql",
@@ -303,6 +366,7 @@ def compute_stage_fingerprints(
             "actor_mode": iql_actor_mode,
             "q_alpha": iql_q_alpha,
             "beta": iql_beta,
+            **({"policy_freq": iql_policy_freq} if iql_policy_freq != 1 else {}),
             "train_seed": seed,
         }
     )
@@ -310,13 +374,13 @@ def compute_stage_fingerprints(
         {
             "stage": "rvs",
             "upstream": fp_wm,
-            "max_samples": int(p_cfg.get("rvs_max_samples", iql_max_samples)),
+            "max_samples": int(p_res["rvs_max_samples"]),
             "sample_seed": seed + 61,
             "horizon": h,
             "ignore_timeouts": True,
-            "hidden_dim": int(p_cfg.get("rvs_hidden_dim", iql_hidden_dim)),
-            "num_steps": int(p_cfg.get("rvs_num_steps", 25_000)),
-            "batch_size": int(p_cfg.get("rvs_batch_size", iql_batch_size)),
+            "hidden_dim": int(p_res["rvs_hidden_dim"]),
+            "num_steps": int(p_res["rvs_num_steps"]),
+            "batch_size": int(p_res["rvs_batch_size"]),
             "gamma": gamma,
             "expectile": iql_expectile,
             "beta": iql_beta,
@@ -328,20 +392,21 @@ def compute_stage_fingerprints(
             "stage": "mobile_mopo",
             "upstream": fp_wm,
             "upstream_base": fp_iql if nom_policy_type == "iql" else fp_priors,
-            "max_samples": int(p_cfg.get("mobile_max_samples", iql_max_samples)),
+            "max_samples": int(p_res["mobile_max_samples"]),
             "sample_seed": seed + 71,
             "ignore_timeouts": True,
-            "hidden_dim": int(p_cfg.get("mobile_hidden_dim", iql_hidden_dim)),
-            "num_steps": int(p_cfg.get("mobile_num_steps", 30_000)),
-            "batch_size": int(p_cfg.get("mobile_batch_size", iql_batch_size)),
-            "rollout_horizon": int(p_cfg.get("mobile_rollout_horizon", 5)),
-            "num_rollout_starts": int(p_cfg.get("mobile_num_rollout_starts", 4096)),
-            "penalty_coef": float(p_cfg.get("mobile_penalty_coef", 1.0)),
+            "hidden_dim": int(p_res["mobile_hidden_dim"]),
+            "num_steps": int(p_res["mobile_num_steps"]),
+            "batch_size": int(p_res["mobile_batch_size"]),
+            "rollout_horizon": int(p_res["mobile_rollout_horizon"]),
+            "num_rollout_starts": int(p_res["mobile_num_rollout_starts"]),
+            "penalty_coef": float(p_res["mobile_penalty_coef"]),
+            "exact_mixed_pool": True,
             "gamma": gamma,
             "train_seed": seed,
         }
     )
-    mid_states_fp = {"count": qd_mid_states_count, "seed": seed + 9} if qd_use_mid_states else None
+    mid_states_fp = {"count": qd_mid_states_count, "seed": seed + 9, "mid_desc_v2": True} if qd_use_mid_states else None
     nom_extra_fp = {"nominal_policy_type": nom_policy_type, "upstream_iql": fp_iql} if nom_policy_type == "iql" else {}
     fp_archive = stage_fingerprint(
         {

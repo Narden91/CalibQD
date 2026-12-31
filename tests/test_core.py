@@ -3383,6 +3383,79 @@ def test_stage1_descriptors_and_pac_desc_calibration() -> None:
     assert np.all(tbl_h_pac.scales >= tbl_h_split.scales)
     assert np.any(tbl_h_pac.scales > tbl_h_split.scales)
 
+    # 4. Finding 1: evaluate_candidates_in_world_model & compute_bc_descriptor return steady-state mid_states descriptors.
+    from calibqd.datasets import sample_uniform_transitions_with_descriptors
+    from calibqd.qd import (
+        PolicySpec,
+        compute_bc_descriptor,
+        compute_elite_descriptor_uncertainty,
+        evaluate_candidates_in_world_model,
+    )
+
+    wm_mid = ValueEnsemble(
+        state_dim=17, action_dim=6, desc_dim=2,
+        config=WorldModelConfig(latent_dim=8, hidden_dim=16, ensemble_size=2, horizon=4, online_window=2),
+    ).eval()
+    # Zero out state_delta_anchor so velocity stays fixed at initial state's velocity.
+    with torch.no_grad():
+        assert wm_mid.state_delta_anchor is not None
+        for p in wm_mid.state_delta_anchor.parameters():
+            p.zero_()
+    spec_mid = PolicySpec(latent_dim=8, hidden_dim=4, action_dim=6)
+    s_slow_t = torch.zeros((4, 17), dtype=torch.float32)
+    s_fast_t = torch.zeros((4, 17), dtype=torch.float32)
+    s_fast_t[:, 8] = 8.0
+    _, b_mid_eval, _, _ = evaluate_candidates_in_world_model(
+        wm_mid, cals_pac["rms"], np.zeros((2, spec_mid.param_dim)), s_slow_t, spec_mid, 6,
+        get_tensor_descriptor_fn("walker2d"), uncertainty_source="rms", mid_states=s_fast_t,
+    )
+    assert float(b_mid_eval[0, 0]) > 0.70, f"Expected mid_states velocity descriptor (>0.70); got {b_mid_eval[0, 0]}"
+    c_bc_mid = compute_bc_descriptor(
+        wm_mid, cals_pac["rms"], s_slow_t, spec_mid, get_tensor_descriptor_fn("walker2d"),
+        horizon=6, uncertainty_source="rms", mid_states=s_fast_t,
+    )
+    assert float(c_bc_mid[0]) > 0.70
+
+    # 5. Finding 3: per-head closed-loop rollout produces positive epistemic margin on action-only dim 1.
+    wm_div = ValueEnsemble(
+        state_dim=17, action_dim=6, desc_dim=2,
+        config=WorldModelConfig(latent_dim=8, hidden_dim=16, ensemble_size=2, horizon=4, online_window=2),
+    ).eval()
+    with torch.no_grad():
+        assert wm_div.state_delta_anchor is not None
+        for p in wm_div.state_delta_anchor.parameters():
+            p.zero_()
+        wm_div.state_delta_anchor.heads.out_layer.bias[0].fill_(+2.0)
+        wm_div.state_delta_anchor.heads.out_layer.bias[1].fill_(-2.0)
+    class _AsymStatePolicy(torch.nn.Module):
+        uses_raw_state = True
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.dummy = torch.nn.Parameter(torch.zeros(1))
+
+        def forward(self, z: torch.Tensor, state: torch.Tensor | None = None) -> torch.Tensor:
+            ref = state if state is not None else z
+            return torch.clamp(ref[:, 0:1], min=0.0, max=1.0).expand(ref.shape[0], 6)
+
+    bp_lin = _AsymStatePolicy().eval()
+    _, u_div = compute_elite_descriptor_uncertainty(
+        wm_div, cals_pac["rms"], np.zeros((1, spec_mid.param_dim)), s_slow_t, spec_mid, 6,
+        get_tensor_descriptor_fn("walker2d"), uncertainty_source="rms", base_policy=bp_lin,
+    )
+    assert float(u_div[0, 1]) > 1e-3, f"Expected positive closed-loop epistemic margin on action-only dim 1; got {u_div[0, 1]}"
+
+    # 6. S5: vectorized sample_uniform_transitions_with_descriptors matches exact per-sample descriptor_fn.
+    _, _, _, _, _, desc_u = sample_uniform_transitions_with_descriptors(
+        eps[:6], max_samples=32, rng=np.random.default_rng(7), horizon=4, descriptor_fn=locomotion_descriptor
+    )
+    # Re-run using a plain lambda wrapper (forces fallback loop) with identical RNG seed and compare bit-for-bit.
+    _, _, _, _, _, desc_ref = sample_uniform_transitions_with_descriptors(
+        eps[:6], max_samples=32, rng=np.random.default_rng(7), horizon=4,
+        descriptor_fn=lambda st, ac: locomotion_descriptor(st, ac),
+    )
+    assert np.allclose(desc_u, desc_ref, atol=1e-5)
+
 
 def test_stage1_oos_adapter_and_conformal_tier2_tier3() -> None:
     """Verify OOS-MSE adapter check, constrained MPPI, QD desc bounds, and conformal Tier-2/3."""
@@ -3528,6 +3601,68 @@ def test_stage1_oos_adapter_and_conformal_tier2_tier3() -> None:
     _, info_s2 = ag_cal.act(s0)
     assert info_s2.mode == "system2_ra_mppi"
 
+    # 5. Finding 2: sudden-onset guard, zero-feasible s2_replan_stride reuse, and fast_surprise feasible_mask.
+    cfg_stride2 = AgentConfig(
+        online_window=2, mppi_horizon=4, mppi_samples=8, mppi_iterations=1,
+        s2_replan_stride=2, mppi_constraint_penalty=500.0,
+        tier2_defer_mppi_on_reject=False, use_conformal_desc_filter=True,
+    )
+    ag_onset = DualProcessAgent(
+        actor, wm, cal, descs, config=cfg_stride2, uncertainty_source="rms",
+        archive_desc_uncertainty=u_descs, tensor_descriptor_fn=desc_fn_t,
+    )
+    ag_onset.reset_episode()
+    s_fast_obs = torch.zeros(state_dim)
+    s_fast_obs[8] = 10.0  # far above c_max=0.50 during pre-onset steps
+    a_hi = torch.full((action_dim,), 0.85)
+    # Run w=2 unconstrained steps so window holds high-speed pre-onset transitions.
+    ag_onset.act(s_fast_obs)
+    ag_onset.observe_transition(s_fast_obs, a_hi, 1.0, s_fast_obs)
+    ag_onset.act(s_fast_obs)
+    ag_onset.observe_transition(s_fast_obs, a_hi, 1.0, s_fast_obs)
+    # Activate constraint on niche 2 (feasible: 0.40+0.05=0.45 <= 0.50); pre-onset window must NOT blacklist niche 2.
+    ag_onset._active_niche = 2
+    ag_onset.set_constraint(torch.tensor([0.50, 0.50]))
+    ag_onset.act(s0)
+    assert 2 not in ag_onset._ep_infeasible_niches, "Pre-onset transitions falsely blacklisted active feasible niche"
+
+    # Zero-feasible fallback must pop _s2_queue on stride-2 steps rather than replanning every step.
+    ag_onset.reset_episode()
+    ag_onset.set_constraint(torch.tensor([0.10, 0.10]))
+    s2_calls = 0
+    orig_s2 = ag_onset._run_s2_plan
+
+    def _spy_s2(*args: object, **kwargs: object) -> tuple[torch.Tensor, bool]:
+        nonlocal s2_calls
+        s2_calls += 1
+        return orig_s2(*args, **kwargs)  # type: ignore[arg-type]
+
+    ag_onset._run_s2_plan = _spy_s2  # type: ignore[method-assign]
+    _, info_z1 = ag_onset.act(s0)
+    _, info_z2 = ag_onset.act(s0)
+    assert info_z1.mode == "system2_ra_mppi"
+    assert info_z2.mode == "system2_ra_mppi"
+    assert s2_calls == 1, f"Expected 1 MPPI plan across 2 steps with s2_replan_stride=2; got {s2_calls}"
+
+    # fast_surprise under active constraint must NOT switch to an infeasible niche (niche 1).
+    ag_fs = DualProcessAgent(
+        actor, wm, cal, descs, config=cfg_stride2, uncertainty_source="rms",
+        archive_desc_uncertainty=u_descs, tensor_descriptor_fn=desc_fn_t,
+    )
+    ag_fs.reset_episode()
+    ag_fs._active_niche = 2
+    ag_fs._switched_from_nominal = False
+    ag_fs.set_constraint(torch.tensor([0.50, 0.50]))  # only niche 2 is feasible (0 & 1 infeasible)
+    ag_fs._evaluate_niches = lambda _s: (np.array([1.0, 20.0, 5.0]), np.array([0.1, 0.1, 0.1]))  # type: ignore[method-assign]
+    ag_fs.shift_detector.is_fast_surprise = lambda _step, _on_nom: True  # type: ignore[method-assign]
+    # Add w=2 transitions (so len(_window) >= w, fast_surprise fires without window boundary).
+    ag_fs.observe_transition(s0, torch.zeros(action_dim), 0.0, s0)
+    ag_fs.observe_transition(s0, torch.zeros(action_dim), 0.0, s0)
+    ag_fs._steps_since_check = 0
+    ag_fs._compute_td_residual_details = lambda _s: None  # type: ignore[method-assign]
+    _, info_fs = ag_fs.act(s0)
+    assert info_fs.active_niche != 1, "fast_surprise switched to conformal-infeasible niche 1"
+
 
 def test_stage1_suite_a_constraints_and_baselines() -> None:
     """Verify Suite A physical constraints, violation/FWR metrics, Action-Projected IQL, RvS, and MOBILE/MOPO."""
@@ -3644,6 +3779,23 @@ def test_stage1_suite_a_constraints_and_baselines() -> None:
     d_ant_proj = ant_descriptor(np.zeros((2, 27), dtype=np.float32), a_ant_proj.unsqueeze(0).numpy())
     assert float(d_ant_proj[0]) <= 0.40 + 1e-4
 
+    # Finding 6: simultaneous Ant front+left caps must satisfy BOTH dims after projection.
+    with torch.no_grad():
+        bp_ant.state_net[-1].bias.copy_(torch.tensor([2.5, 2.5, 3.0, 3.0, 2.5, 2.5, 0.2, 0.2]))  # type: ignore[index, union-attr]
+    ap_ant.reset_episode()
+    ap_ant.set_constraint(np.array([0.42, 0.42], dtype=np.float64))
+    a_ant_both, _ = ap_ant.act(torch.zeros(27))
+    d_ant_both = ant_descriptor(np.zeros((2, 27), dtype=np.float32), a_ant_both.unsqueeze(0).numpy())
+    assert float(d_ant_both[0]) <= 0.42 + 1e-3
+    assert float(d_ant_both[1]) <= 0.42 + 1e-3
+
+    # Finding 4: train_mobile_mopo_policy enforces real_ratio=0.5 per minibatch even when n_syn << n_real.
+    from calibqd.checkpoints import resolve_training_priors
+
+    priors_res = resolve_training_priors({"iql_hidden_dim": 192, "nom_bc_hidden_dim": 128})
+    assert priors_res["rvs_hidden_dim"] == 192
+    assert priors_res["mobile_hidden_dim"] == 192
+
     # 4. RvS (Behavior-Conditioned IQL) + MOBILE/MOPO train strictly offline on shared world model.
     n_tr = 200
     s_tr = rng.normal(0.0, 0.3, size=(n_tr, 17)).astype(np.float32)
@@ -3678,6 +3830,29 @@ def test_stage1_suite_a_constraints_and_baselines() -> None:
     assert mopo_pol.uses_raw_state is True
     assert not mopo_pol.training
     assert len(mopo_hist["actor_loss"]) >= 1
+
+    # Verify real_ratio=0.5 is respected via mixed-pool batch sampling even when n_syn << n_real.
+    from calibqd import policy as _pol_mod
+
+    captured_mix: dict[str, object] = {}
+    orig_train_iql = _pol_mod.train_iql_policy
+
+    def _spy_iql(*args: object, **kwargs: object) -> object:
+        captured_mix["second_pool_start"] = kwargs.get("second_pool_start")
+        captured_mix["first_pool_ratio"] = kwargs.get("first_pool_ratio")
+        return orig_train_iql(*args, **kwargs)  # type: ignore[arg-type]
+
+    _pol_mod.train_iql_policy = _spy_iql  # type: ignore[assignment]
+    try:
+        train_mobile_mopo_policy(
+            wm_loco, s_tr, a_tr, r_tr, ns_tr, done_tr,
+            base_policy=bp_loco, hidden_dim=16, num_steps=10, batch_size=32,
+            rollout_horizon=2, num_rollout_starts=8, real_ratio=0.5, seed=9,
+        )
+    finally:
+        _pol_mod.train_iql_policy = orig_train_iql  # type: ignore[assignment]
+    assert captured_mix["second_pool_start"] == n_tr
+    assert captured_mix["first_pool_ratio"] == pytest.approx(0.5)
 
     # 5. AlwaysOnMPCBaseline supports active Suite A constraints cleanly.
     ao_c = AlwaysOnMPCBaseline(

@@ -17,8 +17,8 @@ _MAX_EVAL_GRAPH_CACHE_ENTRIES = 24
 
 
 def apply_torch_thread_env() -> None:
-    """Honor TORCH_NUM_THREADS and TORCH_NUM_INTEROP_THREADS when exported by shell launchers."""
-    raw_intra = os.environ.get("TORCH_NUM_THREADS")
+    """Honor TORCH_NUM_THREADS (or OMP_NUM_THREADS) and TORCH_NUM_INTEROP_THREADS."""
+    raw_intra = os.environ.get("TORCH_NUM_THREADS") or os.environ.get("OMP_NUM_THREADS")
     if raw_intra:
         n_intra = int(raw_intra)
         if n_intra >= 1:
@@ -29,6 +29,9 @@ def apply_torch_thread_env() -> None:
         if n_interop >= 1:
             with contextlib.suppress(RuntimeError):
                 torch.set_num_interop_threads(n_interop)
+    elif raw_intra:
+        with contextlib.suppress(RuntimeError):
+            torch.set_num_interop_threads(1)
 
 
 def _world_model_device_dtype(world_model: ValueEnsemble) -> tuple[torch.device, torch.dtype]:

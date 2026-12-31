@@ -180,6 +180,7 @@ class DualProcessAgent:
         self._active_constraint_np: NDArray[np.float64] | None = None
         self._active_constraint_t: Tensor | None = None
         self._ep_infeasible_niches: set[int] = set()
+        self._constraint_set_step: int = 0
 
         self._allow_niche_switch = bool(self.config.allow_niche_switch)
         self._allow_system2 = True
@@ -325,6 +326,8 @@ class DualProcessAgent:
     def set_constraint(self, constraint_upper: ArrayLike | Tensor | None) -> None:
         """Set or clear active per-dimension descriptor upper caps c_max (inf = unconstrained)."""
         self._ep_infeasible_niches.clear()
+        self._s2_queue.clear()
+        self._constraint_set_step = self._step
         if constraint_upper is None:
             self._active_constraint_np = None
             self._active_constraint_t = None
@@ -404,6 +407,7 @@ class DualProcessAgent:
         self._active_constraint_np = None
         self._active_constraint_t = None
         self._ep_infeasible_niches.clear()
+        self._constraint_set_step = 0
 
     def observe_transition(self, state: Tensor, action: Tensor, reward: float, next_state: Tensor) -> None:
         """Record one executed real transition into the TD window and residual adapter buffer."""
@@ -1434,10 +1438,11 @@ class DualProcessAgent:
         device, dtype = wm_device, wm_dtype
         w = self.config.online_window
 
-        # Suite A: immediate conformal descriptor feasibility check (+ online violation guard) under active c_max.
+        # Suite A: immediate conformal descriptor feasibility check (+ post-onset online violation guard).
         if (
             self._active_constraint_np is not None
             and self._steps_since_check >= w
+            and (self._step - self._constraint_set_step) >= w
             and self._check_online_constraint_violation(s)
         ):
             self._ep_infeasible_niches.add(self._active_niche)
@@ -1455,6 +1460,12 @@ class DualProcessAgent:
                 )
             if self._allow_system2:
                 self._in_alert = True
+                if self._s2_queue:
+                    action = self._pop_s2_queue(device, dtype)
+                    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                    return action, StepInfo(
+                        "system2_ra_mppi", self._active_niche, None, None, None, self._last_s2_adapted, elapsed_ms
+                    )
                 action, adapted = self._run_s2_plan(s, self._active_niche, device, dtype)
                 elapsed_ms = (time.perf_counter() - t0) * 1000.0
                 return action, StepInfo("system2_ra_mppi", self._active_niche, None, None, None, adapted, elapsed_ms)
@@ -1480,14 +1491,14 @@ class DualProcessAgent:
                 self._allow_niche_switch
                 and not self._switched_from_nominal
                 and self.archive_descriptors.shape[0] > 1
+                and (feasible_mask is None or bool(np.any(feasible_mask)))
             ):
                 tau_oos = self.config.tau_oos_multiplier * self.calibrator.u_max(w)
+                sel_fs_kw: dict[str, Any] = {"tau_oos": tau_oos, "exclude_niche": self._active_niche}
+                if feasible_mask is not None:
+                    sel_fs_kw["feasible_mask"] = feasible_mask
                 best_alt_idx, min_u_cal, best_alt_ucb, current_ucb, best_u_cal, current_u_cal = (
-                    self._unpack_ucb_selection(
-                        self._select_niche_ucb_with_scores(
-                            s, tau_oos=tau_oos, exclude_niche=self._active_niche
-                        )
-                    )
+                    self._unpack_ucb_selection(self._select_niche_ucb_with_scores(s, **sel_fs_kw))
                 )
                 if not self._allow_system2 or self.tier2_selector.should_switch(
                     best_alt_idx=best_alt_idx,

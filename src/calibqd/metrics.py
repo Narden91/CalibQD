@@ -349,12 +349,34 @@ def fit_calibrators(
         raw_desc_spreads: FloatArray | None = None
         pre_desc_floors: FloatArray | None = None
         if horizon == h and tensor_descriptor_fn is not None and world_model.state_delta_anchor is not None:
-            pred_descs, raw_desc_spreads, target_descs = _compute_open_loop_descriptor_stats(
-                world_model, slices, tensor_descriptor_fn
+            # Sample one independent mid-episode H-step slice per calibration episode so steady-state
+            # descriptors (e.g. locomotion velocity) match operational Suite-A rollouts without t=0 bias.
+            desc_cal_rng = np.random.default_rng(int(rng.integers(0, 2**31 - 1)))
+            desc_cal_slices = sample_calibration_slices(
+                cal_episodes,
+                horizon=horizon,
+                rng=desc_cal_rng,
+                device=device,
+                descriptor_fn=descriptor_fn,
+                start_at_zero=False,
+                gamma=cfg.world_model.gamma,
             )
-            if val_slices_by_h is not None:
+            pred_descs, raw_desc_spreads, target_descs = _compute_open_loop_descriptor_stats(
+                world_model, desc_cal_slices, tensor_descriptor_fn
+            )
+            if val_episodes is not None:
+                desc_val_rng = np.random.default_rng(int(rng.integers(0, 2**31 - 1)))
+                desc_val_slices = sample_calibration_slices(
+                    val_episodes,
+                    horizon=horizon,
+                    rng=desc_val_rng,
+                    device=device,
+                    descriptor_fn=descriptor_fn,
+                    start_at_zero=False,
+                    gamma=cfg.world_model.gamma,
+                )
                 _, v_desc_sp, _ = _compute_open_loop_descriptor_stats(
-                    world_model, val_slices_by_h[horizon], tensor_descriptor_fn
+                    world_model, desc_val_slices, tensor_descriptor_fn
                 )
                 pre_desc_floors = np.maximum(
                     np.quantile(v_desc_sp, cfg.conformal.floor_quantile, axis=0).astype(np.float64),

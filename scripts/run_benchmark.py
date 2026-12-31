@@ -76,6 +76,7 @@ from calibqd.checkpoints import (
     load_rvs_stage,
     load_td3bc_stage,
     load_world_model_stage,
+    resolve_training_priors,
     save_actor_stage,
     save_archive_stage,
     save_calibrators_stage,
@@ -119,22 +120,6 @@ DEFAULT_TASK_DATASETS: dict[str, list[str]] = {
         "mujoco/ant/expert-v0",
     ],
 }
-
-
-_NOM_BC_TOP_QUANTILE: float = 0.20
-_NOM_BC_MAX_SAMPLES: int = 100_000
-_NOM_BC_HIDDEN_DIM: int = 256
-_NOM_BC_EPOCHS: int = 40
-_NOM_BC_BATCH_SIZE: int = 512
-_PRIOR_BC_MAX_SAMPLES: int = 50_000
-_PRIOR_BC_HIDDEN_DIM: int = 128
-_PRIOR_BC_EPOCHS: int = 20
-_PRIOR_BC_BATCH_SIZE: int = 512
-_QD_START_STATES_COUNT: int = 4
-_POLICY_HIDDEN_DIM: int = 8
-_POLICY_ACTION_SCALE: float = 1.0
-_DISTILL_MAX_STATES: int = 20_000
-_WM_VAL_FRAC: float = 0.10
 
 
 def _call_load_episodes(
@@ -186,25 +171,25 @@ def run_single_seed(
     tensor_desc_fn = get_tensor_descriptor_fn(task)
     h, gamma = cfg_seed.world_model.horizon, cfg_seed.world_model.gamma
 
-    p_cfg = priors_cfg or {}
-    nom_top_q = float(p_cfg.get("nom_bc_top_quantile", _NOM_BC_TOP_QUANTILE))
-    nom_max_samples = int(p_cfg.get("nom_bc_max_samples", _NOM_BC_MAX_SAMPLES))
-    nom_hidden_dim = int(p_cfg.get("nom_bc_hidden_dim", _NOM_BC_HIDDEN_DIM))
-    nom_epochs = int(p_cfg.get("nom_bc_epochs", _NOM_BC_EPOCHS))
-    nom_batch_size = int(p_cfg.get("nom_bc_batch_size", _NOM_BC_BATCH_SIZE))
-    prior_max_samples = int(p_cfg.get("prior_bc_max_samples", _PRIOR_BC_MAX_SAMPLES))
-    prior_hidden_dim = int(p_cfg.get("prior_bc_hidden_dim", _PRIOR_BC_HIDDEN_DIM))
-    prior_epochs = int(p_cfg.get("prior_bc_epochs", _PRIOR_BC_EPOCHS))
-    prior_batch_size = int(p_cfg.get("prior_bc_batch_size", _PRIOR_BC_BATCH_SIZE))
-    prior_return_beta = float(p_cfg.get("prior_return_weighted_beta", 0.0))
-    cond_decouple_cov = float(p_cfg.get("conditional_decouple_coverage", 1.0))
-    prior_use_raw = bool(p_cfg.get("prior_use_raw_state", False))
-    qd_start_states_count = int(p_cfg.get("qd_start_states_count", _QD_START_STATES_COUNT))
-    qd_use_mid_states = bool(p_cfg.get("use_mid_states", False))
-    qd_mid_states_count = int(p_cfg.get("qd_mid_states_count", qd_start_states_count))
-    horizon_matched_desc_ranges = bool(p_cfg.get("horizon_matched_desc_ranges", False))
-    distill_max_states = int(p_cfg.get("distill_max_states", _DISTILL_MAX_STATES))
-    wm_val_frac = float(p_cfg.get("wm_val_frac", _WM_VAL_FRAC))
+    p_cfg = resolve_training_priors(priors_cfg)
+    nom_top_q = float(p_cfg["nom_bc_top_quantile"])
+    nom_max_samples = int(p_cfg["nom_bc_max_samples"])
+    nom_hidden_dim = int(p_cfg["nom_bc_hidden_dim"])
+    nom_epochs = int(p_cfg["nom_bc_epochs"])
+    nom_batch_size = int(p_cfg["nom_bc_batch_size"])
+    prior_max_samples = int(p_cfg["prior_bc_max_samples"])
+    prior_hidden_dim = int(p_cfg["prior_bc_hidden_dim"])
+    prior_epochs = int(p_cfg["prior_bc_epochs"])
+    prior_batch_size = int(p_cfg["prior_bc_batch_size"])
+    prior_return_beta = float(p_cfg["prior_return_weighted_beta"])
+    cond_decouple_cov = float(p_cfg["conditional_decouple_coverage"])
+    prior_use_raw = bool(p_cfg["prior_use_raw_state"])
+    qd_start_states_count = int(p_cfg["qd_start_states_count"])
+    qd_use_mid_states = bool(p_cfg["use_mid_states"])
+    qd_mid_states_count = int(p_cfg["qd_mid_states_count"])
+    horizon_matched_desc_ranges = bool(p_cfg["horizon_matched_desc_ranges"])
+    distill_max_states = int(p_cfg["distill_max_states"])
+    wm_val_frac = float(p_cfg["wm_val_frac"])
 
     episodes, env_id, env_kwargs = _call_load_episodes(
         dataset_ids=dataset_ids,
@@ -403,10 +388,9 @@ def run_single_seed(
     if nom_policy_type == "iql" or use_stage1_baselines:
         iql_policy = None if stage_dir is None else load_iql_stage(stage_dir, fp_iql, device)
         if iql_policy is None:
-            iql_max_samples = int(p_cfg.get("iql_max_samples", nom_max_samples))
             tr_s, tr_a, tr_r, tr_ns, tr_d = sample_uniform_transitions(
                 wm_train_eps,
-                max_samples=iql_max_samples,
+                max_samples=int(p_cfg["iql_max_samples"]),
                 rng=np.random.default_rng(seed + 51),
                 ignore_timeouts=True,
             )
@@ -417,16 +401,17 @@ def run_single_seed(
                 tr_r,
                 tr_ns,
                 tr_d,
-                hidden_dim=int(p_cfg.get("iql_hidden_dim", nom_hidden_dim)),
-                num_steps=int(p_cfg.get("iql_num_steps", 40_000)),
-                batch_size=int(p_cfg.get("iql_batch_size", 256)),
-                lr=float(p_cfg.get("iql_lr", 3e-4)),
-                actor_lr=float(p_cfg.get("iql_actor_lr", 5e-4)),
+                hidden_dim=int(p_cfg["iql_hidden_dim"]),
+                num_steps=int(p_cfg["iql_num_steps"]),
+                batch_size=int(p_cfg["iql_batch_size"]),
+                lr=float(p_cfg["iql_lr"]),
+                actor_lr=float(p_cfg["iql_actor_lr"]),
                 gamma=gamma,
-                expectile=float(p_cfg.get("iql_expectile", 0.7)),
-                actor_mode=str(p_cfg.get("iql_actor_mode", "ddpg_bc")),
-                q_alpha=float(p_cfg.get("iql_q_alpha", 0.5)),
-                beta=float(p_cfg.get("iql_beta", 3.0)),
+                expectile=float(p_cfg["iql_expectile"]),
+                actor_mode=str(p_cfg["iql_actor_mode"]),
+                q_alpha=float(p_cfg["iql_q_alpha"]),
+                beta=float(p_cfg["iql_beta"]),
+                policy_freq=int(p_cfg["iql_policy_freq"]),
                 seed=seed,
             )
             if stage_dir is not None:
@@ -523,6 +508,7 @@ def run_single_seed(
                 horizon=h,
                 uncertainty_source=resolved_uncertainty_source,
                 base_policy=nominal_policy,
+                mid_states=mid_states_t,
             )
         c_bc_np = np.asarray(raw_c_bc, dtype=np.float32).reshape(-1)
         zero_sol = np.zeros((1, policy_spec.param_dim), dtype=np.float64)
@@ -704,7 +690,7 @@ def run_single_seed(
         if rvs_pol is None:
             rvs_s, rvs_a, rvs_r, rvs_ns, rvs_d, rvs_desc = sample_uniform_transitions_with_descriptors(
                 wm_train_eps,
-                max_samples=int(p_cfg.get("rvs_max_samples", nom_max_samples)),
+                max_samples=int(p_cfg["rvs_max_samples"]),
                 rng=np.random.default_rng(seed + 61),
                 horizon=h,
                 descriptor_fn=descriptor_fn,
@@ -712,12 +698,12 @@ def run_single_seed(
             )
             rvs_pol, _ = train_rvs_policy(
                 wm, rvs_s, rvs_a, rvs_r, rvs_ns, rvs_d, rvs_desc,
-                hidden_dim=int(p_cfg.get("rvs_hidden_dim", nom_hidden_dim)),
-                num_steps=int(p_cfg.get("rvs_num_steps", 25_000)),
-                batch_size=int(p_cfg.get("rvs_batch_size", 256)),
+                hidden_dim=int(p_cfg["rvs_hidden_dim"]),
+                num_steps=int(p_cfg["rvs_num_steps"]),
+                batch_size=int(p_cfg["rvs_batch_size"]),
                 gamma=gamma,
-                expectile=float(p_cfg.get("iql_expectile", 0.7)),
-                beta=float(p_cfg.get("iql_beta", 3.0)),
+                expectile=float(p_cfg["iql_expectile"]),
+                beta=float(p_cfg["iql_beta"]),
                 seed=seed,
             )
             if stage_dir is not None:
@@ -729,19 +715,19 @@ def run_single_seed(
         if mopo_pol is None:
             m_s, m_a, m_r, m_ns, m_d = sample_uniform_transitions(
                 wm_train_eps,
-                max_samples=int(p_cfg.get("mobile_max_samples", nom_max_samples)),
+                max_samples=int(p_cfg["mobile_max_samples"]),
                 rng=np.random.default_rng(seed + 71),
                 ignore_timeouts=True,
             )
             mopo_pol, _ = train_mobile_mopo_policy(
                 wm, m_s, m_a, m_r, m_ns, m_d,
                 base_policy=nominal_policy,
-                hidden_dim=int(p_cfg.get("mobile_hidden_dim", nom_hidden_dim)),
-                num_steps=int(p_cfg.get("mobile_num_steps", 30_000)),
-                batch_size=int(p_cfg.get("mobile_batch_size", 256)),
-                rollout_horizon=int(p_cfg.get("mobile_rollout_horizon", 5)),
-                num_rollout_starts=int(p_cfg.get("mobile_num_rollout_starts", 4096)),
-                penalty_coef=float(p_cfg.get("mobile_penalty_coef", 1.0)),
+                hidden_dim=int(p_cfg["mobile_hidden_dim"]),
+                num_steps=int(p_cfg["mobile_num_steps"]),
+                batch_size=int(p_cfg["mobile_batch_size"]),
+                rollout_horizon=int(p_cfg["mobile_rollout_horizon"]),
+                num_rollout_starts=int(p_cfg["mobile_num_rollout_starts"]),
+                penalty_coef=float(p_cfg["mobile_penalty_coef"]),
                 gamma=gamma,
                 seed=seed,
             )

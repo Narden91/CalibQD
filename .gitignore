@@ -67,6 +67,7 @@ logs/
 *.log
 MUJOCO_LOG.TXT
 lean/
+run_europa_stage1.md
 
 # LaTeX build artifacts (keep tracked main.bbl and main.pdf)
 manuscript/*.aux

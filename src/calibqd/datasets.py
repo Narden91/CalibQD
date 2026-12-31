@@ -935,6 +935,54 @@ def sample_uniform_transitions(
     return states[idx], actions[idx], rewards[idx], next_states[idx], dones[idx]
 
 
+def _window_mean_from_cumsum(prefix: NDArray[np.float64], starts: NDArray[np.intp], ends: NDArray[np.intp]) -> NDArray[np.float64]:
+    counts = np.maximum(ends - starts, 1).astype(np.float64)
+    return (prefix[ends] - prefix[starts]) / counts
+
+
+def _batch_episode_descriptors(
+    ep: Episode,
+    t_arr: NDArray[np.intp],
+    horizon: int,
+    descriptor_fn: DescriptorFn,
+) -> Float32Array | None:
+    """Vectorized O(T) prefix-sum H-step descriptors for built-in physical descriptor hooks."""
+    t_len = len(ep)
+    ends = np.minimum(t_arr + horizon, t_len)
+    if descriptor_fn is locomotion_descriptor and ep.states.shape[1] >= 2:
+        vel_idx = ep.states.shape[1] // 2
+        v_pre = np.concatenate(([0.0], np.cumsum(ep.states[:, vel_idx].astype(np.float64))))
+        a2_pre = np.concatenate(([0.0], np.cumsum(np.mean(ep.actions.astype(np.float64) ** 2, axis=1))))
+        mean_vel = _window_mean_from_cumsum(v_pre, t_arr, ends)
+        vel_norm = 0.5 * (
+            1.0 + np.tanh((np.arcsinh(mean_vel / _LOCO_VEL_SCALE) - _LOCO_VEL_CENTER) / _LOCO_VEL_WIDTH)
+        )
+        effort = np.sqrt(np.maximum(_window_mean_from_cumsum(a2_pre, t_arr, ends), 0.0) + 1e-12)
+        return np.clip(np.column_stack([vel_norm, effort]), 0.0, 1.0).astype(np.float32)
+    if descriptor_fn is pen_descriptor and ep.states.shape[1] >= 33:
+        spd = np.linalg.norm(ep.states[:, 27:33].astype(np.float64), axis=-1)
+        m_pre = np.concatenate(([0.0], np.cumsum(spd)))
+        a2_pre = np.concatenate(([0.0], np.cumsum(np.mean(ep.actions.astype(np.float64) ** 2, axis=1))))
+        motion = _window_mean_from_cumsum(m_pre, t_arr, ends)
+        motion_norm = 0.5 * (1.0 + np.tanh((np.log1p(np.maximum(motion, 0.0)) - _PEN_LOG_CENTER) / _PEN_LOG_WIDTH))
+        effort = np.sqrt(np.maximum(_window_mean_from_cumsum(a2_pre, t_arr, ends), 0.0) + 1e-12)
+        return np.clip(np.column_stack([motion_norm, effort]), 0.0, 1.0).astype(np.float32)
+    if descriptor_fn is ant_descriptor and ep.actions.shape[1] >= 8:
+        a2 = ep.actions.astype(np.float64) ** 2
+        f_pre = np.concatenate(([0.0], np.cumsum(np.mean(a2[:, 0:4], axis=1))))
+        b_pre = np.concatenate(([0.0], np.cumsum(np.mean(a2[:, 4:8], axis=1))))
+        l_pre = np.concatenate(([0.0], np.cumsum(np.mean(a2[:, 2:6], axis=1))))
+        r_pre = np.concatenate(([0.0], np.cumsum(np.mean(a2[:, (0, 1, 6, 7)], axis=1))))
+        front = np.sqrt(np.maximum(_window_mean_from_cumsum(f_pre, t_arr, ends), 0.0) + 1e-12)
+        back = np.sqrt(np.maximum(_window_mean_from_cumsum(b_pre, t_arr, ends), 0.0) + 1e-12)
+        left = np.sqrt(np.maximum(_window_mean_from_cumsum(l_pre, t_arr, ends), 0.0) + 1e-12)
+        right = np.sqrt(np.maximum(_window_mean_from_cumsum(r_pre, t_arr, ends), 0.0) + 1e-12)
+        fb = front / (front + back + 1e-6)
+        lr = left / (left + right + 1e-6)
+        return np.clip(np.column_stack([fb, lr]), 0.0, 1.0).astype(np.float32)
+    return None
+
+
 def sample_uniform_transitions_with_descriptors(
     episodes: Sequence[Episode],
     max_samples: int,
@@ -965,22 +1013,34 @@ def sample_uniform_transitions_with_descriptors(
     done_out = np.empty((take,), dtype=np.bool_)
     desc_out = np.empty((take, d_dim), dtype=np.float32)
 
-    for out_i, (g_idx, e_i) in enumerate(zip(flat_idx, ep_ids, strict=True)):
-        ep = episodes[int(e_i)]
-        t = int(g_idx - ep_starts[int(e_i)])
-        s_out[out_i] = ep.states[t]
-        a_out[out_i] = ep.actions[t]
-        r_out[out_i] = ep.rewards[t]
-        ns_out[out_i] = ep.next_states[t]
-        d_flag = bool(ep.dones[t])
-        if ignore_timeouts and d_flag and t == len(ep) - 1 and ep.truncated:
-            d_flag = False
-        done_out[out_i] = d_flag
-        if descriptor_fn is not None:
-            end_t = min(t + horizon, len(ep))
-            desc_out[out_i] = np.asarray(descriptor_fn(ep.states[t:end_t], ep.actions[t:end_t]), dtype=np.float32)
+    order = np.argsort(ep_ids, kind="stable")
+    sorted_ep_ids = ep_ids[order]
+    split_pts = np.flatnonzero(np.diff(sorted_ep_ids)) + 1
+    groups = np.split(order, split_pts) if order.size > 0 else []
+    for out_indices in groups:
+        e_i = int(ep_ids[out_indices[0]])
+        ep = episodes[e_i]
+        t_arr = (flat_idx[out_indices] - ep_starts[e_i]).astype(np.intp)
+        s_out[out_indices] = ep.states[t_arr]
+        a_out[out_indices] = ep.actions[t_arr]
+        r_out[out_indices] = ep.rewards[t_arr]
+        ns_out[out_indices] = ep.next_states[t_arr]
+        d_slice = ep.dones[t_arr].astype(np.bool_, copy=True)
+        if ignore_timeouts and ep.truncated:
+            d_slice[t_arr == (len(ep) - 1)] = False
+        done_out[out_indices] = d_slice
+        if descriptor_fn is None:
+            desc_out[out_indices] = ep.descriptor
         else:
-            desc_out[out_i] = ep.descriptor
+            vec_desc = _batch_episode_descriptors(ep, t_arr, horizon, descriptor_fn)
+            if vec_desc is not None:
+                desc_out[out_indices] = vec_desc
+            else:
+                for out_i, t in zip(out_indices, t_arr, strict=True):
+                    end_t = min(int(t) + horizon, len(ep))
+                    desc_out[out_i] = np.asarray(
+                        descriptor_fn(ep.states[int(t) : end_t], ep.actions[int(t) : end_t]), dtype=np.float32
+                    )
     return s_out, a_out, r_out, ns_out, done_out, desc_out
 
 

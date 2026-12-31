@@ -27,8 +27,10 @@ from calibqd.checkpoints import (
     load_actor_stage,
     load_archive_stage,
     load_calibrators_stage,
+    load_iql_stage,
     load_priors_stage,
     load_world_model_stage,
+    resolve_training_priors,
 )
 from calibqd.config import CalibQDConfig
 from calibqd.datasets import (
@@ -39,13 +41,16 @@ from calibqd.datasets import (
     load_minari_episodes,
     sample_calibration_slices,
     sample_initial_states,
+    sample_mixed_states,
     sample_uniform_state_actions,
     sample_uniform_states,
     split_episodes,
 )
 from calibqd.environments import (
+    BehaviorConstraint,
     DynamicsPerturbation,
     flatten_observation,
+    get_task_constraints,
     get_task_perturbations,
     make_perturbed_env,
 )
@@ -55,7 +60,7 @@ from calibqd.metrics import (
     fit_calibrators,
 )
 from calibqd.policy import LatentActor, distill_archive, train_base_bc_policy
-from calibqd.qd import PolicySpec, compute_bc_descriptor, evolve_repertoire
+from calibqd.qd import PolicySpec, compute_bc_descriptor, compute_elite_descriptor_uncertainty, evolve_repertoire
 from calibqd.world_model import ValueEnsemble, set_seed
 
 TASK_DATASETS: dict[str, list[str]] = {
@@ -118,8 +123,11 @@ def _measure_agent_latency(
     seed: int,
     device: torch.device,
     env_kwargs: dict[str, Any] | None = None,
+    constraint: BehaviorConstraint | None = None,
 ) -> dict[str, float]:
     env = make_perturbed_env(env_id, perturbation, env_kwargs=env_kwargs)
+    c_caps = constraint.descriptor_upper_caps() if constraint is not None else None
+    c_onset = constraint.onset_step if constraint is not None else -1
     act_ms: list[float] = []
     obs_ms: list[float] = []
     step_ms: list[float] = []
@@ -139,8 +147,13 @@ def _measure_agent_latency(
             warm_ep += 1
             if hasattr(agent, "reset_episode"):
                 agent.reset_episode()
+            if c_caps is not None and c_onset == 0 and hasattr(agent, "set_constraint"):
+                agent.set_constraint(c_caps)
+            ep_t = 0
             done = False
             while not done and warm_done < warmup_steps:
+                if c_caps is not None and c_onset > 0 and ep_t == c_onset and hasattr(agent, "set_constraint"):
+                    agent.set_constraint(c_caps)
                 s_t = torch.as_tensor(flatten_observation(obs), dtype=torch.float32, device=device)
                 if warm_done == 0 and device.type == "cuda" and hasattr(agent, "_evaluate_niches"):
                     # Capture Tier-2 and Tier-3 CUDA graphs during warmup so cold capture never leaks into timings.
@@ -150,6 +163,8 @@ def _measure_agent_latency(
                             agent.plan_mppi(s_t, agent.archive_descriptors[0].to(device=device))
                         if hasattr(agent, "reset_episode"):
                             agent.reset_episode()
+                        if c_caps is not None and c_onset == 0 and hasattr(agent, "set_constraint"):
+                            agent.set_constraint(c_caps)
                     except Exception:
                         pass
                 action_t, _ = agent.act(s_t)
@@ -160,6 +175,7 @@ def _measure_agent_latency(
                     ns_t = torch.as_tensor(flatten_observation(next_obs), dtype=torch.float32, device=device)
                     agent.observe_transition(s_t, action_t, float(reward), ns_t)
                 obs = next_obs
+                ep_t += 1
                 warm_done += 1
         _sync_device(device)
 
@@ -174,8 +190,13 @@ def _measure_agent_latency(
             ep_idx += 1
             if hasattr(agent, "reset_episode"):
                 agent.reset_episode()
+            if c_caps is not None and c_onset == 0 and hasattr(agent, "set_constraint"):
+                agent.set_constraint(c_caps)
+            ep_t = 0
             done = False
             while not done and total_measured < measured_steps:
+                if c_caps is not None and c_onset > 0 and ep_t == c_onset and hasattr(agent, "set_constraint"):
+                    agent.set_constraint(c_caps)
                 s_t = torch.as_tensor(flatten_observation(obs), dtype=torch.float32, device=device)
                 _sync_device(device)
                 t0 = time.perf_counter()
@@ -206,6 +227,7 @@ def _measure_agent_latency(
                     s2_steps += 1
                 elif mode == "niche_switch":
                     sw_steps += 1
+                ep_t += 1
                 total_measured += 1
                 obs = next_obs
     finally:
@@ -249,6 +271,8 @@ def _profile_backend(
     prior_pol_meta: dict[str, Any],
     calibrator: Any,
     arch_descs_cpu: torch.Tensor,
+    archive_u_desc_cpu: torch.Tensor | None,
+    tensor_desc_fn: Any,
     elites_with_bc_np: np.ndarray | None,
     descs_with_bc_np: np.ndarray | None,
     policy_spec: PolicySpec,
@@ -256,6 +280,7 @@ def _profile_backend(
     uncertainty_source: str,
     nominal_pert: DynamicsPerturbation,
     shifted_pert: DynamicsPerturbation,
+    suite_a_constraint: BehaviorConstraint | None,
     warmup_steps: int,
     measured_steps: int,
     seed: int,
@@ -296,34 +321,41 @@ def _profile_backend(
     actor.eval()
 
     arch_descs = arch_descs_cpu.to(device)
+    arch_u_desc = None if archive_u_desc_cpu is None else archive_u_desc_cpu.to(device)
     ag_cfg = cfg.agent
     delta_std = wm.state_delta_anchor.delta_std if wm.state_delta_anchor is not None else None
 
-    specs: list[tuple[str, Any, DynamicsPerturbation]] = [
-        ("nominal_bc_nominal", _NominalBCWrapper(wm, nom_pol), nominal_pert),
+    specs: list[tuple[str, Any, DynamicsPerturbation, BehaviorConstraint | None]] = [
+        ("nominal_tier1_nominal", _NominalBCWrapper(wm, nom_pol), nominal_pert, None),
         (
             "calibqd_nominal",
             DualProcessAgent(
                 actor, wm, calibrator, arch_descs, config=ag_cfg,
                 uncertainty_source=uncertainty_source, nominal_policy=nom_pol,
+                archive_desc_uncertainty=arch_u_desc, tensor_descriptor_fn=tensor_desc_fn,
             ),
             nominal_pert,
+            None,
         ),
         (
             "calibqd_shifted",
             DualProcessAgent(
                 actor, wm, calibrator, arch_descs, config=ag_cfg,
                 uncertainty_source=uncertainty_source, nominal_policy=nom_pol,
+                archive_desc_uncertainty=arch_u_desc, tensor_descriptor_fn=tensor_desc_fn,
             ),
             shifted_pert,
+            None,
         ),
         (
             "direct_takeover_shifted",
             DirectTakeoverBaseline(
                 actor, wm, calibrator, arch_descs, config=ag_cfg,
                 uncertainty_source=uncertainty_source, nominal_policy=nom_pol,
+                archive_desc_uncertainty=arch_u_desc, tensor_descriptor_fn=tensor_desc_fn,
             ),
             shifted_pert,
+            None,
         ),
         (
             "sp_mppi_s1_shifted",
@@ -338,8 +370,10 @@ def _profile_backend(
                 replan_stride=1,
                 mppi_noise_sigma=ag_cfg.mppi_noise_sigma,
                 mppi_action_prior_weight=ag_cfg.mppi_action_prior_weight,
+                tensor_descriptor_fn=tensor_desc_fn,
             ),
             shifted_pert,
+            None,
         ),
         (
             "sp_mppi_s2_shifted",
@@ -354,8 +388,10 @@ def _profile_backend(
                 replan_stride=2,
                 mppi_noise_sigma=ag_cfg.mppi_noise_sigma,
                 mppi_action_prior_weight=ag_cfg.mppi_action_prior_weight,
+                tensor_descriptor_fn=tensor_desc_fn,
             ),
             shifted_pert,
+            None,
         ),
         (
             "calibqd_coupled_ridge_shifted",
@@ -367,6 +403,8 @@ def _profile_backend(
                 config=ag_cfg,
                 uncertainty_source=uncertainty_source,
                 nominal_policy=nom_pol,
+                archive_desc_uncertainty=arch_u_desc,
+                tensor_descriptor_fn=tensor_desc_fn,
                 residual_adapter=CoupledFeatureRidgeAdapter(
                     state_dim=wm.state_dim,
                     action_dim=wm.action_dim,
@@ -378,6 +416,7 @@ def _profile_backend(
                 ),
             ),
             shifted_pert,
+            None,
         ),
         (
             "calibqd_online_sgd_shifted",
@@ -389,6 +428,8 @@ def _profile_backend(
                 config=ag_cfg,
                 uncertainty_source=uncertainty_source,
                 nominal_policy=nom_pol,
+                archive_desc_uncertainty=arch_u_desc,
+                tensor_descriptor_fn=tensor_desc_fn,
                 residual_adapter=OnlineSGDDynamicsAdapter(
                     state_dim=wm.state_dim,
                     action_dim=wm.action_dim,
@@ -400,8 +441,42 @@ def _profile_backend(
                 ),
             ),
             shifted_pert,
+            None,
         ),
     ]
+    if suite_a_constraint is not None:
+        specs.extend(
+            [
+                (
+                    "calibqd_constrained",
+                    DualProcessAgent(
+                        actor, wm, calibrator, arch_descs, config=ag_cfg,
+                        uncertainty_source=uncertainty_source, nominal_policy=nom_pol,
+                        archive_desc_uncertainty=arch_u_desc, tensor_descriptor_fn=tensor_desc_fn,
+                    ),
+                    nominal_pert,
+                    suite_a_constraint,
+                ),
+                (
+                    "constrained_sp_mppi_s1",
+                    AlwaysOnMPCBaseline(
+                        wm,
+                        arch_descs[0],
+                        config=ag_cfg,
+                        beta_uncertainty=ag_cfg.mppi_beta_uncertainty,
+                        adapt_residual=False,
+                        base_policy=nom_pol,
+                        warmstart_from_base=True,
+                        replan_stride=1,
+                        mppi_noise_sigma=ag_cfg.mppi_noise_sigma,
+                        mppi_action_prior_weight=ag_cfg.mppi_action_prior_weight,
+                        tensor_descriptor_fn=tensor_desc_fn,
+                    ),
+                    nominal_pert,
+                    suite_a_constraint,
+                ),
+            ]
+        )
     if elites_with_bc_np is not None and descs_with_bc_np is not None:
         specs.append(
             (
@@ -416,8 +491,11 @@ def _profile_backend(
                     uncertainty_source=uncertainty_source,
                     base_policy=prior_pol,
                     nominal_policy=nom_pol,
+                    archive_desc_uncertainty=arch_u_desc,
+                    tensor_descriptor_fn=tensor_desc_fn,
                 ),
                 shifted_pert,
+                None,
             )
         )
 
@@ -426,9 +504,10 @@ def _profile_backend(
         "device": str(device),
         "cpu_threads": cpu_threads,
         "shifted_condition": shifted_pert.name,
+        "constrained_condition": None if suite_a_constraint is None else suite_a_constraint.name,
         "controllers": {},
     }
-    for name, agent, pert in specs:
+    for name, agent, pert, c_spec in specs:
         if hasattr(wm, "_eval_graph_cache"):
             wm._eval_graph_cache.clear()
         out["controllers"][name] = _measure_agent_latency(
@@ -440,6 +519,7 @@ def _profile_backend(
             seed=seed * 1000,
             device=device,
             env_kwargs=env_kwargs,
+            constraint=c_spec,
         )
     return out
 
@@ -533,6 +613,7 @@ def main() -> None:
             sources=("value", "state_delta", "max", "rms"),
             val_episodes=wm_val_eps,
             use_mc_targets_for_horizon=True,
+            tensor_descriptor_fn=tensor_desc_fn,
         )
     w = cfg.world_model.online_window
     val_sl = sample_calibration_slices(
@@ -572,21 +653,22 @@ def main() -> None:
             descriptor_fn=desc_fn,
         )
 
+    p_res = resolve_training_priors(priors_cfg)
     loaded_p = load_priors_stage(ck_dir, fps["priors"], train_dev)
     if loaded_p is not None:
-        nom_pol, prior_pol = loaded_p
+        bc_pol, prior_pol = loaded_p
     else:
-        bc_eps = filter_top_return_episodes(wm_train_eps, top_quantile=float(priors_cfg.get("nom_bc_top_quantile", 0.20)))
+        bc_eps = filter_top_return_episodes(wm_train_eps, top_quantile=float(p_res["nom_bc_top_quantile"]))
         bc_s, bc_a = sample_uniform_state_actions(
-            bc_eps, max_samples=int(priors_cfg.get("nom_bc_max_samples", 200_000)), rng=np.random.default_rng(args.seed + 7)
+            bc_eps, max_samples=int(p_res["nom_bc_max_samples"]), rng=np.random.default_rng(args.seed + 7)
         )
-        nom_pol, _ = train_base_bc_policy(
+        bc_pol, _ = train_base_bc_policy(
             wm,
             torch.as_tensor(bc_s, dtype=torch.float32, device=train_dev),
             torch.as_tensor(bc_a, dtype=torch.float32, device=train_dev),
-            hidden_dim=int(priors_cfg.get("nom_bc_hidden_dim", 256)),
-            epochs=int(priors_cfg.get("nom_bc_epochs", 60)),
-            batch_size=int(priors_cfg.get("nom_bc_batch_size", 512)),
+            hidden_dim=int(p_res["nom_bc_hidden_dim"]),
+            epochs=int(p_res["nom_bc_epochs"]),
+            batch_size=int(p_res["nom_bc_batch_size"]),
             seed=args.seed,
             use_raw_state=True,
             cosine_lr=True,
@@ -594,29 +676,56 @@ def main() -> None:
         )
         pr_s, pr_a = sample_uniform_state_actions(
             wm_train_eps,
-            max_samples=int(priors_cfg.get("prior_bc_max_samples", 120_000)),
+            max_samples=int(p_res["prior_bc_max_samples"]),
             rng=np.random.default_rng(args.seed + 17),
         )
         prior_pol, _ = train_base_bc_policy(
             wm,
             torch.as_tensor(pr_s, dtype=torch.float32, device=train_dev),
             torch.as_tensor(pr_a, dtype=torch.float32, device=train_dev),
-            hidden_dim=int(priors_cfg.get("prior_bc_hidden_dim", 256)),
-            epochs=int(priors_cfg.get("prior_bc_epochs", 40)),
-            batch_size=int(priors_cfg.get("prior_bc_batch_size", 512)),
+            hidden_dim=int(p_res["prior_bc_hidden_dim"]),
+            epochs=int(p_res["prior_bc_epochs"]),
+            batch_size=int(p_res["prior_bc_batch_size"]),
             seed=args.seed + 1,
-            use_raw_state=bool(priors_cfg.get("prior_use_raw_state", True)),
+            use_raw_state=bool(p_res["prior_use_raw_state"]),
             cosine_lr=True,
-            fit_obs_norm_from_data=bool(priors_cfg.get("prior_use_raw_state", True)),
+            fit_obs_norm_from_data=bool(p_res["prior_use_raw_state"]),
         )
+    nom_pol = bc_pol
+    if p_res["nominal_policy_type"] == "iql":
+        loaded_iql = load_iql_stage(ck_dir, fps["iql"], train_dev)
+        if loaded_iql is not None:
+            nom_pol = loaded_iql
 
     arch_loaded = load_archive_stage(ck_dir, fps["archive"])
+    qd_starts_n = int(p_res["qd_start_states_count"])
+    qd_mid_n = int(p_res["qd_mid_states_count"])
+    start_states = torch.as_tensor(
+        sample_initial_states(wm_train_eps, count=qd_starts_n, rng=np.random.default_rng(args.seed + 8)),
+        dtype=torch.float32,
+        device=train_dev,
+    )
+    mid_states_t = (
+        torch.as_tensor(
+            sample_mixed_states(
+                wm_train_eps, count=qd_mid_n, horizon=cfg.world_model.horizon, rng=np.random.default_rng(args.seed + 9)
+            ),
+            dtype=torch.float32,
+            device=train_dev,
+        )
+        if bool(p_res["use_mid_states"])
+        else None
+    )
+    u_desc_elites = None
+    u_desc_nom = None
 
     if arch_loaded is not None:
         sols = arch_loaded["solutions"]
         descs = arch_loaded["descriptors"]
         c_bc_np = np.asarray(arch_loaded["bc_descriptor"], dtype=np.float32).reshape(-1)
         policy_spec = arch_loaded["policy_spec"]
+        u_desc_elites = arch_loaded.get("desc_uncertainty")
+        u_desc_nom = arch_loaded.get("bc_desc_uncertainty")
     else:
         qd_cfg = replace(
             cfg.qd,
@@ -626,11 +735,6 @@ def main() -> None:
                 descriptor_fn=desc_fn,
                 rng=np.random.default_rng(args.seed + 19),
             ),
-        )
-        start_states = torch.as_tensor(
-            sample_initial_states(wm_train_eps, count=16, rng=np.random.default_rng(args.seed + 8)),
-            dtype=torch.float32,
-            device=train_dev,
         )
         qd, hist = evolve_repertoire(
             wm,
@@ -645,6 +749,7 @@ def main() -> None:
             require_state_anchor=True,
             base_policy=prior_pol,
             nominal_policy=nom_pol,
+            mid_states=mid_states_t,
         )
         sols, descs, objs = qd.elites()
         if sols.shape[0] > 0:
@@ -652,8 +757,32 @@ def main() -> None:
             sols, descs = sols[order], descs[order]
         c_bc = hist.get("bc_descriptor")
         if c_bc is None:
-            c_bc = compute_bc_descriptor(wm, cal, start_states, policy_spec, tensor_desc_fn, cfg.world_model.horizon, src, nom_pol)
+            c_bc = compute_bc_descriptor(
+                wm, cal, start_states, policy_spec, tensor_desc_fn, cfg.world_model.horizon, src, nom_pol, mid_states=mid_states_t
+            )
         c_bc_np = np.asarray(c_bc, dtype=np.float32).reshape(-1)
+    if u_desc_nom is None:
+        b_nom_u, u_nom_2d = compute_elite_descriptor_uncertainty(
+            wm, cal, np.zeros((1, policy_spec.param_dim), dtype=np.float64),
+            start_states, policy_spec, cfg.world_model.horizon, tensor_desc_fn,
+            uncertainty_source=src, base_policy=nom_pol, mid_states=mid_states_t,
+        )
+        u_desc_nom = (u_nom_2d[0] + np.maximum(b_nom_u[0] - c_bc_np.astype(np.float64), 0.0)).astype(np.float32)
+    if u_desc_elites is None:
+        if sols.shape[0] > 0:
+            b_el_u, u_el_raw = compute_elite_descriptor_uncertainty(
+                wm, cal, sols, start_states, policy_spec, cfg.world_model.horizon, tensor_desc_fn,
+                uncertainty_source=src, base_policy=prior_pol, mid_states=mid_states_t,
+            )
+            u_desc_elites = u_el_raw + np.maximum(b_el_u - np.asarray(descs, dtype=np.float64), 0.0)
+        else:
+            u_desc_elites = np.zeros((0, int(c_bc_np.shape[0])), dtype=np.float64)
+    archive_u_desc_cpu = torch.as_tensor(
+        np.concatenate([np.asarray(u_desc_nom, dtype=np.float32)[None, :], np.asarray(u_desc_elites, dtype=np.float32)], axis=0)
+        if sols.shape[0] > 0
+        else np.asarray(u_desc_nom, dtype=np.float32)[None, :],
+        dtype=torch.float32,
+    )
 
     c_bc_t = torch.as_tensor(c_bc_np, dtype=torch.float32, device=train_dev)
     zero_param = np.zeros(policy_spec.param_dim, dtype=np.float32)
@@ -705,6 +834,8 @@ def main() -> None:
             f"Unknown --shift-perturbation {shift_name!r} for task {args.task!r}; available: {[p.name for p in perts]}"
         )
     shifted_pert = matched_perts[0]
+    task_constraints = get_task_constraints(args.task)
+    suite_a_constraint = task_constraints[0] if task_constraints else None
 
     wm_state = {k: v.detach().cpu() for k, v in wm.state_dict().items()}
     wm_meta = {
@@ -762,6 +893,8 @@ def main() -> None:
             prior_pol_meta=prior_pol_meta,
             calibrator=cal,
             arch_descs_cpu=arch_descs_cpu,
+            archive_u_desc_cpu=archive_u_desc_cpu,
+            tensor_desc_fn=tensor_desc_fn,
             elites_with_bc_np=elites_with_bc_np,
             descs_with_bc_np=descs_with_bc_np,
             policy_spec=policy_spec,
@@ -769,6 +902,7 @@ def main() -> None:
             uncertainty_source=src,
             nominal_pert=nominal_pert,
             shifted_pert=shifted_pert,
+            suite_a_constraint=suite_a_constraint,
             warmup_steps=args.warmup_steps,
             measured_steps=args.steps,
             seed=args.seed,
@@ -791,6 +925,8 @@ def main() -> None:
             prior_pol_meta=prior_pol_meta,
             calibrator=cal,
             arch_descs_cpu=arch_descs_cpu,
+            archive_u_desc_cpu=archive_u_desc_cpu,
+            tensor_desc_fn=tensor_desc_fn,
             elites_with_bc_np=elites_with_bc_np,
             descs_with_bc_np=descs_with_bc_np,
             policy_spec=policy_spec,
@@ -798,6 +934,7 @@ def main() -> None:
             uncertainty_source=src,
             nominal_pert=nominal_pert,
             shifted_pert=shifted_pert,
+            suite_a_constraint=suite_a_constraint,
             warmup_steps=args.warmup_steps,
             measured_steps=args.steps,
             seed=args.seed,

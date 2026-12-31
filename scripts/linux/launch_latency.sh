@@ -15,6 +15,8 @@ WARMUP=120
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
+        --stage1) apply_stage1_defaults; shift ;;
+        --stage2) apply_stage2_defaults; shift ;;
         --task) TASK="$2"; shift 2 ;;
         --seed) SEED="$2"; shift 2 ;;
         --skip-gpu) SKIP_GPU=1; shift ;;
@@ -23,12 +25,16 @@ while [[ $# -gt 0 ]]; do
         --uncertainty-source) CALIBQD_UNCERTAINTY_SOURCE="$2"; shift 2 ;;
         --threads) CALIBQD_THREADS="$2"; shift 2 ;;
         -h|--help)
-            echo "Usage: $0 [--task walker2d] [--seed 16] [--skip-gpu] [--steps 300] [--warmup-steps 120] [--uncertainty-source auto] [--threads 4]"
+            echo "Usage: $0 [--stage1|--stage2] [--task walker2d] [--seed 0] [--skip-gpu] [--steps 300] [--warmup-steps 120] [--uncertainty-source auto] [--threads auto|4]"
             exit 0
             ;;
         *) echo "Unknown arg: $1" >&2; exit 2 ;;
     esac
 done
+
+if [[ "${CALIBQD_THREADS}" == "auto" ]]; then
+    auto_size_multithread 1 1 "sequential"
+fi
 
 activate_venv
 configure_threads "${CALIBQD_THREADS}"
