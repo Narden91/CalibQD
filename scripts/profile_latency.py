@@ -461,7 +461,7 @@ def main() -> None:
     )
     parser.add_argument("--warmup-steps", type=int, default=120)
     parser.add_argument("--steps", type=int, default=300)
-    parser.add_argument("--cpu-threads", type=int, nargs="+", default=[1, 4])
+    parser.add_argument("--cpu-threads", type=int, nargs="*", default=[1, 4])
     parser.add_argument("--skip-gpu", action="store_true")
     parser.add_argument("--output", type=str, default="outputs/ablations_heldout/latency_profile.json")
     args = parser.parse_args()

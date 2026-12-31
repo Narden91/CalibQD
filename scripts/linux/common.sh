@@ -55,7 +55,7 @@ warn_if_oversubscribed() {
     local threads="${2:-${CALIBQD_THREADS}}"
     if command -v nproc >/dev/null 2>&1; then
         local cores
-        cores="$(nproc)"
+        cores="$(env -u OMP_NUM_THREADS nproc)"
         local requested=$(( workers * threads ))
         if (( requested > cores )); then
             log_ts "[WARN] Requested ${workers} workers x ${threads} threads = ${requested} > ${cores} CPU cores (possible oversubscription)."
