@@ -35,7 +35,12 @@ AuxFn = Callable[[Float32Array], Float32Array]
 _DICT_OBS_KEY_ORDER: tuple[str, ...] = ("observation", "achieved_goal", "desired_goal")
 _SUPPORTED_TASKS: tuple[str, ...] = ("walker2d", "hopper", "halfcheetah", "pen", "ant")
 _DEPRECATED_ENV_ID_MAP: dict[str, str] = {"AdroitHandPen-v1": "AdroitHandPen-v2"}
-_DISK_CACHE_SCHEMA_VERSION: int = 1
+_DISK_CACHE_SCHEMA_VERSION: int = 2
+_LOCO_VEL_SCALE: float = 3.0
+_LOCO_VEL_CENTER: float = 0.8
+_LOCO_VEL_WIDTH: float = 1.2
+_PEN_LOG_CENTER: float = 1.5
+_PEN_LOG_WIDTH: float = 0.65
 _EPISODE_MEM_CACHE: dict[
     tuple[tuple[str, ...], str, float, int | None, int],
     tuple[tuple[Episode, ...], str, dict[str, Any]],
@@ -213,20 +218,20 @@ def _validate_state_action_pair(
 
 
 def locomotion_descriptor(states: ArrayLike, actions: ArrayLike) -> Float32Array:
-    """Compute stationary [normalized torso pitch, normalized RMS torque effort] in [0, 1]^2."""
+    """Compute constraint-aligned [normalized forward velocity, RMS torque effort] in [0, 1]^2."""
     s, a = _validate_state_action_pair(states, actions)
     if s.shape[0] == a.shape[0] + 1:
         s = s[: a.shape[0]]
-    # Walker2d, Hopper, and HalfCheetah all place torso pitch (rooty angle) at index 1.
-    mean_pitch = float(np.mean(s[:, 1]))
-    pitch_norm = 0.5 * (1.0 + math.tanh((mean_pitch + 0.05) / 0.30))
-    effort = float(np.sqrt(np.mean(np.square(a))))
-    effort_norm = 0.5 * (1.0 + math.tanh((effort - 0.68) / 0.12))
-    return np.clip(np.array([pitch_norm, effort_norm], dtype=np.float32), 0.0, 1.0)
+    # Verified live: Walker2d-v5 (17->8), Hopper-v5 (11->5), HalfCheetah-v5 (17->8) place qvel[0] at Ds // 2.
+    vel_idx = s.shape[1] // 2
+    mean_vel = float(np.mean(s[:, vel_idx]))
+    vel_norm = 0.5 * (1.0 + math.tanh((math.asinh(mean_vel / _LOCO_VEL_SCALE) - _LOCO_VEL_CENTER) / _LOCO_VEL_WIDTH))
+    effort = float(np.sqrt(np.mean(np.square(a)) + 1e-12))
+    return np.clip(np.array([vel_norm, effort], dtype=np.float32), 0.0, 1.0)
 
 
 def pen_descriptor(states: ArrayLike, actions: ArrayLike) -> Float32Array:
-    """Compute [non-saturating log pen velocity, normalized action effort] in [0, 1]^2."""
+    """Compute [non-saturating log pen velocity, RMS action effort] in [0, 1]^2."""
     s, a = _validate_state_action_pair(states, actions)
     if s.shape[1] >= 33:
         s_steps = s[: a.shape[0]] if s.shape[0] == a.shape[0] + 1 else s
@@ -236,28 +241,26 @@ def pen_descriptor(states: ArrayLike, actions: ArrayLike) -> Float32Array:
         motion = float(np.mean(np.linalg.norm(np.diff(s, axis=0), axis=-1)))
     else:
         motion = float(np.linalg.norm(s[0]))
-    motion_norm = 0.5 * (1.0 + math.tanh((math.log1p(max(motion, 0.0)) - 1.5) / 0.65))
-    effort = float(np.sqrt(np.mean(np.square(a))))
+    motion_norm = 0.5 * (1.0 + math.tanh((math.log1p(max(motion, 0.0)) - _PEN_LOG_CENTER) / _PEN_LOG_WIDTH))
+    effort = float(np.sqrt(np.mean(np.square(a)) + 1e-12))
     return np.clip(np.array([motion_norm, effort], dtype=np.float32), 0.0, 1.0)
 
 
 def ant_descriptor(states: ArrayLike, actions: ArrayLike) -> Float32Array:
-    """Compute limb-asymmetric [+y/-y left/right share, diagonal leg-pair share] in [0, 1]^2.
+    """Compute [true +x front/back torque share, true +y left/right torque share] in [0, 1]^2.
 
-    Verified live MuJoCo ``Ant-v5`` ``qpos0`` actuator->leg mapping:
-    ``(0,1)=leg4`` (+x, -y front-right), ``(2,3)=leg1`` (+x, +y front-left),
-    ``(4,5)=leg2`` (-x, +y back-left), ``(6,7)=leg3`` (-x, -y back-right).
-    Indices ``2:6`` vs ``(0,1,6,7)`` therefore measure the ``+y`` vs ``-y`` (left/right)
-    torque share, and ``(2,3,6,7)`` vs ``(0,1,4,5)`` measure the diagonal leg-pair
-    (``leg1+leg3`` vs ``leg4+leg2``) torque share. Numerical indices remain unchanged.
+    Verified live MuJoCo ``Ant-v5`` ``qpos0`` actuator->leg geometry (``mj_resetData`` + ``mj_forward``):
+    ``(0,1)=leg4`` (+x=+0.2, -y=-0.2), ``(2,3)=leg1`` (+x=+0.2, +y=+0.2),
+    ``(4,5)=leg2`` (-x=-0.2, +y=+0.2), ``(6,7)=leg3`` (-x=-0.2, -y=-0.2).
+    Dim 0 measures true ``+x`` front (``0:4`` = leg4+leg1) vs ``-x`` back (``4:8`` = leg2+leg3).
+    Dim 1 measures true ``+y`` left (``2:6`` = leg1+leg2) vs ``-y`` right (``(0,1,6,7)`` = leg4+leg3).
     """
     _s, a = _validate_state_action_pair(states, actions)
     if a.shape[1] >= 8:
-        # +y (leg1+leg2: 2:6) vs -y (leg4+leg3: 0,1,6,7); diagonal (leg1+leg3) vs (leg4+leg2).
-        front = float(np.sqrt(np.mean(np.square(a[:, 2:6])) + 1e-12))
-        back = float(np.sqrt(np.mean(np.square(a[:, (0, 1, 6, 7)])) + 1e-12))
-        left = float(np.sqrt(np.mean(np.square(a[:, (2, 3, 6, 7)])) + 1e-12))
-        right = float(np.sqrt(np.mean(np.square(a[:, (0, 1, 4, 5)])) + 1e-12))
+        front = float(np.sqrt(np.mean(np.square(a[:, 0:4])) + 1e-12))
+        back = float(np.sqrt(np.mean(np.square(a[:, 4:8])) + 1e-12))
+        left = float(np.sqrt(np.mean(np.square(a[:, 2:6])) + 1e-12))
+        right = float(np.sqrt(np.mean(np.square(a[:, (0, 1, 6, 7)])) + 1e-12))
         fb = front / (front + back + 1e-6)
         lr = left / (left + right + 1e-6)
     else:
@@ -265,8 +268,55 @@ def ant_descriptor(states: ArrayLike, actions: ArrayLike) -> Float32Array:
         left = float(np.sqrt(np.mean(np.square(a[:, :half])) + 1e-12))
         right = float(np.sqrt(np.mean(np.square(a[:, half:])) + 1e-12))
         fb = left / (left + right + 1e-6)
-        lr = float(np.clip(np.sqrt(np.mean(np.square(a))), 0.0, 1.0))
+        lr = float(np.clip(np.sqrt(np.mean(np.square(a)) + 1e-12), 0.0, 1.0))
     return np.clip(np.array([fb, lr], dtype=np.float32), 0.0, 1.0)
+
+
+def physical_to_descriptor_cap(task: str, dim: int, physical_value: float) -> float:
+    """Bijectively map a physical Suite-A threshold onto its monotone [0, 1] descriptor cap."""
+    val = float(physical_value)
+    if not math.isfinite(val):
+        raise ValueError(f"physical_value must be finite; got {physical_value}.")
+    task_key = task.strip().lower()
+    if dim not in (0, 1):
+        raise ValueError(f"dim must be 0 or 1; got {dim}.")
+    if task_key in {"walker2d", "hopper", "halfcheetah"}:
+        if dim == 0:
+            raw = 0.5 * (1.0 + math.tanh((math.asinh(val / _LOCO_VEL_SCALE) - _LOCO_VEL_CENTER) / _LOCO_VEL_WIDTH))
+            return float(min(max(raw, 0.0), 1.0))
+        return float(min(max(val, 0.0), 1.0))
+    if task_key == "pen":
+        if dim == 0:
+            raw = 0.5 * (1.0 + math.tanh((math.log1p(max(val, 0.0)) - _PEN_LOG_CENTER) / _PEN_LOG_WIDTH))
+            return float(min(max(raw, 0.0), 1.0))
+        return float(min(max(val, 0.0), 1.0))
+    if task_key == "ant":
+        return float(min(max(val, 0.0), 1.0))
+    raise ValueError(f"Unsupported task {task!r}. Expected one of {_SUPPORTED_TASKS}.")
+
+
+def descriptor_to_physical(task: str, dim: int, desc_value: float) -> float:
+    """Inverse of ``physical_to_descriptor_cap`` for reporting and math verification."""
+    d = float(desc_value)
+    if not math.isfinite(d) or not (0.0 <= d <= 1.0):
+        raise ValueError(f"desc_value must lie in [0, 1]; got {desc_value}.")
+    task_key = task.strip().lower()
+    if dim not in (0, 1):
+        raise ValueError(f"dim must be 0 or 1; got {dim}.")
+    eps = 1e-7
+    if task_key in {"walker2d", "hopper", "halfcheetah"}:
+        if dim == 0:
+            y = min(max(2.0 * d - 1.0, -1.0 + eps), 1.0 - eps)
+            return float(_LOCO_VEL_SCALE * math.sinh(_LOCO_VEL_CENTER + _LOCO_VEL_WIDTH * math.atanh(y)))
+        return d
+    if task_key == "pen":
+        if dim == 0:
+            y = min(max(2.0 * d - 1.0, -1.0 + eps), 1.0 - eps)
+            return float(math.expm1(_PEN_LOG_CENTER + _PEN_LOG_WIDTH * math.atanh(y)))
+        return d
+    if task_key == "ant":
+        return d
+    raise ValueError(f"Unsupported task {task!r}. Expected one of {_SUPPORTED_TASKS}.")
 
 
 def extract_aux_targets(states: ArrayLike, task: str) -> Float32Array:
@@ -312,23 +362,21 @@ def get_tensor_descriptor_fn(task: str) -> Callable[[Tensor, Tensor], Tensor]:
     task_key = task.strip().lower()
     if task_key in {"walker2d", "hopper", "halfcheetah"}:
         def _loco_tensor(states: Tensor, actions: Tensor) -> Tensor:
-            mean_pitch = states[..., :-1, 1].mean(dim=-1)
-            pitch_norm = 0.5 * (1.0 + torch.tanh((mean_pitch + 0.05) / 0.30))
+            vel_idx = states.shape[-1] // 2
+            mean_vel = states[..., :-1, vel_idx].mean(dim=-1)
+            vel_norm = 0.5 * (1.0 + torch.tanh((torch.asinh(mean_vel / _LOCO_VEL_SCALE) - _LOCO_VEL_CENTER) / _LOCO_VEL_WIDTH))
             effort = torch.sqrt(torch.mean(actions * actions, dim=(-2, -1)) + 1e-12)
-            effort_norm = 0.5 * (1.0 + torch.tanh((effort - 0.68) / 0.12))
-            return torch.clamp(torch.stack([pitch_norm, effort_norm], dim=-1), 0.0, 1.0)
+            return torch.clamp(torch.stack([vel_norm, effort], dim=-1), 0.0, 1.0)
         _loco_tensor.requires_state_space = True  # type: ignore[attr-defined]
         return _loco_tensor
     if task_key == "ant":
         def _ant_tensor(states: Tensor, actions: Tensor) -> Tensor:
             del states
             if actions.shape[-1] >= 8:
-                front = torch.sqrt(torch.mean(actions[..., 2:6] ** 2, dim=(-2, -1)) + 1e-12)
-                back_a = torch.cat([actions[..., 0:2], actions[..., 6:8]], dim=-1)
-                back = torch.sqrt(torch.mean(back_a * back_a, dim=(-2, -1)) + 1e-12)
-                left_a = torch.cat([actions[..., 2:4], actions[..., 6:8]], dim=-1)
-                left = torch.sqrt(torch.mean(left_a * left_a, dim=(-2, -1)) + 1e-12)
-                right_a = torch.cat([actions[..., 0:2], actions[..., 4:6]], dim=-1)
+                front = torch.sqrt(torch.mean(actions[..., 0:4] ** 2, dim=(-2, -1)) + 1e-12)
+                back = torch.sqrt(torch.mean(actions[..., 4:8] ** 2, dim=(-2, -1)) + 1e-12)
+                left = torch.sqrt(torch.mean(actions[..., 2:6] ** 2, dim=(-2, -1)) + 1e-12)
+                right_a = torch.cat([actions[..., 0:2], actions[..., 6:8]], dim=-1)
                 right = torch.sqrt(torch.mean(right_a * right_a, dim=(-2, -1)) + 1e-12)
                 fb = front / (front + back + 1e-6)
                 lr = left / (left + right + 1e-6)
@@ -347,7 +395,7 @@ def get_tensor_descriptor_fn(task: str) -> Callable[[Tensor, Tensor], Tensor]:
                 motion = torch.linalg.norm(states[..., :-1, 27:33], dim=-1).mean(dim=-1)
             else:
                 motion = torch.linalg.norm(states[..., 1:, :] - states[..., :-1, :], dim=-1).mean(dim=-1)
-            motion_norm = 0.5 * (1.0 + torch.tanh((torch.log1p(torch.clamp(motion, min=0.0)) - 1.5) / 0.65))
+            motion_norm = 0.5 * (1.0 + torch.tanh((torch.log1p(torch.clamp(motion, min=0.0)) - _PEN_LOG_CENTER) / _PEN_LOG_WIDTH))
             effort = torch.sqrt(torch.mean(actions * actions, dim=(-2, -1)) + 1e-12)
             return torch.clamp(torch.stack([motion_norm, effort], dim=-1), 0.0, 1.0)
         _pen_tensor.requires_state_space = True  # type: ignore[attr-defined]
@@ -885,6 +933,55 @@ def sample_uniform_transitions(
         return states, actions, rewards, next_states, dones
     idx = rng.choice(states.shape[0], size=max_samples, replace=False)
     return states[idx], actions[idx], rewards[idx], next_states[idx], dones[idx]
+
+
+def sample_uniform_transitions_with_descriptors(
+    episodes: Sequence[Episode],
+    max_samples: int,
+    rng: np.random.Generator,
+    *,
+    horizon: int = 25,
+    descriptor_fn: DescriptorFn | None = None,
+    ignore_timeouts: bool = True,
+) -> tuple[Float32Array, Float32Array, Float32Array, Float32Array, NDArray[np.bool_], Float32Array]:
+    """Sample (s, a, r, s', done, d_local) transitions with H-step local descriptors for RvS."""
+    if not episodes:
+        raise ValueError("episodes must be non-empty.")
+    if max_samples < 1 or horizon < 1:
+        raise ValueError("max_samples and horizon must be >= 1.")
+    total = sum(len(ep) for ep in episodes)
+    take = min(int(max_samples), total)
+    ep_starts = np.cumsum([0] + [len(ep) for ep in episodes])
+    flat_idx = rng.choice(total, size=take, replace=False) if take < total else np.arange(total)
+    ep_ids = np.searchsorted(ep_starts[1:], flat_idx, side="right")
+
+    s_dim = int(episodes[0].states.shape[1])
+    a_dim = int(episodes[0].actions.shape[1])
+    d_dim = int(episodes[0].descriptor.shape[0])
+    s_out = np.empty((take, s_dim), dtype=np.float32)
+    a_out = np.empty((take, a_dim), dtype=np.float32)
+    r_out = np.empty((take,), dtype=np.float32)
+    ns_out = np.empty((take, s_dim), dtype=np.float32)
+    done_out = np.empty((take,), dtype=np.bool_)
+    desc_out = np.empty((take, d_dim), dtype=np.float32)
+
+    for out_i, (g_idx, e_i) in enumerate(zip(flat_idx, ep_ids, strict=True)):
+        ep = episodes[int(e_i)]
+        t = int(g_idx - ep_starts[int(e_i)])
+        s_out[out_i] = ep.states[t]
+        a_out[out_i] = ep.actions[t]
+        r_out[out_i] = ep.rewards[t]
+        ns_out[out_i] = ep.next_states[t]
+        d_flag = bool(ep.dones[t])
+        if ignore_timeouts and d_flag and t == len(ep) - 1 and ep.truncated:
+            d_flag = False
+        done_out[out_i] = d_flag
+        if descriptor_fn is not None:
+            end_t = min(t + horizon, len(ep))
+            desc_out[out_i] = np.asarray(descriptor_fn(ep.states[t:end_t], ep.actions[t:end_t]), dtype=np.float32)
+        else:
+            desc_out[out_i] = ep.descriptor
+    return s_out, a_out, r_out, ns_out, done_out, desc_out
 
 
 def compute_train_desc_ranges(

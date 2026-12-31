@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 import numpy as np
@@ -216,6 +216,40 @@ def positive_median(values: ArrayLike) -> float:
     return mean if mean > 1e-8 else 1.0
 
 
+@torch.no_grad()
+def _compute_open_loop_descriptor_stats(
+    world_model: ValueEnsemble,
+    slices: Mapping[str, Tensor],
+    tensor_descriptor_fn: Callable[[Tensor, Tensor], Tensor],
+) -> tuple[FloatArray, FloatArray, FloatArray]:
+    """Roll out K state-delta heads open-loop to get (pred_desc, sigma_desc, true_desc)."""
+    anchor = world_model.state_delta_anchor
+    assert anchor is not None
+    was_training = anchor.training
+    anchor.eval()
+    try:
+        a_param = next(anchor.parameters())
+        s_seq = slices["states"].to(device=a_param.device, dtype=a_param.dtype)
+        a_seq = slices["actions"].to(device=a_param.device, dtype=a_param.dtype)
+        k = world_model.config.ensemble_size
+        horizon = int(a_seq.shape[1])
+        cur_k = s_seq[:, 0, :].unsqueeze(0).expand(k, -1, -1)
+        s_steps = [cur_k]
+        for step in range(horizon):
+            act_k = a_seq[:, step, :].unsqueeze(0).expand(k, -1, -1)
+            cur_k = cur_k + anchor.predict_deltas_per_head(cur_k, act_k)
+            s_steps.append(cur_k)
+        s_roll = torch.stack(s_steps, dim=2)  # [K, B, H+1, Ds]
+        a_roll = a_seq.unsqueeze(0).expand(k, -1, -1, -1)  # [K, B, H, Da]
+        d_k = tensor_descriptor_fn(s_roll, a_roll)  # [K, B, Dc]
+        pred_desc = d_k.mean(dim=0).detach().cpu().numpy().astype(np.float64)
+        sigma_desc = d_k.std(dim=0, unbiased=False).detach().cpu().numpy().astype(np.float64)
+        true_desc = tensor_descriptor_fn(s_seq, a_seq).detach().cpu().numpy().astype(np.float64)
+        return pred_desc, sigma_desc, true_desc
+    finally:
+        anchor.train(was_training)
+
+
 def fit_calibrators(
     world_model: ValueEnsemble,
     cal_episodes: Sequence[Episode],
@@ -228,6 +262,7 @@ def fit_calibrators(
     val_episodes: Sequence[Episode] | None = None,
     use_mc_targets_for_horizon: bool = False,
     use_pac_horizons: tuple[int, ...] | None = None,
+    tensor_descriptor_fn: Callable[[Tensor, Tensor], Tensor] | None = None,
 ) -> dict[str, MondrianEnsembleCalibrator]:
     """Fit paired offline Mondrian calibrators across (online_window, horizon) on cal_episodes.
 
@@ -272,7 +307,12 @@ def fit_calibrators(
         }
 
     calibrators = {src: MondrianEnsembleCalibrator(cfg.conformal) for src in sources}
-    pac_horizons = (w,) if use_pac_horizons is None else tuple(use_pac_horizons)
+    if use_pac_horizons is not None:
+        pac_horizons = tuple(use_pac_horizons)
+    elif cfg.conformal.pac_on_horizon:
+        pac_horizons = (w, h)
+    else:
+        pac_horizons = (w,)
     for horizon, slices in slices_by_h.items():
         use_pac = horizon in pac_horizons
         use_mc = bool(use_mc_targets_for_horizon and horizon == h)
@@ -303,6 +343,23 @@ def fit_calibrators(
         preds, targets, val_spread, dyn_spread = compute_bootstrapped_td_targets(
             world_model, slices, gamma=cfg.world_model.gamma, use_mc_targets=use_mc
         )
+
+        pred_descs: FloatArray | None = None
+        target_descs: FloatArray | None = None
+        raw_desc_spreads: FloatArray | None = None
+        pre_desc_floors: FloatArray | None = None
+        if horizon == h and tensor_descriptor_fn is not None and world_model.state_delta_anchor is not None:
+            pred_descs, raw_desc_spreads, target_descs = _compute_open_loop_descriptor_stats(
+                world_model, slices, tensor_descriptor_fn
+            )
+            if val_slices_by_h is not None:
+                _, v_desc_sp, _ = _compute_open_loop_descriptor_stats(
+                    world_model, val_slices_by_h[horizon], tensor_descriptor_fn
+                )
+                pre_desc_floors = np.maximum(
+                    np.quantile(v_desc_sp, cfg.conformal.floor_quantile, axis=0).astype(np.float64),
+                    1e-4,
+                )
 
         # Fit preprocessing scales, spread floors, and stratum bin edges on D_val when supplied.
         pre_bin_edges: FloatArray | None = None
@@ -366,6 +423,10 @@ def fit_calibrators(
                     step_dyn_rmse_threshold=step_dyn_rmse_threshold,
                     spread_floor=None if pre_floors is None else pre_floors[src],
                     bin_edges=pre_bin_edges,
+                    pred_descriptors=pred_descs,
+                    target_descriptors=target_descs,
+                    raw_desc_spreads=raw_desc_spreads,
+                    desc_spread_floors=pre_desc_floors,
                 )
         else:
             if "value" in calibrators:
@@ -380,6 +441,10 @@ def fit_calibrators(
                     step_dyn_rmse_threshold=step_dyn_rmse_threshold,
                     spread_floor=None if pre_floors is None else pre_floors["value"],
                     bin_edges=pre_bin_edges,
+                    pred_descriptors=pred_descs,
+                    target_descriptors=target_descs,
+                    raw_desc_spreads=raw_desc_spreads,
+                    desc_spread_floors=pre_desc_floors,
                 )
             calibrators.pop("state_delta", None)
             calibrators.pop("max", None)

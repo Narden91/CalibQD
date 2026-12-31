@@ -240,6 +240,7 @@ def _select_ucb_index_with_scores(
     exclude_niche: int | None = None,
     *,
     update_counts: bool = True,
+    feasible_mask: NDArray[np.bool_] | None = None,
 ) -> tuple[int, float, NDArray[np.float64]]:
     q_arr = np.asarray(q_values, dtype=np.float64)
     u_arr = np.asarray(uncertainty, dtype=np.float64)
@@ -248,11 +249,16 @@ def _select_ucb_index_with_scores(
     effective_counts = ucb_counts * config.ucb_discount
     raw_scores = _compute_ucb_scores_vector(q_arr, u_arr, effective_counts, step, config)
     valid_mask = np.ones(u_arr.size, dtype=bool)
-    if exclude_niche is not None and u_arr.size > 1:
+    if feasible_mask is not None:
+        f_mask = np.asarray(feasible_mask, dtype=bool).reshape(-1)
+        if f_mask.size != u_arr.size:
+            raise ValueError(f"feasible_mask size {f_mask.size} != num_niches {u_arr.size}.")
+        valid_mask &= f_mask
+    if exclude_niche is not None and int(np.sum(valid_mask)) > 1:
         valid_mask[exclude_niche] = False
-        safe_scores = np.where(valid_mask, raw_scores, -np.inf)
-    else:
-        safe_scores = raw_scores
+    if not np.any(valid_mask):
+        return 0, math.inf, np.full(u_arr.size, -np.inf, dtype=np.float64)
+    safe_scores = np.where(valid_mask, raw_scores, -np.inf)
 
     if tau_oos is not None:
         in_support = np.flatnonzero(valid_mask & np.isfinite(u_arr) & (u_arr <= tau_oos))
@@ -473,6 +479,7 @@ class Tier2Selector:
         tau_oos: float | None = None,
         exclude_niche: int | None = None,
         update_counts: bool = False,
+        feasible_mask: NDArray[np.bool_] | None = None,
     ) -> tuple[int, float, float, float, float]:
         """Return (best_idx, min_u_cal, best_ucb, current_ucb, best_u_cal)."""
         best_idx, min_u_cal, safe_scores = _select_ucb_index_with_scores(
@@ -484,6 +491,7 @@ class Tier2Selector:
             tau_oos=tau_oos,
             exclude_niche=exclude_niche,
             update_counts=update_counts,
+            feasible_mask=feasible_mask,
         )
         return (
             best_idx,

@@ -27,7 +27,8 @@ from torch import Tensor
 
 from calibqd.config import CalibQDConfig
 from calibqd.conformal import MondrianEnsembleCalibrator
-from calibqd.policy import BaseBCPolicy, LatentActor
+from calibqd.datasets import _DISK_CACHE_SCHEMA_VERSION
+from calibqd.policy import BaseBCPolicy, BehaviorConditionedPolicy, LatentActor
 from calibqd.qd import PolicySpec
 from calibqd.world_model import ValueEnsemble, WorldModelConfig
 
@@ -177,6 +178,7 @@ def compute_stage_fingerprints(
     fp_data = stage_fingerprint(
         {
             "stage": "data",
+            "descriptor_schema": _DISK_CACHE_SCHEMA_VERSION,
             "task": task,
             "dataset_ids": list(dataset_ids),
             "max_episodes": max_episodes,
@@ -215,6 +217,7 @@ def compute_stage_fingerprints(
             "sources": list(cal_sources),
             "val_fitted_preprocessing": True,
             "mc_targets_for_horizon": True,
+            "desc_calibration": descriptor_fn is not None and has_anchor,
         }
     )
     fp_priors = stage_fingerprint(
@@ -272,13 +275,81 @@ def compute_stage_fingerprints(
         else:
             fitted_ranges = compute_train_desc_ranges(wm_train_eps)
         qd_cfg_eff = replace(qd_cfg_eff, desc_ranges=fitted_ranges)
+    nom_policy_type = str(p_cfg.get("nominal_policy_type", "bc")).strip().lower()
+    iql_max_samples = int(p_cfg.get("iql_max_samples", nom_max_samples))
+    iql_hidden_dim = int(p_cfg.get("iql_hidden_dim", nom_hidden_dim))
+    iql_num_steps = int(p_cfg.get("iql_num_steps", 40_000))
+    iql_batch_size = int(p_cfg.get("iql_batch_size", 256))
+    iql_lr = float(p_cfg.get("iql_lr", 3e-4))
+    iql_actor_lr = float(p_cfg.get("iql_actor_lr", 5e-4))
+    iql_expectile = float(p_cfg.get("iql_expectile", 0.7))
+    iql_actor_mode = str(p_cfg.get("iql_actor_mode", "ddpg_bc"))
+    iql_q_alpha = float(p_cfg.get("iql_q_alpha", 0.5))
+    iql_beta = float(p_cfg.get("iql_beta", 3.0))
+    fp_iql = stage_fingerprint(
+        {
+            "stage": "iql",
+            "upstream": fp_wm,
+            "max_samples": iql_max_samples,
+            "sample_seed": seed + 51,
+            "ignore_timeouts": True,
+            "hidden_dim": iql_hidden_dim,
+            "num_steps": iql_num_steps,
+            "batch_size": iql_batch_size,
+            "lr": iql_lr,
+            "actor_lr": iql_actor_lr,
+            "gamma": gamma,
+            "expectile": iql_expectile,
+            "actor_mode": iql_actor_mode,
+            "q_alpha": iql_q_alpha,
+            "beta": iql_beta,
+            "train_seed": seed,
+        }
+    )
+    fp_rvs = stage_fingerprint(
+        {
+            "stage": "rvs",
+            "upstream": fp_wm,
+            "max_samples": int(p_cfg.get("rvs_max_samples", iql_max_samples)),
+            "sample_seed": seed + 61,
+            "horizon": h,
+            "ignore_timeouts": True,
+            "hidden_dim": int(p_cfg.get("rvs_hidden_dim", iql_hidden_dim)),
+            "num_steps": int(p_cfg.get("rvs_num_steps", 25_000)),
+            "batch_size": int(p_cfg.get("rvs_batch_size", iql_batch_size)),
+            "gamma": gamma,
+            "expectile": iql_expectile,
+            "beta": iql_beta,
+            "train_seed": seed,
+        }
+    )
+    fp_mobile = stage_fingerprint(
+        {
+            "stage": "mobile_mopo",
+            "upstream": fp_wm,
+            "upstream_base": fp_iql if nom_policy_type == "iql" else fp_priors,
+            "max_samples": int(p_cfg.get("mobile_max_samples", iql_max_samples)),
+            "sample_seed": seed + 71,
+            "ignore_timeouts": True,
+            "hidden_dim": int(p_cfg.get("mobile_hidden_dim", iql_hidden_dim)),
+            "num_steps": int(p_cfg.get("mobile_num_steps", 30_000)),
+            "batch_size": int(p_cfg.get("mobile_batch_size", iql_batch_size)),
+            "rollout_horizon": int(p_cfg.get("mobile_rollout_horizon", 5)),
+            "num_rollout_starts": int(p_cfg.get("mobile_num_rollout_starts", 4096)),
+            "penalty_coef": float(p_cfg.get("mobile_penalty_coef", 1.0)),
+            "gamma": gamma,
+            "train_seed": seed,
+        }
+    )
     mid_states_fp = {"count": qd_mid_states_count, "seed": seed + 9} if qd_use_mid_states else None
+    nom_extra_fp = {"nominal_policy_type": nom_policy_type, "upstream_iql": fp_iql} if nom_policy_type == "iql" else {}
     fp_archive = stage_fingerprint(
         {
             "stage": "archive",
             "upstream_wm": fp_wm,
             "upstream_cal": fp_cal,
             "upstream_priors": fp_priors,
+            **nom_extra_fp,
             "uncertainty_source": uncertainty_source,
             "qd": asdict(qd_cfg_eff),
             "horizon": h,
@@ -292,10 +363,51 @@ def compute_stage_fingerprints(
             "mid_states": mid_states_fp,
         }
     )
+    fp_archive_uncal = stage_fingerprint(
+        {
+            "stage": "archive_uncal",
+            "upstream_wm": fp_wm,
+            "upstream_cal": fp_cal,
+            "upstream_priors": fp_priors,
+            **nom_extra_fp,
+            "uncertainty_source": uncertainty_source,
+            "qd": asdict(qd_cfg_eff),
+            "horizon": h,
+            "start_states_count": qd_start_states_count,
+            "start_states_seed": seed + 8,
+            "policy_spec": asdict(policy_spec),
+            "qd_seed": seed,
+            "unpenalized": True,
+            "threshold_min": None,
+            "require_state_anchor": has_anchor,
+            "mid_states": mid_states_fp,
+        }
+    )
     fp_actor = stage_fingerprint(
         {
             "stage": "actor",
             "upstream_archive": fp_archive,
+            "upstream_priors": fp_priors,
+            "actor_hidden_dim": cfg_seed.world_model.hidden_dim,
+            "residual_scale": policy_spec.residual_scale,
+            "distill_max_states": distill_max_states,
+            "distill_sample_seed": seed + 6,
+            "distill_train_seed": seed,
+            "train_distill": {
+                "distill_epochs": cfg_seed.train.distill_epochs,
+                "distill_steps_per_epoch": cfg_seed.train.distill_steps_per_epoch,
+                "distill_batch_size": cfg_seed.train.distill_batch_size,
+                "distill_lr": cfg_seed.train.distill_lr,
+                "weight_decay": cfg_seed.train.weight_decay,
+                "grad_clip": cfg_seed.train.grad_clip,
+                "val_batches": cfg_seed.train.val_batches,
+            },
+        }
+    )
+    fp_actor_uncal = stage_fingerprint(
+        {
+            "stage": "actor_uncal",
+            "upstream_archive": fp_archive_uncal,
             "upstream_priors": fp_priors,
             "actor_hidden_dim": cfg_seed.world_model.hidden_dim,
             "residual_scale": policy_spec.residual_scale,
@@ -331,8 +443,13 @@ def compute_stage_fingerprints(
             "world_model": fp_wm,
             "calibrators": fp_cal,
             "priors": fp_priors,
+            "iql": fp_iql,
+            "rvs": fp_rvs,
+            "mobile_mopo": fp_mobile,
             "archive": fp_archive,
+            "archive_uncal": fp_archive_uncal,
             "actor": fp_actor,
+            "actor_uncal": fp_actor_uncal,
             "td3bc": fp_td3bc,
         },
         policy_spec,
@@ -621,6 +738,143 @@ def load_td3bc_stage(
         return None
 
 
+def _save_named_base_policy(
+    stage_dir: Path,
+    filename: str,
+    policy_key: str,
+    policy: BaseBCPolicy,
+    fingerprint: str,
+    metadata: Mapping[str, Any] | None = None,
+) -> Path:
+    payload = {
+        "checkpoint_schema": CHECKPOINT_SCHEMA_VERSION,
+        "fingerprint": str(fingerprint),
+        "metadata": _canonicalize_for_json(dict(metadata or {})),
+        policy_key: _serialize_base_policy(policy),
+    }
+    return _atomic_torch_save(Path(stage_dir) / filename, payload)
+
+
+def _load_named_base_policy(
+    stage_dir: Path,
+    filename: str,
+    policy_key: str,
+    expected_fingerprint: str,
+    device: torch.device,
+) -> BaseBCPolicy | None:
+    target = Path(stage_dir) / filename
+    if not target.is_file():
+        return None
+    target_device = torch.device(device)
+    try:
+        payload = torch.load(target, map_location=target_device, weights_only=True)
+        if (
+            not isinstance(payload, Mapping)
+            or payload.get("checkpoint_schema") != CHECKPOINT_SCHEMA_VERSION
+            or payload.get("fingerprint") != expected_fingerprint
+        ):
+            return None
+        return _deserialize_base_policy(payload[policy_key], target_device)
+    except (OSError, RuntimeError, KeyError, TypeError, ValueError):
+        return None
+
+
+def save_iql_stage(
+    stage_dir: Path,
+    iql_policy: BaseBCPolicy,
+    fingerprint: str,
+    metadata: Mapping[str, Any] | None = None,
+) -> Path:
+    """Atomically save a cached offline IQL Tier-1 policy (iql.pt)."""
+    return _save_named_base_policy(stage_dir, "iql.pt", "iql_policy", iql_policy, fingerprint, metadata)
+
+
+def load_iql_stage(
+    stage_dir: Path,
+    expected_fingerprint: str,
+    device: torch.device,
+) -> BaseBCPolicy | None:
+    """Load cached offline IQL policy (iql.pt) if matching fingerprint, else None."""
+    return _load_named_base_policy(stage_dir, "iql.pt", "iql_policy", expected_fingerprint, device)
+
+
+def save_mobile_mopo_stage(
+    stage_dir: Path,
+    mopo_policy: BaseBCPolicy,
+    fingerprint: str,
+    metadata: Mapping[str, Any] | None = None,
+) -> Path:
+    """Atomically save a cached offline MOBILE/MOPO policy (mobile_mopo.pt)."""
+    return _save_named_base_policy(
+        stage_dir, "mobile_mopo.pt", "mobile_mopo_policy", mopo_policy, fingerprint, metadata
+    )
+
+
+def load_mobile_mopo_stage(
+    stage_dir: Path,
+    expected_fingerprint: str,
+    device: torch.device,
+) -> BaseBCPolicy | None:
+    """Load cached offline MOBILE/MOPO policy if matching fingerprint, else None."""
+    return _load_named_base_policy(
+        stage_dir, "mobile_mopo.pt", "mobile_mopo_policy", expected_fingerprint, device
+    )
+
+
+def save_rvs_stage(
+    stage_dir: Path,
+    rvs_policy: BehaviorConditionedPolicy,
+    fingerprint: str,
+    metadata: Mapping[str, Any] | None = None,
+) -> Path:
+    """Atomically save a cached offline Behavior-Conditioned IQL (RvS) policy (rvs.pt)."""
+    payload = {
+        "checkpoint_schema": CHECKPOINT_SCHEMA_VERSION,
+        "fingerprint": str(fingerprint),
+        "metadata": _canonicalize_for_json(dict(metadata or {})),
+        "state_dim": int(rvs_policy.state_dim),
+        "desc_dim": int(rvs_policy.desc_dim),
+        "action_dim": int(rvs_policy.action_dim),
+        "hidden_dim": int(rvs_policy.hidden_dim),
+        "action_scale": float(rvs_policy.action_scale),
+        "state_dict": _cpu_state_dict(rvs_policy),
+    }
+    return _atomic_torch_save(Path(stage_dir) / "rvs.pt", payload)
+
+
+def load_rvs_stage(
+    stage_dir: Path,
+    expected_fingerprint: str,
+    device: torch.device,
+) -> BehaviorConditionedPolicy | None:
+    """Load cached offline RvS policy if matching fingerprint, else None."""
+    target = Path(stage_dir) / "rvs.pt"
+    if not target.is_file():
+        return None
+    target_device = torch.device(device)
+    try:
+        payload = torch.load(target, map_location=target_device, weights_only=True)
+        if (
+            not isinstance(payload, Mapping)
+            or payload.get("checkpoint_schema") != CHECKPOINT_SCHEMA_VERSION
+            or payload.get("fingerprint") != expected_fingerprint
+        ):
+            return None
+        pol = BehaviorConditionedPolicy(
+            state_dim=int(payload["state_dim"]),
+            desc_dim=int(payload["desc_dim"]),
+            action_dim=int(payload["action_dim"]),
+            hidden_dim=int(payload["hidden_dim"]),
+            action_scale=float(payload["action_scale"]),
+        )
+        pol.load_state_dict(payload["state_dict"])
+        pol.to(target_device)
+        pol.eval()
+        return pol
+    except (OSError, RuntimeError, KeyError, TypeError, ValueError):
+        return None
+
+
 # ---------------------------------------------------------------------------
 # Stage 4: QD Archive (pure NumPy .npz + JSON metadata commit marker)
 # ---------------------------------------------------------------------------
@@ -636,18 +890,24 @@ def save_archive_stage(
     fingerprint: str,
     qd_history: Mapping[str, Any] | None = None,
     metadata: Mapping[str, Any] | None = None,
+    *,
+    desc_uncertainty: np.ndarray | None = None,
+    bc_desc_uncertainty: np.ndarray | None = None,
+    filename_prefix: str = "",
 ) -> Path:
     """Atomically save Stage-4 QD archive arrays (.npz) and metadata commit marker (.json)."""
     root = Path(stage_dir)
-    _atomic_savez(
-        root / "archive.npz",
-        {
-            "solutions": np.asarray(solutions, dtype=np.float64),
-            "descriptors": np.asarray(descriptors, dtype=np.float64),
-            "objectives": np.asarray(objectives, dtype=np.float64),
-            "bc_descriptor": np.asarray(bc_descriptor, dtype=np.float32).reshape(-1),
-        },
-    )
+    arrays: dict[str, Any] = {
+        "solutions": np.asarray(solutions, dtype=np.float64),
+        "descriptors": np.asarray(descriptors, dtype=np.float64),
+        "objectives": np.asarray(objectives, dtype=np.float64),
+        "bc_descriptor": np.asarray(bc_descriptor, dtype=np.float32).reshape(-1),
+    }
+    if desc_uncertainty is not None:
+        arrays["desc_uncertainty"] = np.asarray(desc_uncertainty, dtype=np.float64)
+    if bc_desc_uncertainty is not None:
+        arrays["bc_desc_uncertainty"] = np.asarray(bc_desc_uncertainty, dtype=np.float32).reshape(-1)
+    _atomic_savez(root / f"{filename_prefix}archive.npz", arrays)
     meta_payload = {
         "checkpoint_schema": CHECKPOINT_SCHEMA_VERSION,
         "fingerprint": str(fingerprint),
@@ -656,17 +916,19 @@ def save_archive_stage(
         "qd_history": _canonicalize_for_json(dict(qd_history or {})),
         "metadata": _canonicalize_for_json(dict(metadata or {})),
     }
-    return _atomic_write_json(root / "archive_meta.json", meta_payload)
+    return _atomic_write_json(root / f"{filename_prefix}archive_meta.json", meta_payload)
 
 
 def load_archive_stage(
     stage_dir: Path,
     expected_fingerprint: str,
+    *,
+    filename_prefix: str = "",
 ) -> dict[str, Any] | None:
     """Load Stage-4 QD archive if both archive_meta.json and archive.npz match fingerprint."""
     root = Path(stage_dir)
-    meta_path = root / "archive_meta.json"
-    npz_path = root / "archive.npz"
+    meta_path = root / f"{filename_prefix}archive_meta.json"
+    npz_path = root / f"{filename_prefix}archive.npz"
     if not (meta_path.is_file() and npz_path.is_file()):
         return None
     try:
@@ -683,6 +945,16 @@ def load_archive_stage(
             descriptors = np.asarray(data["descriptors"], dtype=np.float64).copy()
             objectives = np.asarray(data["objectives"], dtype=np.float64).copy()
             bc_descriptor = np.asarray(data["bc_descriptor"], dtype=np.float32).reshape(-1).copy()
+            desc_unc = (
+                np.asarray(data["desc_uncertainty"], dtype=np.float64).copy()
+                if "desc_uncertainty" in data.files
+                else None
+            )
+            bc_desc_unc = (
+                np.asarray(data["bc_desc_uncertainty"], dtype=np.float32).reshape(-1).copy()
+                if "bc_desc_uncertainty" in data.files
+                else None
+            )
         if solutions.shape[0] != int(meta["num_elites"]):
             return None
         return {
@@ -690,6 +962,8 @@ def load_archive_stage(
             "descriptors": descriptors,
             "objectives": objectives,
             "bc_descriptor": bc_descriptor,
+            "desc_uncertainty": desc_unc,
+            "bc_desc_uncertainty": bc_desc_unc,
             "policy_spec": spec,
             "qd_history": dict(meta.get("qd_history", {})),
             "metadata": dict(meta.get("metadata", {})),
@@ -709,6 +983,8 @@ def save_actor_stage(
     archive_descriptors: Tensor,
     fingerprint: str,
     metadata: Mapping[str, Any] | None = None,
+    *,
+    filename_prefix: str = "",
 ) -> Path:
     """Atomically save Stage-5 distilled LatentActor weights and archive descriptors."""
     first_linear = actor.net[0]
@@ -734,7 +1010,7 @@ def save_actor_stage(
         "actor_state_dict": actor_state,
         "archive_descriptors": archive_descriptors.detach().cpu().to(dtype=torch.float32).clone(),
     }
-    return _atomic_torch_save(Path(stage_dir) / "actor.pt", payload)
+    return _atomic_torch_save(Path(stage_dir) / f"{filename_prefix}actor.pt", payload)
 
 
 def load_actor_stage(
@@ -742,9 +1018,11 @@ def load_actor_stage(
     expected_fingerprint: str,
     device: torch.device,
     base_policy: nn.Module | None = None,
+    *,
+    filename_prefix: str = "",
 ) -> tuple[LatentActor, Tensor] | None:
     """Load Stage-5 (LatentActor, archive_descriptors) if matching expected_fingerprint."""
-    target = Path(stage_dir) / "actor.pt"
+    target = Path(stage_dir) / f"{filename_prefix}actor.pt"
     if not target.is_file():
         return None
     target_device = torch.device(device)

@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import time
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -12,7 +13,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from numpy.typing import NDArray
+from numpy.typing import ArrayLike, NDArray
 from torch import Tensor
 
 from calibqd._runtime import (
@@ -99,6 +100,8 @@ class DualProcessAgent:
         nominal_policy: nn.Module | None = None,
         adapted_niche_value_weight: float = 0.0,
         residual_adapter: ResidualDynamicsAdapter | None = None,
+        archive_desc_uncertainty: Tensor | None = None,
+        tensor_descriptor_fn: Callable[[Tensor, Tensor], Tensor] | None = None,
     ) -> None:
         if archive_descriptors.ndim != 2 or archive_descriptors.shape[0] == 0:
             raise ValueError("archive_descriptors must have shape [num_niches, desc_dim].")
@@ -153,6 +156,30 @@ class DualProcessAgent:
         self.use_base_on_nominal = bool(use_base_on_nominal)
         self.nominal_policy = nominal_policy
         self.adapted_niche_value_weight: float = eta
+        self.tensor_descriptor_fn = tensor_descriptor_fn
+        if archive_desc_uncertainty is not None:
+            u_desc = archive_desc_uncertainty.detach().to(dtype=torch.float32)
+            if u_desc.shape != self.archive_descriptors.shape:
+                raise ValueError(
+                    f"archive_desc_uncertainty shape {tuple(u_desc.shape)} != "
+                    f"archive_descriptors shape {tuple(self.archive_descriptors.shape)}."
+                )
+            if bool(torch.any(torch.isnan(u_desc)).item()) or bool(torch.any(u_desc < 0.0).item()):
+                raise ValueError("archive_desc_uncertainty must be non-NaN and non-negative.")
+            self.archive_desc_uncertainty: Tensor | None = u_desc
+        else:
+            self.archive_desc_uncertainty = None
+        self._archive_descs_np: NDArray[np.float64] = (
+            self.archive_descriptors.detach().cpu().numpy().astype(np.float64)
+        )
+        self._archive_u_desc_np: NDArray[np.float64] | None = (
+            None
+            if self.archive_desc_uncertainty is None
+            else self.archive_desc_uncertainty.detach().cpu().numpy().astype(np.float64)
+        )
+        self._active_constraint_np: NDArray[np.float64] | None = None
+        self._active_constraint_t: Tensor | None = None
+        self._ep_infeasible_niches: set[int] = set()
 
         self._allow_niche_switch = bool(self.config.allow_niche_switch)
         self._allow_system2 = True
@@ -208,6 +235,7 @@ class DualProcessAgent:
                     delta_std=d_std,
                     bias_reg_lambda=self.config.residual_bias_reg_lambda,
                     bias_clip_sigma=self.config.residual_bias_clip_sigma,
+                    validate_oos_mse=self.config.adapter_validate_oos_mse,
                 )
         self.shift_detector = ShiftDetector(self.config)
         self.tier2_selector = Tier2Selector(archive_descriptors.shape[0], self.config)
@@ -294,6 +322,67 @@ class DualProcessAgent:
     def _nominal_policy_module(self) -> nn.Module | None:
         return self.nominal_policy if self.nominal_policy is not None else self.actor.base_policy
 
+    def set_constraint(self, constraint_upper: ArrayLike | Tensor | None) -> None:
+        """Set or clear active per-dimension descriptor upper caps c_max (inf = unconstrained)."""
+        self._ep_infeasible_niches.clear()
+        if constraint_upper is None:
+            self._active_constraint_np = None
+            self._active_constraint_t = None
+            return
+        arr = (
+            constraint_upper.detach().cpu().numpy().astype(np.float64).reshape(-1)
+            if isinstance(constraint_upper, Tensor)
+            else np.asarray(constraint_upper, dtype=np.float64).reshape(-1)
+        )
+        if arr.size != self.world_model.desc_dim:
+            raise ValueError(
+                f"constraint_upper must have length {self.world_model.desc_dim}; got {arr.size}."
+            )
+        if np.any(np.isnan(arr)):
+            raise ValueError("constraint_upper must not contain NaN.")
+        if not np.any(np.isfinite(arr)):
+            self._active_constraint_np = None
+            self._active_constraint_t = None
+            return
+        self._active_constraint_np = arr
+        self._active_constraint_t = torch.as_tensor(arr, dtype=torch.float32)
+
+    def _conformal_feasible_mask(self) -> NDArray[np.bool_] | None:
+        """Return boolean feasibility mask over archive niches under active c_max, or None."""
+        c_max = self._active_constraint_np
+        if c_max is None:
+            return None
+        if self.config.use_conformal_desc_filter and self._archive_u_desc_np is not None:
+            upper = self._archive_descs_np + self._archive_u_desc_np
+        else:
+            upper = self._archive_descs_np
+        finite_dims = np.isfinite(c_max)
+        if not np.any(finite_dims):
+            return None
+        mask = np.all(upper[:, finite_dims] <= c_max[None, finite_dims] + 1e-9, axis=-1)
+        for bad_idx in self._ep_infeasible_niches:
+            if 0 <= bad_idx < mask.size:
+                mask[bad_idx] = False
+        return mask
+
+    def _check_online_constraint_violation(self, current_state: Tensor) -> bool:
+        """Detect online realized w-step descriptor violation under policy shift (Theorem 2)."""
+        c_max = self._active_constraint_np
+        if (
+            c_max is None
+            or self.tensor_descriptor_fn is None
+            or len(self._window) < self.config.online_window
+        ):
+            return False
+        s_list = [entry[0] for entry in self._window]
+        s_list.append(current_state)
+        a_list = [entry[1] for entry in self._window]
+        s_seq = torch.stack(s_list, dim=0).unsqueeze(0)
+        a_seq = torch.stack(a_list, dim=0).unsqueeze(0)
+        d_real = self.tensor_descriptor_fn(s_seq, a_seq)[0].detach().cpu().numpy().astype(np.float64)
+        finite_dims = np.isfinite(c_max)
+        return bool(np.any(d_real[finite_dims] > c_max[finite_dims] + 1e-6))
+
     def reset_episode(self, initial_niche: int | None = None) -> None:
         niche = self.nominal_niche if initial_niche is None else int(initial_niche)
         if not 0 <= niche < self.archive_descriptors.shape[0]:
@@ -312,6 +401,9 @@ class DualProcessAgent:
         self._last_alert_td = None
         self._last_alert_thresh = None
         self._last_s2_warm_niche = niche
+        self._active_constraint_np = None
+        self._active_constraint_t = None
+        self._ep_infeasible_niches.clear()
 
     def observe_transition(self, state: Tensor, action: Tensor, reward: float, next_state: Tensor) -> None:
         """Record one executed real transition into the TD window and residual adapter buffer."""
@@ -1152,6 +1244,7 @@ class DualProcessAgent:
         exclude_niche: int | None = None,
         *,
         update_counts: bool = False,
+        feasible_mask: NDArray[np.bool_] | None = None,
     ) -> tuple[int, float, float, float, float, float]:
         """Single-pass UCB selection returning (best_idx, min_u_cal, best_ucb, cur_ucb, best_u_cal, cur_u_cal)."""
         q_np, u_cal = self._evaluate_niches(state)
@@ -1163,6 +1256,7 @@ class DualProcessAgent:
             tau_oos=tau_oos,
             exclude_niche=exclude_niche,
             update_counts=update_counts,
+            feasible_mask=feasible_mask,
         )
         return best_idx, min_u_cal, best_ucb, cur_ucb, float(u_cal[best_idx]), float(u_cal[self._active_niche])
 
@@ -1268,6 +1362,8 @@ class DualProcessAgent:
             init_mean=init_mean,
             action_prior=init_mean_fresh,
             action_prior_weight=eff_pw,
+            constraint_upper=self._active_constraint_t,
+            tensor_descriptor_fn=self.tensor_descriptor_fn,
         )
         self._prev_mppi_mean = mean_plan.detach()
         return action, adapted
@@ -1337,6 +1433,32 @@ class DualProcessAgent:
         self._step += 1
         device, dtype = wm_device, wm_dtype
         w = self.config.online_window
+
+        # Suite A: immediate conformal descriptor feasibility check (+ online violation guard) under active c_max.
+        if (
+            self._active_constraint_np is not None
+            and self._steps_since_check >= w
+            and self._check_online_constraint_violation(s)
+        ):
+            self._ep_infeasible_niches.add(self._active_niche)
+        feasible_mask = self._conformal_feasible_mask()
+        if feasible_mask is not None and not bool(feasible_mask[self._active_niche]):
+            tau_oos = self.config.tau_oos_multiplier * self.calibrator.u_max(w)
+            if self._allow_niche_switch and bool(np.any(feasible_mask)):
+                best_f_idx, min_u_f, _, _, _, _ = self._unpack_ucb_selection(
+                    self._select_niche_ucb_with_scores(
+                        s, tau_oos=tau_oos, feasible_mask=feasible_mask
+                    )
+                )
+                return self._commit_niche_switch(
+                    best_f_idx, s, td_res=None, thresh=None, u_cal_val=min_u_f, t0=t0
+                )
+            if self._allow_system2:
+                self._in_alert = True
+                action, adapted = self._run_s2_plan(s, self._active_niche, device, dtype)
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                return action, StepInfo("system2_ra_mppi", self._active_niche, None, None, None, adapted, elapsed_ms)
+
         on_nominal = self._active_niche == self.nominal_niche
         fast_surprise = self.shift_detector.is_fast_surprise(self._step, on_nominal)
         should_check = (len(self._window) >= w and self._steps_since_check >= w) or (
@@ -1484,8 +1606,10 @@ class DualProcessAgent:
                     or mean_dyn_rmse <= stratum_dyn_q50
                 )
                 tau_oos = self.config.tau_oos_multiplier * self.calibrator.u_max(w)
+                nominal_feasible = feasible_mask is None or bool(feasible_mask[self.nominal_niche])
                 if (
-                    (self._active_niche != self.nominal_niche or self._switched_from_nominal)
+                    nominal_feasible
+                    and (self._active_niche != self.nominal_niche or self._switched_from_nominal)
                     and nominal_physics_restored
                 ):
                     self._post_switch_clean_windows += 1
@@ -1511,7 +1635,9 @@ class DualProcessAgent:
                                     u_cal_val=u_nom,
                                     t0=t0,
                                 )
-                probe_allowed = (not self.config.probe_require_nominal_dyn_clean) or nominal_physics_restored
+                probe_allowed = nominal_feasible and (
+                    (not self.config.probe_require_nominal_dyn_clean) or nominal_physics_restored
+                )
                 if (
                     probe_allowed
                     and self.config.probe_nominal_every_windows > 0
@@ -1624,13 +1750,22 @@ class DualProcessAgent:
 
         tau_oos = self.config.tau_oos_multiplier * self.calibrator.u_max(w)
         exclude_niche = self._active_niche if self.archive_descriptors.shape[0] > 1 else None
-        best_alt_idx, min_u_cal, best_alt_ucb, current_ucb, best_u_cal, current_u_cal = (
-            self._unpack_ucb_selection(
-                self._select_niche_ucb_with_scores(
-                    s, tau_oos=tau_oos, exclude_niche=exclude_niche
-                )
+        if feasible_mask is not None and not bool(np.any(feasible_mask)):
+            best_alt_idx, min_u_cal, best_alt_ucb, current_ucb, best_u_cal, current_u_cal = (
+                self._active_niche,
+                math.inf,
+                -math.inf,
+                0.0,
+                math.inf,
+                math.inf,
             )
-        )
+        else:
+            sel_kw: dict[str, Any] = {"tau_oos": tau_oos, "exclude_niche": exclude_niche}
+            if feasible_mask is not None:
+                sel_kw["feasible_mask"] = feasible_mask
+            best_alt_idx, min_u_cal, best_alt_ucb, current_ucb, best_u_cal, current_u_cal = (
+                self._unpack_ucb_selection(self._select_niche_ucb_with_scores(s, **sel_kw))
+            )
 
         if not self._allow_system2 or (
             self.archive_descriptors.shape[0] > 1

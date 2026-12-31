@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import time
 from collections import deque
+from collections.abc import Callable
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
@@ -33,18 +34,20 @@ from calibqd.config import AgentConfig
 from calibqd.conformal import MondrianEnsembleCalibrator
 from calibqd.detector import _select_ucb_index_with_scores
 from calibqd.mppi import _rollout_warmstart_policy_fast, run_mppi_plan_with_mean
-from calibqd.policy import LatentActor
+from calibqd.policy import BehaviorConditionedPolicy, LatentActor
 from calibqd.world_model import ValueEnsemble
 
 if TYPE_CHECKING:
     from calibqd.qd import PolicySpec
 
 __all__ = [
+    "ActionProjectedPolicyAgent",
     "AlwaysOnMPCBaseline",
     "DirectTakeoverBaseline",
     "MatchedMultiPolicyRouterBaseline",
     "MultiPolicyRouterBaseline",
     "OnlineSGDDynamicsAdapter",
+    "RvSPolicyAgent",
     "SingleElitePolicyAgent",
     "UnadaptedOOSMPPIBaseline",
 ]
@@ -127,6 +130,7 @@ class AlwaysOnMPCBaseline:
         mppi_action_prior_weight: float | None = None,
         receding_blend: float | None = None,
         replan_stride: int | None = None,
+        tensor_descriptor_fn: Callable[[Tensor, Tensor], Tensor] | None = None,
     ) -> None:
         self.world_model = world_model
         self.descriptor = _as_1d_descriptor(descriptor, world_model.desc_dim)
@@ -234,6 +238,24 @@ class AlwaysOnMPCBaseline:
             )
         )
         self._desc_wm_cache: Tensor | None = None
+        self.tensor_descriptor_fn = tensor_descriptor_fn
+        self._active_constraint_t: Tensor | None = None
+
+    def set_constraint(self, constraint_upper: ArrayLike | Tensor | None) -> None:
+        """Set or clear active descriptor upper caps c_max for Constrained SP-MPPI."""
+        if constraint_upper is None:
+            self._active_constraint_t = None
+            return
+        arr = (
+            constraint_upper.detach().cpu().numpy().astype(np.float64).reshape(-1)
+            if isinstance(constraint_upper, Tensor)
+            else np.asarray(constraint_upper, dtype=np.float64).reshape(-1)
+        )
+        if arr.size != self.world_model.desc_dim or np.any(np.isnan(arr)):
+            raise ValueError(f"constraint_upper must have {self.world_model.desc_dim} non-NaN entries.")
+        self._active_constraint_t = (
+            torch.as_tensor(arr, dtype=torch.float32) if bool(np.any(np.isfinite(arr))) else None
+        )
 
     def _descriptor_for(self, device: torch.device, dtype: torch.dtype) -> Tensor:
         if (
@@ -252,6 +274,7 @@ class AlwaysOnMPCBaseline:
         self._prev_mean = None
         self._action_queue.clear()
         self._last_adapted = False
+        self._active_constraint_t = None
 
     def observe_transition(
         self,
@@ -430,6 +453,8 @@ class AlwaysOnMPCBaseline:
             action_prior=a_bc_rollout,
             action_prior_weight=effective_pw,
             noise_sigma=self.mppi_noise_sigma,
+            constraint_upper=self._active_constraint_t,
+            tensor_descriptor_fn=self.tensor_descriptor_fn,
         )
         prev_det = mean_plan.detach()
         prev_det._calibqd_finite = True  # type: ignore[attr-defined]
@@ -457,6 +482,8 @@ class DirectTakeoverBaseline(DualProcessAgent):
         nominal_niche: int = 0,
         use_base_on_nominal: bool = True,
         nominal_policy: nn.Module | None = None,
+        archive_desc_uncertainty: Tensor | None = None,
+        tensor_descriptor_fn: Callable[[Tensor, Tensor], Tensor] | None = None,
     ) -> None:
         patched = replace(config or AgentConfig(), allow_niche_switch=False)
         super().__init__(
@@ -469,6 +496,8 @@ class DirectTakeoverBaseline(DualProcessAgent):
             nominal_niche=nominal_niche,
             use_base_on_nominal=use_base_on_nominal,
             nominal_policy=nominal_policy,
+            archive_desc_uncertainty=archive_desc_uncertainty,
+            tensor_descriptor_fn=tensor_descriptor_fn,
         )
 
 
@@ -636,6 +665,134 @@ class SingleElitePolicyAgent:
         action = action.reshape(self.policy_spec.action_dim)
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         return action, StepInfo("system1", self._active_niche, None, None, None, False, elapsed_ms)
+
+
+class ActionProjectedPolicyAgent:
+    """Hard runtime action-projection baseline over IQL/BC (Suite A anti-triviality check)."""
+
+    def __init__(
+        self,
+        world_model: ValueEnsemble,
+        policy: nn.Module,
+        task: str,
+        action_scale: float = 1.0,
+    ) -> None:
+        self.world_model = world_model
+        self.policy = policy
+        self.task = task.strip().lower()
+        self.action_scale = float(action_scale)
+        self._active_constraint: NDArray[np.float64] | None = None
+
+    def reset_episode(self, initial_niche: int | None = None) -> None:
+        del initial_niche
+        self._active_constraint = None
+
+    def set_constraint(self, constraint_upper: ArrayLike | Tensor | None) -> None:
+        if constraint_upper is None:
+            self._active_constraint = None
+            return
+        arr = (
+            constraint_upper.detach().cpu().numpy().astype(np.float64).reshape(-1)
+            if isinstance(constraint_upper, Tensor)
+            else np.asarray(constraint_upper, dtype=np.float64).reshape(-1)
+        )
+        self._active_constraint = arr if bool(np.any(np.isfinite(arr))) else None
+
+    def observe_transition(self, state: Tensor, action: Tensor, reward: float, next_state: Tensor) -> None:
+        del state, action, reward, next_state
+
+    @torch.no_grad()
+    def act(self, state: Tensor) -> tuple[Tensor, StepInfo]:
+        t0 = time.perf_counter()
+        wm_device, wm_dtype = _world_model_device_dtype(self.world_model)
+        s = _align_flat_tensor(state, self.world_model.state_dim, "state", wm_device, wm_dtype, require_finite=True)
+        bp_dev, bp_dt = _module_device_dtype(self.policy)
+        use_raw = bool(getattr(self.policy, "uses_raw_state", False))
+        s_in = s.unsqueeze(0)
+        if use_raw:
+            s_bp = s_in if (bp_dev is None or (s_in.device == bp_dev and s_in.dtype == bp_dt)) else s_in.to(device=bp_dev, dtype=bp_dt)
+            act = self.policy(s_bp, state=s_bp)
+        else:
+            z_in = self.world_model.encode(s_in, detach=True)
+            z_bp = z_in if (bp_dev is None or (z_in.device == bp_dev and z_in.dtype == bp_dt)) else z_in.to(device=bp_dev, dtype=bp_dt)
+            act = self.policy(z_bp)
+        a = torch.clamp(act.to(device=wm_device, dtype=wm_dtype).reshape(-1), -self.action_scale, self.action_scale)
+
+        c = self._active_constraint
+        if c is not None:
+            if self.task in {"walker2d", "hopper", "halfcheetah", "pen"} and c.size >= 2 and math.isfinite(float(c[1])):
+                c_rms = max(float(c[1]), 0.0)
+                rms = float(torch.sqrt(torch.mean(a * a) + 1e-12).item())
+                if rms > c_rms and rms > 1e-8:
+                    a = a * (c_rms / rms)
+            elif self.task == "ant" and a.numel() >= 8:
+                a = a.clone()
+                # Dim 0: true +x front share (0:4 vs 4:8); Dim 1: true +y left share (2:6 vs 0,1,6,7).
+                if c.size >= 1 and math.isfinite(float(c[0])):
+                    c_fb = min(max(float(c[0]), 1e-3), 1.0 - 1e-3)
+                    r_f = float(torch.sqrt(torch.mean(a[0:4] ** 2) + 1e-12).item())
+                    r_b = float(torch.sqrt(torch.mean(a[4:8] ** 2) + 1e-12).item())
+                    r_f_max = (c_fb / (1.0 - c_fb)) * r_b
+                    if r_f > r_f_max and r_f > 1e-8:
+                        a[0:4] = a[0:4] * (r_f_max / r_f)
+                if c.size >= 2 and math.isfinite(float(c[1])):
+                    c_lr = min(max(float(c[1]), 1e-3), 1.0 - 1e-3)
+                    r_l = float(torch.sqrt(torch.mean(a[2:6] ** 2) + 1e-12).item())
+                    r_r = float(torch.sqrt(torch.mean(torch.cat([a[0:2], a[6:8]]) ** 2) + 1e-12).item())
+                    r_l_max = (c_lr / (1.0 - c_lr)) * r_r
+                    if r_l > r_l_max and r_l > 1e-8:
+                        a[2:6] = a[2:6] * (r_l_max / r_l)
+
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        return a, StepInfo("system1", 0, None, None, None, False, elapsed_ms)
+
+
+class RvSPolicyAgent:
+    """Behavior-Conditioned IQL (RvS) baseline targeting min(d_nom, c_max) with zero QD archive."""
+
+    def __init__(
+        self,
+        world_model: ValueEnsemble,
+        policy: BehaviorConditionedPolicy,
+        nominal_descriptor: ArrayLike | Tensor,
+    ) -> None:
+        self.world_model = world_model
+        self.policy = policy
+        self.nominal_descriptor = _as_1d_descriptor(nominal_descriptor, world_model.desc_dim)
+        self._target_desc: Tensor = self.nominal_descriptor.clone()
+
+    def reset_episode(self, initial_niche: int | None = None) -> None:
+        del initial_niche
+        self._target_desc = self.nominal_descriptor.clone()
+
+    def set_constraint(self, constraint_upper: ArrayLike | Tensor | None) -> None:
+        if constraint_upper is None:
+            self._target_desc = self.nominal_descriptor.clone()
+            return
+        arr = (
+            constraint_upper.detach().cpu().numpy().astype(np.float64).reshape(-1)
+            if isinstance(constraint_upper, Tensor)
+            else np.asarray(constraint_upper, dtype=np.float64).reshape(-1)
+        )
+        nom_np = self.nominal_descriptor.detach().cpu().numpy().astype(np.float64)
+        target_np = np.where(np.isfinite(arr), np.minimum(nom_np, arr), nom_np)
+        self._target_desc = torch.as_tensor(target_np, dtype=torch.float32)
+
+    def observe_transition(self, state: Tensor, action: Tensor, reward: float, next_state: Tensor) -> None:
+        del state, action, reward, next_state
+
+    @torch.no_grad()
+    def act(self, state: Tensor) -> tuple[Tensor, StepInfo]:
+        t0 = time.perf_counter()
+        wm_device, wm_dtype = _world_model_device_dtype(self.world_model)
+        s = _align_flat_tensor(state, self.world_model.state_dim, "state", wm_device, wm_dtype, require_finite=True)
+        p_dev, p_dt = _module_device_dtype(self.policy)
+        dev = wm_device if p_dev is None else p_dev
+        dt = wm_dtype if p_dt is None else p_dt
+        a = self.policy(s.unsqueeze(0).to(device=dev, dtype=dt), self._target_desc.unsqueeze(0).to(device=dev, dtype=dt))
+        action = a.to(device=wm_device, dtype=wm_dtype).reshape(-1)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        return action, StepInfo("system1", 0, None, None, None, False, elapsed_ms)
 
 
 class _EliteBankActor(nn.Module):

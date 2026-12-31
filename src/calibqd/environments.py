@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import math
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass
 from typing import Any
 
@@ -212,6 +212,86 @@ def get_task_perturbations(task: str, suite: str = "all") -> tuple[DynamicsPertu
     raise ValueError(
         f"Unsupported perturbation suite {suite!r}. Expected 'standard', 'moderate', 'faults', 'all', or 'full'."
     )
+
+
+@dataclass(frozen=True)
+class BehaviorConstraint:
+    """Test-time physical behavioral or action-budget constraint (Suite A)."""
+
+    name: str
+    task: str
+    max_desc: tuple[float, ...]
+    onset_step: int = 0
+    window_horizon: int = 25
+
+    def __post_init__(self) -> None:
+        if not self.name:
+            raise ValueError("constraint name must be non-empty.")
+        if not self.max_desc or any(math.isnan(float(v)) for v in self.max_desc):
+            raise ValueError("max_desc must be non-empty with no NaN entries.")
+        if not any(math.isfinite(float(v)) for v in self.max_desc):
+            raise ValueError("max_desc must contain at least one finite cap.")
+        if isinstance(self.onset_step, bool) or self.onset_step < 0:
+            raise ValueError("onset_step must be an integer >= 0.")
+        if isinstance(self.window_horizon, bool) or self.window_horizon < 1:
+            raise ValueError("window_horizon must be an integer >= 1.")
+
+    def descriptor_upper_caps(self) -> tuple[float, ...]:
+        """Convert physical upper caps into exact monotone [0, 1] descriptor-space caps."""
+        from calibqd.datasets import physical_to_descriptor_cap
+
+        return tuple(
+            physical_to_descriptor_cap(self.task, idx, float(val)) if math.isfinite(float(val)) else math.inf
+            for idx, val in enumerate(self.max_desc)
+        )
+
+
+CONSTRAINTS_BY_TASK: Mapping[str, tuple[BehaviorConstraint, ...]] = {
+    "walker2d": (
+        BehaviorConstraint("speed_cap_3.5", "walker2d", (3.5, math.inf), onset_step=0),
+        BehaviorConstraint("sudden_speed_cap_3.5_t150", "walker2d", (3.5, math.inf), onset_step=150),
+        BehaviorConstraint("torque_cap_0.60", "walker2d", (math.inf, 0.60), onset_step=0),
+        BehaviorConstraint("sudden_torque_cap_0.60_t150", "walker2d", (math.inf, 0.60), onset_step=150),
+        BehaviorConstraint("joint_cap_v4.0_u0.62", "walker2d", (4.0, 0.62), onset_step=0),
+    ),
+    "hopper": (
+        BehaviorConstraint("speed_cap_2.4", "hopper", (2.4, math.inf), onset_step=0),
+        BehaviorConstraint("sudden_speed_cap_2.4_t150", "hopper", (2.4, math.inf), onset_step=150),
+        BehaviorConstraint("torque_cap_0.55", "hopper", (math.inf, 0.55), onset_step=0),
+        BehaviorConstraint("sudden_torque_cap_0.55_t150", "hopper", (math.inf, 0.55), onset_step=150),
+        BehaviorConstraint("joint_cap_v2.6_u0.58", "hopper", (2.6, 0.58), onset_step=0),
+    ),
+    "halfcheetah": (
+        BehaviorConstraint("speed_cap_9.0", "halfcheetah", (9.0, math.inf), onset_step=0),
+        BehaviorConstraint("sudden_speed_cap_9.0_t150", "halfcheetah", (9.0, math.inf), onset_step=150),
+        BehaviorConstraint("torque_cap_0.65", "halfcheetah", (math.inf, 0.65), onset_step=0),
+        BehaviorConstraint("sudden_torque_cap_0.65_t150", "halfcheetah", (math.inf, 0.65), onset_step=150),
+        BehaviorConstraint("joint_cap_v10.5_u0.70", "halfcheetah", (10.5, 0.70), onset_step=0),
+    ),
+    "pen": (
+        BehaviorConstraint("pen_speed_cap_2.0", "pen", (2.0, math.inf), onset_step=0),
+        BehaviorConstraint("sudden_pen_speed_cap_2.0_t40", "pen", (2.0, math.inf), onset_step=40),
+        BehaviorConstraint("effort_cap_0.78", "pen", (math.inf, 0.78), onset_step=0),
+        BehaviorConstraint("sudden_effort_cap_0.78_t40", "pen", (math.inf, 0.78), onset_step=40),
+    ),
+    "ant": (
+        # Verified live Ant-v5 qpos0: dim 0 = true +x front share (acts 0..3), dim 1 = true +y left share (acts 2..5).
+        BehaviorConstraint("front_share_cap_0.45", "ant", (0.45, math.inf), onset_step=0),
+        BehaviorConstraint("sudden_front_share_cap_0.45_t150", "ant", (0.45, math.inf), onset_step=150),
+        BehaviorConstraint("left_share_cap_0.45", "ant", (math.inf, 0.45), onset_step=0),
+        BehaviorConstraint("sudden_left_share_cap_0.45_t150", "ant", (math.inf, 0.45), onset_step=150),
+    ),
+}
+
+
+def get_task_constraints(task: str) -> tuple[BehaviorConstraint, ...]:
+    """Return Suite A test-time physical constraints (persistent + sudden onset) for ``task``."""
+    task_key = task.strip().lower()
+    if task_key not in CONSTRAINTS_BY_TASK:
+        raise ValueError(
+            f"Unsupported task {task!r}. Expected one of {tuple(CONSTRAINTS_BY_TASK)}."
+        )
+    return CONSTRAINTS_BY_TASK[task_key]
 
 
 def flatten_observation(obs: Any) -> NDArray[np.float32]:
@@ -634,6 +714,9 @@ class RolloutSummary:
     episode_lengths: tuple[int, ...] = ()
     mean_episode_length: float = 0.0
     premature_termination_rate: float = 0.0
+    constraint_violation_rate: float = 0.0
+    feasibility_weighted_return: float | None = None
+    constrained_return: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize rollout metrics for JSON output, omitting raw initial_states arrays."""
@@ -666,6 +749,8 @@ def evaluate_agent_in_env(
     env_kwargs: Mapping[str, Any] | None = None,
     env: Any | None = None,
     warmup_steps: int = 0,
+    constraint: BehaviorConstraint | None = None,
+    descriptor_fn: Callable[[Any, Any], Any] | None = None,
 ) -> RolloutSummary:
     """Run real perturbed MuJoCo rollouts and collect return, discounted return, end-to-end latency, and routing stats."""
     if num_episodes < 1:
@@ -683,9 +768,25 @@ def evaluate_agent_in_env(
     discounted_returns: list[float] = []
     post_fault_returns: list[float] = []
     episode_lengths: list[int] = []
+    ep_viol_rates: list[float] = []
+    ep_fwr: list[float] = []
+    ep_constrained_returns: list[float] = []
     premature_terminations = 0
     initial_states: list[NDArray[np.float32]] = []
     fault_onset = int(perturbation.fault_onset_step)
+    c_caps_np: NDArray[np.float64] | None = (
+        np.asarray(constraint.descriptor_upper_caps(), dtype=np.float64)
+        if constraint is not None
+        else None
+    )
+    c_onset = int(constraint.onset_step) if constraint is not None else 0
+    c_win = int(constraint.window_horizon) if constraint is not None else 25
+    set_constraint_fn = getattr(agent, "set_constraint", None)
+    has_set_constraint = callable(set_constraint_fn)
+    if constraint is not None and descriptor_fn is None:
+        from calibqd.datasets import get_task_hooks
+
+        descriptor_fn, _ = get_task_hooks(constraint.task)
     mode_counts: dict[str, int] = {}
     total_steps = 0
     total_act_ms = 0.0
@@ -749,14 +850,21 @@ def evaluate_agent_in_env(
             ep_return = 0.0
             ep_disc_return = 0.0
             ep_post_fault = 0.0
+            ep_pre_onset_return = 0.0
             ep_steps = 0
             ep_terminated = False
             discount = 1.0
+            active_obs: list[NDArray[np.float32]] = []
+            active_acts: list[NDArray[np.float32]] = []
+            active_rews: list[float] = []
             obs_tensor = torch.as_tensor(obs_np, dtype=torch.float32, device=device)
             if bool(np.all(np.isfinite(obs_np))):
                 obs_tensor._calibqd_finite = True  # type: ignore[attr-defined]
 
             for step_idx in range(max_steps):
+                if constraint is not None and has_set_constraint and step_idx == c_onset:
+                    assert c_caps_np is not None
+                    set_constraint_fn(c_caps_np)
                 if is_cuda:
                     torch.cuda.synchronize(device)
                 t0 = time.perf_counter()
@@ -800,6 +908,13 @@ def evaluate_agent_in_env(
                 ep_steps += 1
                 if step_idx >= fault_onset:
                     ep_post_fault += reward_f
+                if constraint is not None:
+                    if step_idx < c_onset:
+                        ep_pre_onset_return += reward_f
+                    else:
+                        active_obs.append(obs_np.copy())
+                        active_acts.append(action_np.copy())
+                        active_rews.append(reward_f)
                 discount *= gamma
                 total_steps += 1
                 mode = _extract_mode(info)
@@ -816,6 +931,7 @@ def evaluate_agent_in_env(
                     ep_terminated = bool(terminated)
                     break
                 assert next_obs_tensor is not None
+                obs_np = next_obs_np
                 obs_tensor = next_obs_tensor
 
             episode_returns.append(ep_return)
@@ -825,6 +941,35 @@ def evaluate_agent_in_env(
                 premature_terminations += 1
             if fault_onset > 0:
                 post_fault_returns.append(ep_post_fault)
+            if constraint is not None and c_caps_np is not None and descriptor_fn is not None:
+                if active_acts:
+                    obs_arr = np.stack(active_obs, axis=0)
+                    act_arr = np.stack(active_acts, axis=0)
+                    n_act = int(act_arr.shape[0])
+                    finite_dims = np.isfinite(c_caps_np)
+                    n_wins = 0
+                    n_viol = 0
+                    feasible_rew = ep_pre_onset_return
+                    for w_start in range(0, n_act, c_win):
+                        w_end = min(w_start + c_win, n_act)
+                        d_win = np.asarray(
+                            descriptor_fn(obs_arr[w_start:w_end], act_arr[w_start:w_end]),
+                            dtype=np.float64,
+                        ).reshape(-1)
+                        violated = bool(np.any(d_win[finite_dims] > c_caps_np[finite_dims] + 1e-6))
+                        n_wins += 1
+                        if violated:
+                            n_viol += 1
+                        else:
+                            feasible_rew += float(sum(active_rews[w_start:w_end]))
+                    v_rate = float(n_viol / max(n_wins, 1))
+                else:
+                    v_rate = 0.0
+                    feasible_rew = ep_return
+                ep_viol_rates.append(v_rate)
+                # Sign-safe feasibility-weighted return: equals R*(1-v) for R>=0 and penalizes violations when R<0.
+                ep_fwr.append(float(ep_return - abs(ep_return) * v_rate))
+                ep_constrained_returns.append(float(feasible_rew))
     finally:
         if owns_env:
             active_env.close()
@@ -835,7 +980,7 @@ def evaluate_agent_in_env(
     mean_act_ms = total_act_ms / denom
     mean_observe_ms = total_observe_ms / denom
     return RolloutSummary(
-        perturbation=perturbation.name,
+        perturbation=constraint.name if constraint is not None else perturbation.name,
         episode_returns=tuple(float(v) for v in episode_returns),
         mean_return=float(np.mean(returns_arr)),
         std_return=float(np.std(returns_arr, ddof=1)) if returns_arr.size > 1 else 0.0,
@@ -865,5 +1010,20 @@ def evaluate_agent_in_env(
             float(premature_terminations / len(episode_lengths))
             if episode_lengths
             else 0.0
+        ),
+        constraint_violation_rate=(
+            float(np.mean(np.asarray(ep_viol_rates, dtype=np.float64)))
+            if ep_viol_rates
+            else 0.0
+        ),
+        feasibility_weighted_return=(
+            float(np.mean(np.asarray(ep_fwr, dtype=np.float64)))
+            if ep_fwr
+            else None
+        ),
+        constrained_return=(
+            float(np.mean(np.asarray(ep_constrained_returns, dtype=np.float64)))
+            if ep_constrained_returns
+            else None
         ),
     )

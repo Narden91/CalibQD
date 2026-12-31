@@ -18,6 +18,7 @@ import torch
 
 from calibqd import (
     STANDARD_PERTURBATIONS,
+    ActionProjectedPolicyAgent,
     AlwaysOnMPCBaseline,
     CalibQDConfig,
     CoupledFeatureRidgeAdapter,
@@ -28,17 +29,20 @@ from calibqd import (
     MatchedMultiPolicyRouterBaseline,
     MultiPolicyRouterBaseline,
     OnlineSGDDynamicsAdapter,
+    RvSPolicyAgent,
     SingleElitePolicyAgent,
     UnadaptedOOSMPPIBaseline,
     ValueEnsemble,
     bootstrap_ci,
     compute_bc_descriptor,
     compute_bootstrapped_td_targets,
+    compute_elite_descriptor_uncertainty,
     distill_archive,
     evaluate_agent_in_env,
     evaluate_uncertainty_ranking,
     evolve_repertoire,
     fit_calibrators,
+    get_task_constraints,
     get_task_hooks,
     get_tensor_descriptor_fn,
     load_minari_episodes,
@@ -49,9 +53,13 @@ from calibqd import (
     sample_uniform_state_actions,
     sample_uniform_states,
     sample_uniform_transitions,
+    sample_uniform_transitions_with_descriptors,
     set_seed,
     split_episodes,
     train_base_bc_policy,
+    train_iql_policy,
+    train_mobile_mopo_policy,
+    train_rvs_policy,
     train_td3bc_policy,
     train_world_model,
 )
@@ -62,13 +70,19 @@ from calibqd.checkpoints import (
     load_actor_stage,
     load_archive_stage,
     load_calibrators_stage,
+    load_iql_stage,
+    load_mobile_mopo_stage,
     load_priors_stage,
+    load_rvs_stage,
     load_td3bc_stage,
     load_world_model_stage,
     save_actor_stage,
     save_archive_stage,
     save_calibrators_stage,
+    save_iql_stage,
+    save_mobile_mopo_stage,
     save_priors_stage,
+    save_rvs_stage,
     save_td3bc_stage,
     save_world_model_stage,
 )
@@ -242,7 +256,12 @@ def run_single_seed(
     fp_wm = fps["world_model"]
     fp_cal = fps["calibrators"]
     fp_priors = fps["priors"]
+    fp_iql = fps["iql"]
+    fp_rvs = fps["rvs"]
+    fp_mobile = fps["mobile_mopo"]
     fp_td3bc = fps["td3bc"]
+    nom_policy_type = str(p_cfg.get("nominal_policy_type", "bc")).strip().lower()
+    use_stage1_baselines = bool(p_cfg.get("stage1_baselines", False))
 
     # --- Stage 2: World Model ---
     wm = None if stage_dir is None else load_world_model_stage(stage_dir, fp_wm, device)
@@ -292,6 +311,7 @@ def run_single_seed(
             sources=cal_sources,
             val_episodes=wm_val_eps,
             use_mc_targets_for_horizon=True,
+            tensor_descriptor_fn=tensor_desc_fn,
         )
         if stage_dir is not None:
             save_calibrators_stage(
@@ -323,16 +343,16 @@ def run_single_seed(
         )
     calibrator = calibrators[resolved_uncertainty_source]
 
-    # --- Stage 3b: Decoupled BC Priors (pi_nom + pi_prior) ---
+    # --- Stage 3b: Decoupled BC Priors (pi_bc + pi_prior) and optional Tier-1 IQL ---
     priors_loaded = None if stage_dir is None else load_priors_stage(stage_dir, fp_priors, device)
     if priors_loaded is not None:
-        nominal_policy, prior_policy = priors_loaded
+        bc_policy, prior_policy = priors_loaded
     else:
         bc_eps = filter_top_return_episodes(wm_train_eps, top_quantile=nom_top_q)
         bc_s_np, bc_a_np = sample_uniform_state_actions(
             bc_eps, max_samples=nom_max_samples, rng=np.random.default_rng(seed + 7)
         )
-        nominal_policy, _ = train_base_bc_policy(
+        bc_policy, _ = train_base_bc_policy(
             wm,
             torch.as_tensor(bc_s_np, dtype=torch.float32, device=device),
             torch.as_tensor(bc_a_np, dtype=torch.float32, device=device),
@@ -376,8 +396,42 @@ def run_single_seed(
         )
         if stage_dir is not None:
             save_priors_stage(
-                stage_dir, nominal_policy, prior_policy, fp_priors, metadata={"task": task, "seed": seed}
+                stage_dir, bc_policy, prior_policy, fp_priors, metadata={"task": task, "seed": seed}
             )
+
+    iql_policy = None
+    if nom_policy_type == "iql" or use_stage1_baselines:
+        iql_policy = None if stage_dir is None else load_iql_stage(stage_dir, fp_iql, device)
+        if iql_policy is None:
+            iql_max_samples = int(p_cfg.get("iql_max_samples", nom_max_samples))
+            tr_s, tr_a, tr_r, tr_ns, tr_d = sample_uniform_transitions(
+                wm_train_eps,
+                max_samples=iql_max_samples,
+                rng=np.random.default_rng(seed + 51),
+                ignore_timeouts=True,
+            )
+            iql_policy, _ = train_iql_policy(
+                wm,
+                tr_s,
+                tr_a,
+                tr_r,
+                tr_ns,
+                tr_d,
+                hidden_dim=int(p_cfg.get("iql_hidden_dim", nom_hidden_dim)),
+                num_steps=int(p_cfg.get("iql_num_steps", 40_000)),
+                batch_size=int(p_cfg.get("iql_batch_size", 256)),
+                lr=float(p_cfg.get("iql_lr", 3e-4)),
+                actor_lr=float(p_cfg.get("iql_actor_lr", 5e-4)),
+                gamma=gamma,
+                expectile=float(p_cfg.get("iql_expectile", 0.7)),
+                actor_mode=str(p_cfg.get("iql_actor_mode", "ddpg_bc")),
+                q_alpha=float(p_cfg.get("iql_q_alpha", 0.5)),
+                beta=float(p_cfg.get("iql_beta", 3.0)),
+                seed=seed,
+            )
+            if stage_dir is not None:
+                save_iql_stage(stage_dir, iql_policy, fp_iql, metadata={"task": task, "seed": seed})
+    nominal_policy = iql_policy if (nom_policy_type == "iql" and iql_policy is not None) else bc_policy
 
     # --- Stage 4: QD Archive ---
     if resolved_uncertainty_source != uncertainty_source:
@@ -396,6 +450,8 @@ def run_single_seed(
         )
     fp_archive = fps["archive"]
     fp_actor = fps["actor"]
+    fp_archive_uncal = fps["archive_uncal"]
+    fp_actor_uncal = fps["actor_uncal"]
     qd_cfg_eff = cfg_seed.qd
     if qd_cfg_eff.auto_desc_ranges:
         if horizon_matched_desc_ranges:
@@ -408,30 +464,32 @@ def run_single_seed(
         else:
             fitted_ranges = compute_train_desc_ranges(wm_train_eps)
         qd_cfg_eff = replace(qd_cfg_eff, desc_ranges=fitted_ranges)
+    start_states = torch.as_tensor(
+        sample_initial_states(wm_train_eps, count=qd_start_states_count, rng=np.random.default_rng(seed + 8)),
+        dtype=torch.float32,
+        device=device,
+    )
+    mid_states_t: torch.Tensor | None = None
+    if qd_use_mid_states:
+        mid_states_t = torch.as_tensor(
+            sample_mixed_states(
+                wm_train_eps,
+                count=qd_mid_states_count,
+                horizon=h,
+                rng=np.random.default_rng(seed + 9),
+            ),
+            dtype=torch.float32,
+            device=device,
+        )
     archive_loaded = None if stage_dir is None else load_archive_stage(stage_dir, fp_archive)
     if archive_loaded is not None:
         sols = archive_loaded["solutions"]
         descs = archive_loaded["descriptors"]
         objs = archive_loaded["objectives"]
         c_bc_np = archive_loaded["bc_descriptor"]
+        u_desc_elites = archive_loaded.get("desc_uncertainty")
+        u_desc_nom = archive_loaded.get("bc_desc_uncertainty")
     else:
-        start_states = torch.as_tensor(
-            sample_initial_states(wm_train_eps, count=qd_start_states_count, rng=np.random.default_rng(seed + 8)),
-            dtype=torch.float32,
-            device=device,
-        )
-        mid_states_t: torch.Tensor | None = None
-        if qd_use_mid_states:
-            mid_states_t = torch.as_tensor(
-                sample_mixed_states(
-                    wm_train_eps,
-                    count=qd_mid_states_count,
-                    horizon=h,
-                    rng=np.random.default_rng(seed + 9),
-                ),
-                dtype=torch.float32,
-                device=device,
-            )
         qd, hist = evolve_repertoire(
             wm,
             calibrator,
@@ -467,6 +525,21 @@ def run_single_seed(
                 base_policy=nominal_policy,
             )
         c_bc_np = np.asarray(raw_c_bc, dtype=np.float32).reshape(-1)
+        zero_sol = np.zeros((1, policy_spec.param_dim), dtype=np.float64)
+        b_nom_upper, u_desc_nom_2d = compute_elite_descriptor_uncertainty(
+            wm, calibrator, zero_sol, start_states, policy_spec, h, tensor_desc_fn,
+            uncertainty_source=resolved_uncertainty_source, base_policy=nominal_policy, mid_states=mid_states_t,
+        )
+        # Fold any steady-state mid_states excess into effective upper bound so LatentActor keeps exact distilled c.
+        u_desc_nom = (u_desc_nom_2d[0] + np.maximum(b_nom_upper[0] - c_bc_np.astype(np.float64), 0.0)).astype(np.float32)
+        if sols.shape[0] > 0:
+            b_el_upper, u_desc_el_raw = compute_elite_descriptor_uncertainty(
+                wm, calibrator, sols, start_states, policy_spec, h, tensor_desc_fn,
+                uncertainty_source=resolved_uncertainty_source, base_policy=prior_policy, mid_states=mid_states_t,
+            )
+            u_desc_elites = u_desc_el_raw + np.maximum(b_el_upper - np.asarray(descs, dtype=np.float64), 0.0)
+        else:
+            u_desc_elites = np.zeros((0, desc_dim), dtype=np.float64)
         if stage_dir is not None:
             save_archive_stage(
                 stage_dir,
@@ -484,8 +557,32 @@ def run_single_seed(
                     "threshold_min": hist.get("threshold_min"),
                 },
                 metadata={"task": task, "seed": seed, "uncertainty_source": resolved_uncertainty_source},
+                desc_uncertainty=u_desc_elites,
+                bc_desc_uncertainty=u_desc_nom,
             )
+    if u_desc_nom is None:
+        b_nom_upper, u_desc_nom_2d = compute_elite_descriptor_uncertainty(
+            wm, calibrator, np.zeros((1, policy_spec.param_dim), dtype=np.float64),
+            start_states, policy_spec, h, tensor_desc_fn,
+            uncertainty_source=resolved_uncertainty_source, base_policy=nominal_policy, mid_states=mid_states_t,
+        )
+        u_desc_nom = (u_desc_nom_2d[0] + np.maximum(b_nom_upper[0] - c_bc_np.astype(np.float64), 0.0)).astype(np.float32)
+    if u_desc_elites is None:
+        if sols.shape[0] > 0:
+            b_el_upper, u_desc_el_raw = compute_elite_descriptor_uncertainty(
+                wm, calibrator, sols, start_states, policy_spec, h, tensor_desc_fn,
+                uncertainty_source=resolved_uncertainty_source, base_policy=prior_policy, mid_states=mid_states_t,
+            )
+            u_desc_elites = u_desc_el_raw + np.maximum(b_el_upper - np.asarray(descs, dtype=np.float64), 0.0)
+        else:
+            u_desc_elites = np.zeros((0, desc_dim), dtype=np.float64)
     c_bc_t = torch.as_tensor(c_bc_np, dtype=torch.float32, device=device)
+    archive_u_desc_np = (
+        np.concatenate([np.asarray(u_desc_nom, dtype=np.float32)[None, :], np.asarray(u_desc_elites, dtype=np.float32)], axis=0)
+        if sols.shape[0] > 0
+        else np.asarray(u_desc_nom, dtype=np.float32)[None, :]
+    )
+    archive_u_desc_t = torch.as_tensor(archive_u_desc_np, dtype=torch.float32, device=device)
 
     # --- Stage 5: Distilled Latent Actor ---
     actor_loaded = (
@@ -567,104 +664,246 @@ def run_single_seed(
             nominal_niche=0,
             use_base_on_nominal=True,
             nominal_policy=nominal_policy,
+            archive_desc_uncertainty=archive_u_desc_t,
+            tensor_descriptor_fn=tensor_desc_fn,
         )
-    agents: dict[str, Any] = {
-        "calibqd": calibqd_agent,
-        "bc_base": SingleElitePolicyAgent(wm, zero_param, policy_spec, niche_index=0, base_policy=nominal_policy),
-        "direct_takeover": DirectTakeoverBaseline(
-            actor, wm, calibrator, archive_descs_t, cfg_seed.agent, resolved_uncertainty_source,
-            nominal_niche=0, use_base_on_nominal=True, nominal_policy=nominal_policy,
-        ),
-        "unadapted_oos_mppi": UnadaptedOOSMPPIBaseline(
-            actor, wm, calibrator, archive_descs_t, cfg_seed.agent, resolved_uncertainty_source,
-            nominal_niche=0, use_base_on_nominal=True, nominal_policy=nominal_policy,
-        ),
-        "always_on_mpc": AlwaysOnMPCBaseline(
-            wm,
-            top_desc,
-            cfg_seed.agent,
-            beta_uncertainty=0.0,
-            adapt_residual=False,
-            base_policy=nominal_policy,
-            warmstart_from_base=True,
-            receding_horizon=True,
-            mppi_horizon=ao_horizon,
-            mppi_samples=ao_samples,
-            mppi_iterations=ao_iters,
-            mppi_noise_sigma=ao_sigma,
-            mppi_action_prior_weight=ao_prior_w,
-            receding_blend=ao_blend,
-            replan_stride=ao_stride,
-        ),
-        "soda_mpc_style": AlwaysOnMPCBaseline(
-            wm,
-            top_desc,
-            cfg_seed.agent,
-            beta_uncertainty=cfg_seed.agent.mppi_beta_uncertainty,
-            adapt_residual=False,
-            base_policy=nominal_policy,
-            warmstart_from_base=True,
-            receding_horizon=True,
-            mppi_horizon=ao_horizon,
-            mppi_samples=ao_samples,
-            mppi_iterations=ao_iters,
-            mppi_noise_sigma=ao_sigma,
-            mppi_action_prior_weight=ao_prior_w,
-            receding_blend=ao_blend,
-            replan_stride=ao_stride,
-        ),
-        "always_on_ra_mppi": AlwaysOnMPCBaseline(
-            wm,
-            top_desc,
-            cfg_seed.agent,
-            beta_uncertainty=cfg_seed.agent.mppi_beta_uncertainty,
-            adapt_residual=True,
-            base_policy=nominal_policy,
-            warmstart_from_base=True,
-            receding_horizon=True,
-            mppi_horizon=ao_horizon,
-            mppi_samples=ao_samples,
-            mppi_iterations=ao_iters,
-            mppi_noise_sigma=ao_sigma,
-            mppi_action_prior_weight=ao_prior_w,
-            receding_blend=ao_blend,
-            replan_stride=ao_stride,
-        ),
-    }
-    reuse_mpr_from_calibqd = bool(include_extended_baselines and use_bank and sols.shape[0] > 0)
-    reuse_sp_mppi_from_soda = bool(include_extended_baselines and ao_stride == 1)
-    if sols.shape[0] > 0:
-        agents["multi_policy_router"] = MultiPolicyRouterBaseline(
-            wm, elites_with_bc, descs_with_bc, policy_spec, calibrator, cfg_seed.agent, resolved_uncertainty_source, allow_system2=True, base_policy=prior_policy, nominal_policy=nominal_policy,
+    if use_stage1_baselines:
+        agents: dict[str, Any] = {
+            "calibqd": calibqd_agent,
+            "bc_base": SingleElitePolicyAgent(wm, zero_param, policy_spec, niche_index=0, base_policy=bc_policy),
+            "iql_base": SingleElitePolicyAgent(wm, zero_param, policy_spec, niche_index=0, base_policy=nominal_policy),
+            "action_projected_iql": ActionProjectedPolicyAgent(
+                wm, nominal_policy, task=task, action_scale=policy_spec.action_scale
+            ),
+            "direct_takeover": DirectTakeoverBaseline(
+                actor, wm, calibrator, archive_descs_t, cfg_seed.agent, resolved_uncertainty_source,
+                nominal_niche=0, use_base_on_nominal=True, nominal_policy=nominal_policy,
+                archive_desc_uncertainty=archive_u_desc_t, tensor_descriptor_fn=tensor_desc_fn,
+            ),
+            "constrained_sp_mppi": AlwaysOnMPCBaseline(
+                wm,
+                top_desc,
+                cfg_seed.agent,
+                beta_uncertainty=cfg_seed.agent.mppi_beta_uncertainty,
+                adapt_residual=False,
+                base_policy=nominal_policy,
+                warmstart_from_base=True,
+                receding_horizon=True,
+                mppi_horizon=ao_horizon,
+                mppi_samples=ao_samples,
+                mppi_iterations=ao_iters,
+                mppi_noise_sigma=ao_sigma,
+                mppi_action_prior_weight=ao_prior_w,
+                receding_blend=ao_blend,
+                replan_stride=1,
+                tensor_descriptor_fn=tensor_desc_fn,
+            ),
+        }
+        # Behavior-Conditioned IQL (RvS) baseline (cached rvs.pt).
+        rvs_pol = None if stage_dir is None else load_rvs_stage(stage_dir, fp_rvs, device)
+        if rvs_pol is None:
+            rvs_s, rvs_a, rvs_r, rvs_ns, rvs_d, rvs_desc = sample_uniform_transitions_with_descriptors(
+                wm_train_eps,
+                max_samples=int(p_cfg.get("rvs_max_samples", nom_max_samples)),
+                rng=np.random.default_rng(seed + 61),
+                horizon=h,
+                descriptor_fn=descriptor_fn,
+                ignore_timeouts=True,
+            )
+            rvs_pol, _ = train_rvs_policy(
+                wm, rvs_s, rvs_a, rvs_r, rvs_ns, rvs_d, rvs_desc,
+                hidden_dim=int(p_cfg.get("rvs_hidden_dim", nom_hidden_dim)),
+                num_steps=int(p_cfg.get("rvs_num_steps", 25_000)),
+                batch_size=int(p_cfg.get("rvs_batch_size", 256)),
+                gamma=gamma,
+                expectile=float(p_cfg.get("iql_expectile", 0.7)),
+                beta=float(p_cfg.get("iql_beta", 3.0)),
+                seed=seed,
+            )
+            if stage_dir is not None:
+                save_rvs_stage(stage_dir, rvs_pol, fp_rvs, metadata={"task": task, "seed": seed})
+        agents["rvs_iql"] = RvSPolicyAgent(wm, rvs_pol, nominal_descriptor=c_bc_np)
+
+        # MOBILE / MOPO offline uncertainty-penalized MBRL baseline on shared ValueEnsemble (cached mobile_mopo.pt).
+        mopo_pol = None if stage_dir is None else load_mobile_mopo_stage(stage_dir, fp_mobile, device)
+        if mopo_pol is None:
+            m_s, m_a, m_r, m_ns, m_d = sample_uniform_transitions(
+                wm_train_eps,
+                max_samples=int(p_cfg.get("mobile_max_samples", nom_max_samples)),
+                rng=np.random.default_rng(seed + 71),
+                ignore_timeouts=True,
+            )
+            mopo_pol, _ = train_mobile_mopo_policy(
+                wm, m_s, m_a, m_r, m_ns, m_d,
+                base_policy=nominal_policy,
+                hidden_dim=int(p_cfg.get("mobile_hidden_dim", nom_hidden_dim)),
+                num_steps=int(p_cfg.get("mobile_num_steps", 30_000)),
+                batch_size=int(p_cfg.get("mobile_batch_size", 256)),
+                rollout_horizon=int(p_cfg.get("mobile_rollout_horizon", 5)),
+                num_rollout_starts=int(p_cfg.get("mobile_num_rollout_starts", 4096)),
+                penalty_coef=float(p_cfg.get("mobile_penalty_coef", 1.0)),
+                gamma=gamma,
+                seed=seed,
+            )
+            if stage_dir is not None:
+                save_mobile_mopo_stage(stage_dir, mopo_pol, fp_mobile, metadata={"task": task, "seed": seed})
+        agents["mobile_mopo"] = SingleElitePolicyAgent(wm, zero_param, policy_spec, niche_index=0, base_policy=mopo_pol)
+
+        # Uncalibrated Offline QD (DCG-ME-style unpenalized CMA-MAE, isolates Pillar 1).
+        uncal_arch = None if stage_dir is None else load_archive_stage(stage_dir, fp_archive_uncal, filename_prefix="uncal_")
+        if uncal_arch is not None:
+            sols_u = uncal_arch["solutions"]
+            descs_u = uncal_arch["descriptors"]
+            c_bc_u_np = uncal_arch["bc_descriptor"]
+        else:
+            qd_u, hist_u = evolve_repertoire(
+                wm, calibrator, start_states, policy_spec, tensor_desc_fn, qd_cfg_eff, h,
+                seed=seed, uncertainty_source=resolved_uncertainty_source, unpenalized=True,
+                threshold_min=None, require_state_anchor=wm.state_delta_anchor is not None,
+                base_policy=prior_policy, nominal_policy=nominal_policy, mid_states=mid_states_t,
+            )
+            sols_u, descs_u, objs_u = qd_u.elites()
+            if sols_u.shape[0] > 0:
+                ord_u = np.argsort(objs_u)[::-1]
+                sols_u, descs_u, objs_u = sols_u[ord_u], descs_u[ord_u], objs_u[ord_u]
+            c_bc_u_np = np.asarray(hist_u.get("bc_descriptor", c_bc_np), dtype=np.float32).reshape(-1)
+            if stage_dir is not None:
+                save_archive_stage(
+                    stage_dir, sols_u, descs_u, objs_u, c_bc_u_np, policy_spec, fp_archive_uncal,
+                    metadata={"task": task, "seed": seed, "unpenalized": True}, filename_prefix="uncal_",
+                )
+        actor_u_loaded = (
+            None if stage_dir is None else load_actor_stage(stage_dir, fp_actor_uncal, device, base_policy=prior_policy, filename_prefix="uncal_")
         )
-        if include_extended_baselines:
-            if not reuse_mpr_from_calibqd:
-                agents["mpr_matched"] = MatchedMultiPolicyRouterBaseline(
-                    wm,
-                    elites_with_bc,
-                    descs_with_bc,
-                    policy_spec,
-                    calibrator,
-                    cfg_seed.agent,
-                    resolved_uncertainty_source,
-                    nominal_niche=0,
-                    use_base_on_nominal=True,
-                    base_policy=prior_policy,
-                    nominal_policy=nominal_policy,
-                )
-            if use_bank:
-                agents["calibqd_distilled"] = DualProcessAgent(
-                    actor,
-                    wm,
-                    calibrator,
-                    archive_descs_t,
-                    cfg_seed.agent,
-                    resolved_uncertainty_source,
-                    nominal_niche=0,
-                    use_base_on_nominal=True,
-                    nominal_policy=nominal_policy,
-                )
-    if include_extended_baselines:
+        if actor_u_loaded is not None:
+            actor_u, archive_descs_u_t = actor_u_loaded
+        else:
+            actor_u = LatentActor(
+                cfg_seed.world_model.latent_dim, desc_dim, action_dim, cfg_seed.world_model.hidden_dim,
+                base_policy=prior_policy, residual_scale=policy_spec.residual_scale,
+            ).to(device)
+            distill_states_u = torch.as_tensor(
+                sample_uniform_states(wm_train_eps, max_states=distill_max_states, rng=np.random.default_rng(seed + 6)),
+                dtype=torch.float32, device=device,
+            )
+            c_bc_u_t = torch.as_tensor(c_bc_u_np, dtype=torch.float32, device=device)
+            if sols_u.shape[0] > 0:
+                distill_archive(actor_u, wm, sols_u, descs_u, distill_states_u, policy_spec, cfg_seed.train, seed=seed, base_policy=prior_policy)
+                archive_descs_u_t = torch.cat([c_bc_u_t.unsqueeze(0), torch.as_tensor(descs_u, dtype=torch.float32, device=device)], dim=0)
+            else:
+                archive_descs_u_t = c_bc_u_t.unsqueeze(0)
+            if stage_dir is not None:
+                save_actor_stage(stage_dir, actor_u, archive_descs_u_t, fp_actor_uncal, metadata={"task": task, "seed": seed}, filename_prefix="uncal_")
+        uncal_agent_cfg = replace(cfg_seed.agent, use_conformal_desc_filter=False, ucb_beta_val=0.0)
+        agents["uncalibrated_qd"] = DualProcessAgent(
+            actor_u, wm, calibrator, archive_descs_u_t, uncal_agent_cfg, resolved_uncertainty_source,
+            nominal_niche=0, use_base_on_nominal=True, nominal_policy=nominal_policy,
+            tensor_descriptor_fn=tensor_desc_fn,
+        )
+        reuse_mpr_from_calibqd = False
+        reuse_sp_mppi_from_soda = False
+    else:
+        agents = {
+            "calibqd": calibqd_agent,
+            "bc_base": SingleElitePolicyAgent(wm, zero_param, policy_spec, niche_index=0, base_policy=nominal_policy),
+            "direct_takeover": DirectTakeoverBaseline(
+                actor, wm, calibrator, archive_descs_t, cfg_seed.agent, resolved_uncertainty_source,
+                nominal_niche=0, use_base_on_nominal=True, nominal_policy=nominal_policy,
+                archive_desc_uncertainty=archive_u_desc_t, tensor_descriptor_fn=tensor_desc_fn,
+            ),
+            "unadapted_oos_mppi": UnadaptedOOSMPPIBaseline(
+                actor, wm, calibrator, archive_descs_t, cfg_seed.agent, resolved_uncertainty_source,
+                nominal_niche=0, use_base_on_nominal=True, nominal_policy=nominal_policy,
+            ),
+            "always_on_mpc": AlwaysOnMPCBaseline(
+                wm,
+                top_desc,
+                cfg_seed.agent,
+                beta_uncertainty=0.0,
+                adapt_residual=False,
+                base_policy=nominal_policy,
+                warmstart_from_base=True,
+                receding_horizon=True,
+                mppi_horizon=ao_horizon,
+                mppi_samples=ao_samples,
+                mppi_iterations=ao_iters,
+                mppi_noise_sigma=ao_sigma,
+                mppi_action_prior_weight=ao_prior_w,
+                receding_blend=ao_blend,
+                replan_stride=ao_stride,
+                tensor_descriptor_fn=tensor_desc_fn,
+            ),
+            "soda_mpc_style": AlwaysOnMPCBaseline(
+                wm,
+                top_desc,
+                cfg_seed.agent,
+                beta_uncertainty=cfg_seed.agent.mppi_beta_uncertainty,
+                adapt_residual=False,
+                base_policy=nominal_policy,
+                warmstart_from_base=True,
+                receding_horizon=True,
+                mppi_horizon=ao_horizon,
+                mppi_samples=ao_samples,
+                mppi_iterations=ao_iters,
+                mppi_noise_sigma=ao_sigma,
+                mppi_action_prior_weight=ao_prior_w,
+                receding_blend=ao_blend,
+                replan_stride=ao_stride,
+                tensor_descriptor_fn=tensor_desc_fn,
+            ),
+            "always_on_ra_mppi": AlwaysOnMPCBaseline(
+                wm,
+                top_desc,
+                cfg_seed.agent,
+                beta_uncertainty=cfg_seed.agent.mppi_beta_uncertainty,
+                adapt_residual=True,
+                base_policy=nominal_policy,
+                warmstart_from_base=True,
+                receding_horizon=True,
+                mppi_horizon=ao_horizon,
+                mppi_samples=ao_samples,
+                mppi_iterations=ao_iters,
+                mppi_noise_sigma=ao_sigma,
+                mppi_action_prior_weight=ao_prior_w,
+                receding_blend=ao_blend,
+                replan_stride=ao_stride,
+                tensor_descriptor_fn=tensor_desc_fn,
+            ),
+        }
+        reuse_mpr_from_calibqd = bool(include_extended_baselines and use_bank and sols.shape[0] > 0)
+        reuse_sp_mppi_from_soda = bool(include_extended_baselines and ao_stride == 1)
+        if sols.shape[0] > 0:
+            agents["multi_policy_router"] = MultiPolicyRouterBaseline(
+                wm, elites_with_bc, descs_with_bc, policy_spec, calibrator, cfg_seed.agent, resolved_uncertainty_source, allow_system2=True, base_policy=prior_policy, nominal_policy=nominal_policy,
+            )
+            if include_extended_baselines:
+                if not reuse_mpr_from_calibqd:
+                    agents["mpr_matched"] = MatchedMultiPolicyRouterBaseline(
+                        wm,
+                        elites_with_bc,
+                        descs_with_bc,
+                        policy_spec,
+                        calibrator,
+                        cfg_seed.agent,
+                        resolved_uncertainty_source,
+                        nominal_niche=0,
+                        use_base_on_nominal=True,
+                        base_policy=prior_policy,
+                        nominal_policy=nominal_policy,
+                    )
+                if use_bank:
+                    agents["calibqd_distilled"] = DualProcessAgent(
+                        actor,
+                        wm,
+                        calibrator,
+                        archive_descs_t,
+                        cfg_seed.agent,
+                        resolved_uncertainty_source,
+                        nominal_niche=0,
+                        use_base_on_nominal=True,
+                        nominal_policy=nominal_policy,
+                    )
+    if include_extended_baselines and not use_stage1_baselines:
         delta_std = wm.state_delta_anchor.delta_std if wm.state_delta_anchor is not None else None
         agents["calibqd_online_sgd"] = DualProcessAgent(
             actor,
@@ -757,15 +996,25 @@ def run_single_seed(
             nominal_policy=td3_pol,
         )
 
-    perturbations = get_task_perturbations(task, suite=perturbation_suite)
-    if perturbation_suite.strip().lower() == "standard":
+    suite_key = perturbation_suite.strip().lower()
+    constraints_suite: tuple[Any, ...] = ()
+    if suite_key == "constraints":
+        perturbations: tuple[Any, ...] = ()
+        constraints_suite = get_task_constraints(task)
+    elif suite_key == "dual":
+        perturbations = get_task_perturbations(task, suite="all")
+        constraints_suite = get_task_constraints(task)
+    elif suite_key == "standard":
         # Preserve monkeypatchability of module-level STANDARD_PERTURBATIONS in integration tests.
         perturbations = STANDARD_PERTURBATIONS
+    else:
+        perturbations = get_task_perturbations(task, suite=perturbation_suite)
 
     eval_params = inspect.signature(evaluate_agent_in_env).parameters
     supports_warmup = "warmup_steps" in eval_params or any(
         p.kind == inspect.Parameter.VAR_KEYWORD for p in eval_params.values()
     )
+    nominal_pert = STANDARD_PERTURBATIONS[0]
     per_method: dict[str, dict[str, Any]] = {}
     for method_name, agent in agents.items():
         # Clear shared world-model graph cache between agents so each controller runs on its own warmed cache.
@@ -783,6 +1032,20 @@ def run_single_seed(
                 **eval_kwargs,
             )
             per_method[method_name][pert.name] = summary.to_dict()
+        for c_spec in constraints_suite:
+            eval_kwargs_c: dict[str, Any] = {
+                "gamma": gamma,
+                "env_kwargs": env_kwargs,
+                "constraint": c_spec,
+                "descriptor_fn": descriptor_fn,
+            }
+            if supports_warmup and max_eval_steps >= 2:
+                eval_kwargs_c["warmup_steps"] = 0 if device.type == "cpu" else min(30, max_eval_steps)
+            summary_c = evaluate_agent_in_env(
+                env_id, agent, nominal_pert, eval_episodes, max_eval_steps, seed * 1000 + 500, device,
+                **eval_kwargs_c,
+            )
+            per_method[method_name][c_spec.name] = summary_c.to_dict()
     if reuse_mpr_from_calibqd:
         per_method["mpr_matched"] = copy.deepcopy(per_method["calibqd"])
     if reuse_sp_mppi_from_soda:
@@ -824,6 +1087,9 @@ def aggregate_seed_runs(seed_runs: list[dict[str, Any]]) -> dict[str, Any]:
             s2_rates = np.array([m["s2_rate"] for m in method_runs], dtype=np.float64)
             switch_rates = np.array([m["niche_switch_rate"] for m in method_runs], dtype=np.float64)
             adapted_rates = np.array([m["adapted_rate"] for m in method_runs], dtype=np.float64)
+            viol_rates = np.array([m.get("constraint_violation_rate", 0.0) for m in method_runs], dtype=np.float64)
+            fwr_vals = [m["feasibility_weighted_return"] for m in method_runs if m.get("feasibility_weighted_return") is not None]
+            cret_vals = [m["constrained_return"] for m in method_runs if m.get("constrained_return") is not None]
             mean_r, lo_r, hi_r = bootstrap_ci(rets, seed=42)
             p_val = (
                 1.0
@@ -842,6 +1108,13 @@ def aggregate_seed_runs(seed_runs: list[dict[str, Any]]) -> dict[str, Any]:
                 "s2_rate_mean": float(np.mean(s2_rates)),
                 "niche_switch_rate_mean": float(np.mean(switch_rates)),
                 "adapted_rate_mean": float(np.mean(adapted_rates)),
+                "constraint_violation_rate_mean": float(np.mean(viol_rates)),
+                "feasibility_weighted_return_mean": (
+                    float(np.mean(np.asarray(fwr_vals, dtype=np.float64))) if fwr_vals else None
+                ),
+                "constrained_return_mean": (
+                    float(np.mean(np.asarray(cret_vals, dtype=np.float64))) if cret_vals else None
+                ),
             }
     return summary
 
@@ -857,7 +1130,7 @@ def main(argv: list[str] | None = None) -> int:
         "--perturbation-suite",
         type=str,
         default="full",
-        choices=["standard", "moderate", "faults", "all", "full"],
+        choices=["standard", "moderate", "faults", "all", "full", "constraints", "dual"],
     )
     parser.add_argument("--eval-episodes", type=int, default=5)
     parser.add_argument("--max-eval-steps", type=int, default=1000)

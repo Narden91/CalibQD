@@ -1062,6 +1062,311 @@ def train_iql_policy(
     return policy, history
 
 
+class BehaviorConditionedPolicy(nn.Module):
+    """Offline behavior-conditioned policy pi_RvS(a | s, d_target) (anti-QD baseline)."""
+
+    def __init__(
+        self,
+        state_dim: int,
+        desc_dim: int,
+        action_dim: int,
+        hidden_dim: int = 256,
+        action_scale: float = 1.0,
+        *,
+        obs_mean: Tensor | None = None,
+        obs_std: Tensor | None = None,
+    ) -> None:
+        super().__init__()
+        self.state_dim = int(state_dim)
+        self.desc_dim = int(desc_dim)
+        self.action_dim = int(action_dim)
+        self.hidden_dim = int(hidden_dim)
+        self.action_scale = float(action_scale)
+        mean_t = (
+            torch.zeros(self.state_dim, dtype=torch.float32)
+            if obs_mean is None
+            else obs_mean.detach().to(dtype=torch.float32).reshape(self.state_dim).clone()
+        )
+        std_t = (
+            torch.ones(self.state_dim, dtype=torch.float32)
+            if obs_std is None
+            else torch.clamp(obs_std.detach().to(dtype=torch.float32).reshape(self.state_dim), min=1e-6).clone()
+        )
+        self.register_buffer("obs_mean", mean_t)
+        self.register_buffer("obs_std", std_t)
+        self.net = _build_relu_mlp(self.state_dim + self.desc_dim, self.hidden_dim, self.action_dim)
+
+    def forward(self, state: Tensor, target_desc: Tensor) -> Tensor:
+        obs_mean = self.obs_mean
+        obs_std = self.obs_std
+        assert isinstance(obs_mean, Tensor)
+        assert isinstance(obs_std, Tensor)
+        s = state.detach().to(device=obs_mean.device, dtype=obs_mean.dtype)
+        d = target_desc.detach().to(device=obs_mean.device, dtype=obs_mean.dtype)
+        s_norm = (s - obs_mean) / obs_std
+        return torch.tanh(self.net(torch.cat([s_norm, d], dim=-1))) * self.action_scale
+
+
+def train_rvs_policy(
+    world_model: ValueEnsemble,
+    states: Tensor | NDArray[Any],
+    actions: Tensor | NDArray[Any],
+    rewards: Tensor | NDArray[Any],
+    next_states: Tensor | NDArray[Any],
+    dones: Tensor | NDArray[Any],
+    descriptors: Tensor | NDArray[Any],
+    *,
+    hidden_dim: int = 256,
+    action_scale: float = 1.0,
+    num_steps: int = 25_000,
+    batch_size: int = 256,
+    lr: float = 3e-4,
+    gamma: float = 0.99,
+    tau: float = 0.005,
+    expectile: float = 0.7,
+    beta: float = 3.0,
+    max_weight: float = 100.0,
+    seed: int = 42,
+) -> tuple[BehaviorConditionedPolicy, dict[str, list[float]]]:
+    """Train offline Behavior-Conditioned IQL (RvS) actor with IQL advantage weights."""
+    if num_steps < 1 or batch_size < 1:
+        raise ValueError("num_steps and batch_size must be >= 1.")
+    (
+        s_all,
+        a_all,
+        r_all,
+        _ns_all,
+        not_done_all,
+        s_norm_all,
+        ns_norm_all,
+        base_stub,
+        device,
+        dtype,
+    ) = _prepare_offline_rl_transitions(
+        world_model,
+        states,
+        actions,
+        rewards,
+        next_states,
+        dones,
+        hidden_dim=hidden_dim,
+        action_scale=action_scale,
+        seed=seed,
+        check_finite=True,
+    )
+    n_total = int(s_all.shape[0])
+    d_all = torch.as_tensor(descriptors, device=device, dtype=dtype)
+    if d_all.ndim != 2 or d_all.shape != (n_total, world_model.desc_dim) or not torch.all(torch.isfinite(d_all)):
+        raise ValueError(f"descriptors must be finite [{n_total}, {world_model.desc_dim}]; got {tuple(d_all.shape)}.")
+
+    r_std = float(r_all.std(unbiased=False).item())
+    r_abs = float(r_all.abs().mean().item())
+    r_scaled = r_all / max(r_std, r_abs, 1e-3)
+
+    sa_all = torch.cat([s_norm_all, a_all], dim=-1)
+    q_in = world_model.state_dim + world_model.action_dim
+    v_net = _build_relu_mlp(world_model.state_dim, hidden_dim, 1).to(device=device, dtype=dtype)
+    q1 = _build_relu_mlp(q_in, hidden_dim, 1).to(device=device, dtype=dtype)
+    q2 = _build_relu_mlp(q_in, hidden_dim, 1).to(device=device, dtype=dtype)
+    q1_t = _build_relu_mlp(q_in, hidden_dim, 1).to(device=device, dtype=dtype)
+    q2_t = _build_relu_mlp(q_in, hidden_dim, 1).to(device=device, dtype=dtype)
+    q1_t.load_state_dict(q1.state_dict())
+    q2_t.load_state_dict(q2.state_dict())
+    for p_t in list(q1_t.parameters()) + list(q2_t.parameters()):
+        p_t.requires_grad_(False)
+
+    obs_mean = base_stub.obs_mean
+    obs_std = base_stub.obs_std
+    assert isinstance(obs_mean, Tensor)
+    assert isinstance(obs_std, Tensor)
+    policy = BehaviorConditionedPolicy(
+        state_dim=world_model.state_dim,
+        desc_dim=world_model.desc_dim,
+        action_dim=world_model.action_dim,
+        hidden_dim=hidden_dim,
+        action_scale=action_scale,
+        obs_mean=obs_mean,
+        obs_std=obs_std,
+    ).to(device=device, dtype=dtype)
+
+    vq_params = list(v_net.parameters()) + list(q1.parameters()) + list(q2.parameters())
+    q_src_params = list(q1.parameters()) + list(q2.parameters())
+    q_targ_params = list(q1_t.parameters()) + list(q2_t.parameters())
+    opt_vq = _make_adam_optimizer(torch.optim.Adam, vq_params, lr=lr, device=device, dtype=dtype)
+    opt_act = _make_adam_optimizer(torch.optim.Adam, list(policy.net.parameters()), lr=max(lr, 1e-3), device=device, dtype=dtype)
+
+    eff_bs = min(batch_size, n_total)
+    vq_steps = max(1, num_steps // 3)
+    log_every = max(1, num_steps // 20)
+    history: dict[str, list[float]] = {"v_loss": [], "actor_loss": []}
+
+    for step in range(1, num_steps + 1):
+        idx = torch.randint(0, n_total, (eff_bs,), device=device)
+        sb = s_norm_all[idx]
+        ab = a_all[idx]
+        db = d_all[idx]
+        with torch.no_grad():
+            q_val = torch.minimum(q1_t(sa_all[idx]), q2_t(sa_all[idx]))
+            target_q = r_scaled[idx] + not_done_all[idx] * gamma * v_net(ns_norm_all[idx])
+        v_pred = v_net(sb)
+        diff = q_val - v_pred
+        v_w = torch.where(diff > 0.0, expectile, 1.0 - expectile)
+        v_loss = (v_w * diff.pow(2)).mean()
+        q_loss = F.mse_loss(q1(sa_all[idx]), target_q) + F.mse_loss(q2(sa_all[idx]), target_q)
+        opt_vq.zero_grad(set_to_none=True)
+        (v_loss + q_loss).backward()
+        nn.utils.clip_grad_norm_(vq_params, 10.0)
+        opt_vq.step()
+        with torch.no_grad():
+            torch._foreach_lerp_(q_targ_params, q_src_params, tau)
+
+        a_loss_val = 0.0
+        if step >= vq_steps:
+            with torch.no_grad():
+                adv = q_val - v_pred.detach()
+                adv_centered = adv - adv.mean()
+                awr_w = torch.exp((beta * adv_centered).clamp(min=-20.0, max=20.0)).clamp(max=max_weight)
+                awr_w = awr_w / awr_w.mean().clamp_min(1e-6)
+            pi_a = torch.tanh(policy.net(torch.cat([sb, db], dim=-1))) * action_scale
+            act_loss = (awr_w * (pi_a - ab).pow(2).mean(dim=-1, keepdim=True)).mean()
+            opt_act.zero_grad(set_to_none=True)
+            act_loss.backward()
+            nn.utils.clip_grad_norm_(policy.net.parameters(), 10.0)
+            opt_act.step()
+            a_loss_val = float(act_loss.detach().item())
+        if step % log_every == 0 or step == num_steps:
+            history["v_loss"].append(float(v_loss.detach().item()))
+            history["actor_loss"].append(a_loss_val)
+
+    policy.eval()
+    return policy, history
+
+
+def train_mobile_mopo_policy(
+    world_model: ValueEnsemble,
+    states: Tensor | NDArray[Any],
+    actions: Tensor | NDArray[Any],
+    rewards: Tensor | NDArray[Any],
+    next_states: Tensor | NDArray[Any],
+    dones: Tensor | NDArray[Any],
+    *,
+    base_policy: BaseBCPolicy | None = None,
+    hidden_dim: int = 256,
+    action_scale: float = 1.0,
+    num_steps: int = 30_000,
+    batch_size: int = 256,
+    rollout_horizon: int = 5,
+    num_rollout_starts: int = 4096,
+    rollout_noise_std: float = 0.15,
+    penalty_coef: float = 1.0,
+    real_ratio: float = 0.5,
+    gamma: float = 0.99,
+    seed: int = 42,
+) -> tuple[BaseBCPolicy, dict[str, list[float]]]:
+    """Train offline uncertainty-penalized MBRL (MOPO/MOBILE-style) on the shared ValueEnsemble."""
+    if rollout_horizon < 1 or num_rollout_starts < 1:
+        raise ValueError("rollout_horizon and num_rollout_starts must be >= 1.")
+    if not (0.0 < real_ratio <= 1.0):
+        raise ValueError(f"real_ratio must lie in (0, 1]; got {real_ratio}.")
+
+    wm_param = next(world_model.parameters())
+    device, dtype = wm_param.device, wm_param.dtype
+    s_np = np.asarray(states, dtype=np.float32)
+    a_np = np.asarray(actions, dtype=np.float32)
+    r_np = np.asarray(rewards, dtype=np.float32).reshape(-1)
+    ns_np = np.asarray(next_states, dtype=np.float32)
+    d_np = np.asarray(dones, dtype=np.bool_).reshape(-1)
+    n_real = int(s_np.shape[0])
+    if n_real < 2:
+        raise ValueError("Need at least 2 real transitions for MOBILE/MOPO training.")
+
+    set_seed(seed)
+    rng = np.random.default_rng(seed)
+    r_min, r_max = float(np.min(r_np)), float(np.max(r_np))
+
+    # Generate batched h-step uncertainty-penalized imagined transitions strictly offline (0 env steps).
+    anchor = world_model.state_delta_anchor
+    if anchor is not None and real_ratio < 1.0:
+        was_wm_train = world_model.training
+        world_model.eval()
+        try:
+            with torch.no_grad():
+                n_starts = min(num_rollout_starts, n_real)
+                start_idx = rng.choice(n_real, size=n_starts, replace=False)
+                cur_s = torch.as_tensor(s_np[start_idx], device=device, dtype=dtype)
+                k = world_model.config.ensemble_size
+                obs_std = anchor.obs_std.to(device=device, dtype=dtype)
+                spread_w = anchor.spread_weights.to(device=device, dtype=dtype)
+                syn_s: list[Tensor] = []
+                syn_a: list[Tensor] = []
+                syn_r: list[Tensor] = []
+                syn_ns: list[Tensor] = []
+                for _ in range(rollout_horizon):
+                    z_cur = world_model.encode(cur_s, detach=True)
+                    if base_policy is not None:
+                        bp_dev = next(base_policy.parameters()).device
+                        a_base = base_policy(
+                            z_cur.to(bp_dev),
+                            state=cur_s.to(bp_dev) if base_policy.uses_raw_state else None,
+                        ).to(device=device, dtype=dtype)
+                    else:
+                        a_base = torch.zeros((n_starts, world_model.action_dim), device=device, dtype=dtype)
+                    a_step = torch.clamp(
+                        a_base + torch.randn_like(a_base) * float(rollout_noise_std * action_scale),
+                        -action_scale,
+                        action_scale,
+                    )
+                    s_k = cur_s.unsqueeze(0).expand(k, -1, -1)
+                    a_k = a_step.unsqueeze(0).expand(k, -1, -1)
+                    deltas_k = anchor.predict_deltas_per_head(s_k, a_k)
+                    ns_k = s_k + deltas_k
+                    ns_mean = ns_k.mean(dim=0)
+                    u_dyn = ((ns_k / obs_std).std(dim=0, unbiased=False) * spread_w).sum(dim=-1)
+                    z_k = z_cur.unsqueeze(0).expand(k, -1, -1)
+                    r_k = world_model.predict_rewards_k(z_k, a_k)
+                    r_pen = (r_k.mean(dim=0) - float(penalty_coef) * (u_dyn + r_k.std(dim=0, unbiased=False))).clamp(
+                        min=r_min - abs(r_max - r_min), max=r_max
+                    )
+                    syn_s.append(cur_s)
+                    syn_a.append(a_step)
+                    syn_r.append(r_pen)
+                    syn_ns.append(ns_mean)
+                    cur_s = ns_mean
+                s_syn = torch.cat(syn_s, dim=0).cpu().numpy().astype(np.float32)
+                a_syn = torch.cat(syn_a, dim=0).cpu().numpy().astype(np.float32)
+                r_syn = torch.cat(syn_r, dim=0).cpu().numpy().astype(np.float32)
+                ns_syn = torch.cat(syn_ns, dim=0).cpu().numpy().astype(np.float32)
+                d_syn = np.zeros(s_syn.shape[0], dtype=np.bool_)
+        finally:
+            world_model.train(was_wm_train)
+
+        # Mix real and penalized imagined transitions according to real_ratio.
+        n_syn_keep = min(int(s_syn.shape[0]), max(1, round(n_real * (1.0 - real_ratio) / real_ratio)))
+        syn_sel = rng.choice(s_syn.shape[0], size=n_syn_keep, replace=False) if n_syn_keep < s_syn.shape[0] else np.arange(s_syn.shape[0])
+        s_mix = np.concatenate([s_np, s_syn[syn_sel]], axis=0)
+        a_mix = np.concatenate([a_np, a_syn[syn_sel]], axis=0)
+        r_mix = np.concatenate([r_np, r_syn[syn_sel]], axis=0)
+        ns_mix = np.concatenate([ns_np, ns_syn[syn_sel]], axis=0)
+        d_mix = np.concatenate([d_np, d_syn[syn_sel]], axis=0)
+    else:
+        s_mix, a_mix, r_mix, ns_mix, d_mix = s_np, a_np, r_np, ns_np, d_np
+
+    return train_iql_policy(
+        world_model,
+        s_mix,
+        a_mix,
+        r_mix,
+        ns_mix,
+        d_mix,
+        hidden_dim=hidden_dim,
+        action_scale=action_scale,
+        num_steps=num_steps,
+        batch_size=batch_size,
+        gamma=gamma,
+        seed=seed,
+    )
+
+
 def _precompute_base_actions(
     base_policy: nn.Module,
     z_in: Tensor,

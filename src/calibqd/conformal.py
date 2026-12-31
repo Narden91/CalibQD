@@ -40,6 +40,8 @@ class MondrianTable:
     cal_dyn_median: float | None = None
     stratum_dyn_medians: dict[int, float] | None = None
     stratum_dyn_q80s: dict[int, float] | None = None
+    desc_scales: FloatArray | None = None
+    desc_spread_floors: FloatArray | None = None
 
     def stratum_index(self, pred_returns: FloatArray) -> NDArray[np.intp]:
         # side="left" keeps values equal to each upper bin edge inside the same stratum as fit_horizon.
@@ -98,6 +100,31 @@ class MondrianTable:
         clamped = np.maximum(spreads, self.spread_floor)
         return self.scales[strata] * clamped
 
+    def scale_descriptor(self, raw_desc_spreads: ArrayLike) -> FloatArray:
+        """Compute calibrated per-dimension descriptor error bounds u_desc_cal^(H)."""
+        spreads = np.asarray(raw_desc_spreads, dtype=np.float64)
+        squeeze = spreads.ndim == 1
+        if squeeze:
+            spreads = spreads[None, :]
+        if spreads.ndim != 2 or spreads.shape[0] < 1 or not np.all(np.isfinite(spreads)):
+            raise ValueError(f"raw_desc_spreads must be finite 1D/2D array; got shape {spreads.shape}.")
+        if np.any(spreads < 0.0):
+            raise ValueError("raw_desc_spreads must be non-negative.")
+        if self.desc_scales is None or self.desc_spread_floors is None:
+            out = spreads.copy()
+        else:
+            if spreads.shape[1] != self.desc_scales.size:
+                raise ValueError(
+                    f"raw_desc_spreads dim {spreads.shape[1]} != calibrated desc_dim {self.desc_scales.size}."
+                )
+            clamped = np.maximum(spreads, self.desc_spread_floors[None, :])
+            cal_u = self.desc_scales[None, :] * clamped
+            # Preserve Theorem 1 (>= cal_u) while giving action-only dims (open-loop scale == 0)
+            # a 1-sigma closed-loop ensemble spread safety buffer.
+            zero_scale = self.desc_scales == 0.0
+            out = np.where(zero_scale[None, :], np.maximum(cal_u, spreads), cal_u)
+        return out[0] if squeeze else out
+
     def to_dict(self) -> dict[str, Any]:
         """Serialize table to pure JSON-safe Python primitives (no torch/pickle dependency)."""
         return {
@@ -137,6 +164,10 @@ class MondrianTable:
                 None
                 if self.stratum_dyn_q80s is None
                 else {str(int(k)): _encode_float(v) for k, v in self.stratum_dyn_q80s.items()}
+            ),
+            "desc_scales": None if self.desc_scales is None else _encode_float_array(self.desc_scales),
+            "desc_spread_floors": (
+                None if self.desc_spread_floors is None else _encode_float_array(self.desc_spread_floors)
             ),
         }
 
@@ -214,6 +245,12 @@ class MondrianTable:
             cal_dyn_median=cal_dyn_median,
             stratum_dyn_medians=stratum_dyn_medians,
             stratum_dyn_q80s=stratum_dyn_q80s,
+            desc_scales=None if data.get("desc_scales") is None else _decode_float_array(data["desc_scales"]),
+            desc_spread_floors=(
+                None
+                if data.get("desc_spread_floors") is None
+                else _decode_float_array(data["desc_spread_floors"])
+            ),
         )
 
 
@@ -370,6 +407,10 @@ class MondrianEnsembleCalibrator:
         step_dyn_rmse_threshold: float | None = None,
         spread_floor: float | None = None,
         bin_edges: ArrayLike | None = None,
+        pred_descriptors: ArrayLike | None = None,
+        target_descriptors: ArrayLike | None = None,
+        raw_desc_spreads: ArrayLike | None = None,
+        desc_spread_floors: ArrayLike | None = None,
     ) -> MondrianTable:
         """Fit one Mondrian scale table using one independent slice per calibration episode."""
         if horizon < 1:
@@ -513,6 +554,62 @@ class MondrianEnsembleCalibrator:
         finite_cal = cal_spreads[np.isfinite(cal_spreads)]
         u_max = float(np.quantile(finite_cal, self.config.u_max_quantile)) if finite_cal.size else math.inf
 
+        desc_scales_out: FloatArray | None = None
+        desc_floors_out: FloatArray | None = None
+        if pred_descriptors is not None or target_descriptors is not None or raw_desc_spreads is not None:
+            if pred_descriptors is None or target_descriptors is None or raw_desc_spreads is None:
+                raise ValueError(
+                    "pred_descriptors, target_descriptors, and raw_desc_spreads must all be supplied together."
+                )
+            p_desc = np.asarray(pred_descriptors, dtype=np.float64)
+            t_desc = np.asarray(target_descriptors, dtype=np.float64)
+            s_desc = np.asarray(raw_desc_spreads, dtype=np.float64)
+            if p_desc.ndim != 2 or p_desc.shape != t_desc.shape or p_desc.shape != s_desc.shape:
+                raise ValueError(
+                    f"Descriptor arrays must share shape [N, Dc]; got {p_desc.shape}, {t_desc.shape}, {s_desc.shape}."
+                )
+            if p_desc.shape[0] != preds.size or p_desc.shape[1] < 1:
+                raise ValueError(
+                    f"Descriptor arrays must have {preds.size} rows and Dc >= 1; got {p_desc.shape}."
+                )
+            if not (np.all(np.isfinite(p_desc)) and np.all(np.isfinite(t_desc)) and np.all(np.isfinite(s_desc))):
+                raise ValueError("Descriptor calibration arrays must be finite.")
+            if np.any(s_desc < 0.0):
+                raise ValueError("raw_desc_spreads must be non-negative.")
+            desc_dim = int(p_desc.shape[1])
+            if desc_spread_floors is not None:
+                floors_arr = np.asarray(desc_spread_floors, dtype=np.float64).reshape(-1)
+                if floors_arr.size != desc_dim or not np.all(np.isfinite(floors_arr)) or np.any(floors_arr < 0.0):
+                    raise ValueError(
+                        f"desc_spread_floors must be finite non-negative of length {desc_dim}."
+                    )
+                desc_floors_out = np.maximum(floors_arr, 1e-4)
+            else:
+                desc_floors_out = np.maximum(
+                    np.quantile(s_desc, self.config.floor_quantile, axis=0).astype(np.float64), 1e-4
+                )
+            desc_res = np.abs(p_desc - t_desc) / np.maximum(s_desc, desc_floors_out[None, :])
+            if apply_pac:
+                assert self.config.pac_delta is not None
+                delta_dim = self.config.pac_delta / float(desc_dim)
+                desc_scales_out = np.array(
+                    [
+                        _exact_pac_split_conformal_quantile(desc_res[:, j], self.config.alpha, delta_dim)
+                        for j in range(desc_dim)
+                    ],
+                    dtype=np.float64,
+                )
+            else:
+                desc_scales_out = np.array(
+                    [
+                        _exact_split_conformal_quantile(desc_res[:, j], self.config.alpha)
+                        for j in range(desc_dim)
+                    ],
+                    dtype=np.float64,
+                )
+            desc_scales_out.setflags(write=False)
+            desc_floors_out.setflags(write=False)
+
         table = MondrianTable(
             horizon=horizon,
             alpha=self.config.alpha,
@@ -533,6 +630,8 @@ class MondrianEnsembleCalibrator:
             cal_dyn_median=cal_dyn_median,
             stratum_dyn_medians=stratum_dyn_medians,
             stratum_dyn_q80s=stratum_dyn_q80s,
+            desc_scales=desc_scales_out,
+            desc_spread_floors=desc_floors_out,
         )
         self._tables[horizon] = table
         return table
@@ -637,6 +736,9 @@ class MondrianEnsembleCalibrator:
 
     def scale(self, horizon: int, pred_returns: ArrayLike, raw_spreads: ArrayLike) -> FloatArray:
         return self.get_table(horizon).scale(pred_returns, raw_spreads)
+
+    def scale_descriptor(self, horizon: int, raw_desc_spreads: ArrayLike) -> FloatArray:
+        return self.get_table(horizon).scale_descriptor(raw_desc_spreads)
 
     def u_max(self, horizon: int) -> float:
         return self.get_table(horizon).u_max

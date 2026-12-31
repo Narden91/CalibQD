@@ -39,6 +39,7 @@ class ResidualDynamicsAdapter:
         *,
         bias_reg_lambda: float = 0.0,
         bias_clip_sigma: float = 0.0,
+        validate_oos_mse: bool = False,
     ) -> None:
         self.state_dim = state_dim
         self.action_dim = action_dim
@@ -47,6 +48,9 @@ class ResidualDynamicsAdapter:
         self.ridge_lambda = ridge_lambda
         self.bias_reg_lambda = float(bias_reg_lambda)
         self.bias_clip_sigma = float(bias_clip_sigma)
+        self.validate_oos_mse = bool(validate_oos_mse)
+        self.last_oos_mse_adp: float | None = None
+        self.last_oos_mse_nom: float | None = None
         self._delta_std: Tensor | None = None
         self._delta_std_dev: Tensor | None = None
         self._buf_device: torch.device | None = None
@@ -162,6 +166,8 @@ class ResidualDynamicsAdapter:
         self._rew_valid.fill(False)
         self._rew_pending.fill(False)
         self._lazy_wm = None
+        self.last_oos_mse_adp = None
+        self.last_oos_mse_nom = None
         self._invalidate_fit()
         self._dirty = False
 
@@ -359,6 +365,32 @@ class ResidualDynamicsAdapter:
             self._rew_res_buf[slot] = rr
             self._rew_pending[slot] = False
 
+    def _fit_diagonal_affine_tensors(
+        self, dn: Tensor, da: Tensor, ds_t: Tensor | None
+    ) -> tuple[Tensor, Tensor]:
+        da_eff = da
+        if (self.bias_reg_lambda > 0.0 or self.bias_clip_sigma > 0.0) and ds_t is not None:
+            # Bound extreme outlier residuals before fitting diagonal gain/bias on small buffers.
+            res_clamped = torch.clamp(da - dn, -5.0 * ds_t, 5.0 * ds_t)
+            da_eff = dn + res_clamped
+        dn_mean = dn.mean(dim=0, keepdim=True)
+        da_mean = da_eff.mean(dim=0, keepdim=True)
+        damp = max(float(self.ridge_lambda), 1.0)
+        cov = ((dn - dn_mean) * (da_eff - da_mean)).sum(dim=0)
+        var = ((dn - dn_mean) ** 2).sum(dim=0)
+        ds2: Tensor | float = (ds_t ** 2) if ds_t is not None else 1.0
+        cov_n = cov / ds2
+        var_n = var / ds2
+        g = torch.clamp((cov_n + damp) / (var_n + damp), 0.2, 1.5)
+        b = (da_eff - g.unsqueeze(0) * dn).mean(dim=0)
+        if self.bias_reg_lambda > 0.0:
+            n_obs = float(dn.shape[0])
+            b = b * (n_obs / (n_obs + self.bias_reg_lambda))
+        if self.bias_clip_sigma > 0.0 and ds_t is not None:
+            lim = self.bias_clip_sigma * ds_t
+            b = torch.clamp(b, -lim, lim)
+        return g, b
+
     def fit(self) -> bool:
         """Fit diagonal affine dynamics scaling when nominal deltas are buffered, else ridge residual."""
         if not self.is_ready:
@@ -394,26 +426,27 @@ class ResidualDynamicsAdapter:
                     if self._delta_std_dev is not None and self._delta_std_dev.device == dn.device
                     else self._delta_std.to(device=dn.device, dtype=dn.dtype)
                 )
-            if (self.bias_reg_lambda > 0.0 or self.bias_clip_sigma > 0.0) and ds_t is not None:
-                # Bound extreme outlier residuals before fitting diagonal gain/bias on small buffers.
-                res_clamped = torch.clamp(da - dn, -5.0 * ds_t, 5.0 * ds_t)
-                da = dn + res_clamped
-            dn_mean = dn.mean(dim=0, keepdim=True)
-            da_mean = da.mean(dim=0, keepdim=True)
-            damp = max(float(self.ridge_lambda), 1.0)
-            cov = ((dn - dn_mean) * (da - da_mean)).sum(dim=0)
-            var = ((dn - dn_mean) ** 2).sum(dim=0)
-            ds2: Tensor | float = (ds_t ** 2) if ds_t is not None else 1.0
-            cov_n = cov / ds2
-            var_n = var / ds2
-            g = torch.clamp((cov_n + damp) / (var_n + damp), 0.2, 1.5)
-            b = (da - g.unsqueeze(0) * dn).mean(dim=0)
-            if self.bias_reg_lambda > 0.0:
-                n_obs = float(dn.shape[0])
-                b = b * (n_obs / (n_obs + self.bias_reg_lambda))
-            if self.bias_clip_sigma > 0.0 and ds_t is not None:
-                lim = self.bias_clip_sigma * ds_t
-                b = torch.clamp(b, -lim, lim)
+            if self.validate_oos_mse:
+                n_obs = int(dn.shape[0])
+                n_val = max(2, n_obs // 4)
+                n_tr = n_obs - n_val
+                if n_tr < 3 or n_val < 2:
+                    self._invalidate_fit()
+                    self._dirty = False
+                    return False
+                g_tr, b_tr = self._fit_diagonal_affine_tensors(dn[:n_tr], da[:n_tr], ds_t)
+                dn_val = dn[n_tr:]
+                da_val = da[n_tr:]
+                inv_ds: Tensor | float = (1.0 / ds_t.unsqueeze(0)) if ds_t is not None else 1.0
+                mse_nom = float((((da_val - dn_val) * inv_ds) ** 2).mean().item())
+                mse_adp = float((((da_val - (g_tr.unsqueeze(0) * dn_val + b_tr.unsqueeze(0))) * inv_ds) ** 2).mean().item())
+                self.last_oos_mse_nom = mse_nom
+                self.last_oos_mse_adp = mse_adp
+                if not (math.isfinite(mse_adp) and math.isfinite(mse_nom) and mse_adp < mse_nom):
+                    self._invalidate_fit()
+                    self._dirty = False
+                    return False
+            g, b = self._fit_diagonal_affine_tensors(dn, da, ds_t)
             self._affine_gain = g
             self._affine_bias = b
             self._weights = None

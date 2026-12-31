@@ -49,6 +49,7 @@ class ConformalConfig:
     min_stratum_episodes: int = 40
     floor_quantile: float = 0.05
     u_max_quantile: float = 0.95
+    pac_on_horizon: bool = False
 
     def __post_init__(self) -> None:
         if not 0.0 < self.alpha < 1.0:
@@ -158,6 +159,9 @@ class AgentConfig:
     residual_drift_min_steps: int = 0
     adapter_type: str = "diagonal_affine"
     use_explicit_elite_bank: bool = False
+    adapter_validate_oos_mse: bool = False
+    use_conformal_desc_filter: bool = True
+    mppi_constraint_penalty: float = 500.0
 
     def __post_init__(self) -> None:
         if not 0.0 < self.gamma <= 1.0:
@@ -249,6 +253,8 @@ class AgentConfig:
                 "adapter_type must be 'diagonal_affine', 'coupled_ridge', or 'online_sgd'; "
                 f"got {self.adapter_type!r}."
             )
+        if not math.isfinite(self.mppi_constraint_penalty) or self.mppi_constraint_penalty < 0.0:
+            raise ValueError("mppi_constraint_penalty must be finite and >= 0.")
 
 
 @dataclass(frozen=True)

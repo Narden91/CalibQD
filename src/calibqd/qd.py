@@ -1011,6 +1011,63 @@ def evaluate_candidates_in_world_model(
 
 
 @torch.no_grad()
+def compute_elite_descriptor_uncertainty(
+    world_model: ValueEnsemble,
+    calibrator: MondrianEnsembleCalibrator,
+    elite_solutions: NDArray[Any],
+    start_states: Tensor,
+    policy_spec: PolicySpec,
+    horizon: int,
+    descriptor_fn: Callable[[Tensor, Tensor], Tensor],
+    *,
+    uncertainty_source: str = "rms",
+    gamma: float | None = None,
+    base_policy: nn.Module | None = None,
+    mid_states: Tensor | None = None,
+) -> tuple[FloatArray, FloatArray]:
+    """Compute (d_hat_upper_WM, u_desc_cal^(H)) covering both start and steady-state mid_states."""
+    sols = np.asarray(elite_solutions, dtype=np.float64)
+    if sols.ndim != 2 or sols.shape[0] < 1:
+        raise ValueError(f"elite_solutions must have shape [M>=1, P]; got {sols.shape}.")
+    _, b_start, _, sigma_start = evaluate_candidates_in_world_model(
+        world_model=world_model,
+        calibrator=calibrator,
+        solutions=sols,
+        start_states=start_states,
+        policy_spec=policy_spec,
+        horizon=horizon,
+        descriptor_fn=descriptor_fn,
+        uncertainty_source=uncertainty_source,
+        gamma=gamma,
+        require_state_anchor=world_model.state_delta_anchor is not None,
+        base_policy=base_policy,
+        mid_states=None,
+    )
+    if mid_states is not None:
+        _, b_mid, _, sigma_mid = evaluate_candidates_in_world_model(
+            world_model=world_model,
+            calibrator=calibrator,
+            solutions=sols,
+            start_states=mid_states,
+            policy_spec=policy_spec,
+            horizon=horizon,
+            descriptor_fn=descriptor_fn,
+            uncertainty_source=uncertainty_source,
+            gamma=gamma,
+            require_state_anchor=world_model.state_delta_anchor is not None,
+            base_policy=base_policy,
+            mid_states=None,
+        )
+        b_upper = np.maximum(b_start, b_mid)
+        sigma_upper = np.maximum(sigma_start, sigma_mid)
+    else:
+        b_upper = b_start
+        sigma_upper = sigma_start
+    u_desc_cal = calibrator.scale_descriptor(horizon, np.maximum(sigma_upper, 0.0))
+    return b_upper, np.asarray(u_desc_cal, dtype=np.float64)
+
+
+@torch.no_grad()
 def compute_bc_descriptor(
     world_model: ValueEnsemble,
     calibrator: MondrianEnsembleCalibrator,

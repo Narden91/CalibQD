@@ -3228,6 +3228,474 @@ def test_europa_cpu_and_math_bugfixes() -> None:
     assert float(cov) >= 0.90
 
 
+def test_stage1_descriptors_and_pac_desc_calibration() -> None:
+    """Verify Stage-1 physical descriptors, cache schema bump, and per-dim PAC descriptor bounds."""
+    from calibqd.datasets import (
+        _DISK_CACHE_SCHEMA_VERSION,
+        ant_descriptor,
+        descriptor_to_physical,
+        get_tensor_descriptor_fn,
+        locomotion_descriptor,
+        pen_descriptor,
+        physical_to_descriptor_cap,
+    )
+    from calibqd.metrics import fit_calibrators
+
+    assert _DISK_CACHE_SCHEMA_VERSION >= 2
+
+    # 1. Locomotion uses forward velocity s[:, Ds//2] (not pitch s[:, 1]) and raw RMS effort.
+    st_slow = np.zeros((11, 17), dtype=np.float32)
+    st_fast = np.zeros((11, 17), dtype=np.float32)
+    st_slow[:, 8] = 2.0
+    st_fast[:, 8] = 14.0
+    st_slow[:, 1] = 0.5  # pitch differs in opposite direction
+    st_fast[:, 1] = -0.5
+    act_lo = np.full((10, 6), 0.3, dtype=np.float32)
+    act_hi = np.full((10, 6), 0.8, dtype=np.float32)
+    d_slow = locomotion_descriptor(st_slow, act_lo)
+    d_fast = locomotion_descriptor(st_fast, act_hi)
+    assert d_fast[0] > d_slow[0]
+    assert d_fast[0] < 0.99  # non-saturating even on HalfCheetah speed
+    assert d_slow[1] == pytest.approx(0.3, abs=1e-5)
+    assert d_fast[1] == pytest.approx(0.8, abs=1e-5)
+
+    # Bit-for-bit NumPy/tensor parity and exact monotone physical cap conversion.
+    t_loco = get_tensor_descriptor_fn("halfcheetah")
+    d_fast_t = t_loco(torch.as_tensor(st_fast).unsqueeze(0), torch.as_tensor(act_hi).unsqueeze(0))[0].numpy()
+    assert np.allclose(d_fast, d_fast_t, atol=1e-5)
+    for task, dim, val in (
+        ("walker2d", 0, 3.5),
+        ("walker2d", 1, 0.60),
+        ("halfcheetah", 0, 9.0),
+        ("pen", 0, 2.0),
+        ("pen", 1, 0.78),
+        ("ant", 0, 0.45),
+        ("ant", 1, 0.45),
+    ):
+        c_desc = physical_to_descriptor_cap(task, dim, val)
+        assert 0.0 <= c_desc <= 1.0
+        assert descriptor_to_physical(task, dim, c_desc) == pytest.approx(val, abs=1e-4)
+    assert d_slow[0] < physical_to_descriptor_cap("walker2d", 0, 3.5) < d_fast[0]
+
+    # 2. Ant true +x front [0..3] vs -x back [4..7] and true +y left [2..5] vs -y right [0,1,6,7].
+    st_ant = np.zeros((11, 105), dtype=np.float32)
+    act_front = np.zeros((10, 8), dtype=np.float32)
+    act_front[:, 0:4] = 0.8  # leg4 (0,1) + leg1 (2,3) = true +x front
+    act_front[:, 4:8] = 0.2  # leg2 (4,5) + leg3 (6,7) = true -x back
+    d_ant_f = ant_descriptor(st_ant, act_front)
+    assert d_ant_f[0] == pytest.approx(0.8 / (0.8 + 0.2), abs=1e-4)
+    assert d_ant_f[1] == pytest.approx(0.5, abs=1e-4)
+
+    act_left = np.zeros((10, 8), dtype=np.float32)
+    act_left[:, 2:6] = 0.9  # leg1 (2,3) + leg2 (4,5) = true +y left
+    act_left[:, (0, 1, 6, 7)] = 0.1  # leg4 (0,1) + leg3 (6,7) = true -y right
+    d_ant_l = ant_descriptor(st_ant, act_left)
+    assert d_ant_l[0] == pytest.approx(0.5, abs=1e-4)
+    assert d_ant_l[1] == pytest.approx(0.9 / (0.9 + 0.1), abs=1e-4)
+
+    t_ant = get_tensor_descriptor_fn("ant")
+    d_ant_t = t_ant(torch.as_tensor(st_ant).unsqueeze(0), torch.as_tensor(act_front).unsqueeze(0))[0].numpy()
+    assert np.allclose(d_ant_f, d_ant_t, atol=1e-5)
+
+    # Pen parity check.
+    rng = np.random.default_rng(13)
+    st_pen = rng.normal(scale=2.0, size=(11, 45)).astype(np.float32)
+    ac_pen = rng.uniform(-1.0, 1.0, size=(10, 24)).astype(np.float32)
+    assert np.allclose(
+        pen_descriptor(st_pen, ac_pen),
+        get_tensor_descriptor_fn("pen")(torch.as_tensor(st_pen).unsqueeze(0), torch.as_tensor(ac_pen).unsqueeze(0))[0].numpy(),
+        atol=1e-5,
+    )
+
+    # 3. Per-dimension Beta-Binomial PAC descriptor calibration + JSON round-trip + H=25 PAC toggle.
+    cal = MondrianEnsembleCalibrator(
+        ConformalConfig(alpha=0.10, pac_delta=0.10, num_strata=2, fallback_strata=2, min_stratum_episodes=40, pac_on_horizon=True)
+    )
+    n_cal = 120
+    preds = np.linspace(0.0, 10.0, n_cal)
+    targets = preds + rng.normal(0.0, 0.5, size=n_cal)
+    spreads = np.full(n_cal, 0.5)
+    pred_descs = rng.uniform(0.2, 0.7, size=(n_cal, 2))
+    raw_d_sp = np.column_stack([np.full(n_cal, 0.04), np.zeros(n_cal)])
+    true_descs = pred_descs.copy()
+    true_descs[:, 0] += rng.normal(0.0, 0.06, size=n_cal)
+    tbl = cal.fit_horizon(
+        10,
+        preds,
+        targets,
+        spreads,
+        use_pac=True,
+        pred_descriptors=pred_descs,
+        target_descriptors=true_descs,
+        raw_desc_spreads=raw_d_sp,
+    )
+    assert tbl.desc_scales is not None
+    assert tbl.desc_scales.shape == (2,)
+    assert np.isfinite(tbl.desc_scales[0])
+    assert tbl.desc_scales[0] > 0.0
+    # Pure action-only dim 1 has 0 open-loop error -> scale_descriptor falls back to 1*sigma_d closed-loop safety margin.
+    u_desc = cal.scale_descriptor(10, np.array([[0.04, 0.03], [0.08, 0.01]]))
+    assert u_desc.shape == (2, 2)
+    assert u_desc[0, 0] > 0.04
+    assert u_desc[1, 0] > u_desc[0, 0]
+    assert u_desc[0, 1] == pytest.approx(0.03, abs=1e-6)
+    reloaded = MondrianEnsembleCalibrator.from_dict(cal.to_dict())
+    assert np.allclose(reloaded.scale_descriptor(10, np.array([[0.04, 0.03]])), u_desc[:1])
+
+    # fit_calibrators with pac_on_horizon=True fits PAC at both w and H and populates desc_scales at H.
+    cfg = CalibQDConfig(
+        world_model=WorldModelConfig(latent_dim=8, hidden_dim=16, ensemble_size=2, horizon=6, online_window=2),
+        conformal=ConformalConfig(alpha=0.10, pac_delta=0.10, num_strata=2, fallback_strata=2, min_stratum_episodes=20, pac_on_horizon=True),
+        agent=AgentConfig(online_window=2),
+    )
+    wm = ValueEnsemble(state_dim=17, action_dim=6, desc_dim=2, config=cfg.world_model)
+    eps = [
+        Episode(
+            states=rng.normal(size=(8, 17)).astype(np.float32),
+            actions=rng.uniform(-1.0, 1.0, size=(8, 6)).astype(np.float32),
+            rewards=np.ones(8, dtype=np.float32),
+            next_states=rng.normal(size=(8, 17)).astype(np.float32),
+            dones=np.array([False] * 7 + [True], dtype=np.bool_),
+            mc_returns=np.linspace(8.0, 1.0, 8, dtype=np.float32),
+            descriptor=np.array([0.5, 0.5], dtype=np.float32),
+            aux_targets=np.zeros((8, 2), dtype=np.float32),
+            episode_id=f"c_{i}",
+        )
+        for i in range(60)
+    ]
+    wm.fit_normalizers(eps[:15])
+    cals_pac = fit_calibrators(
+        wm, eps[15:], cfg, np.random.default_rng(0), torch.device("cpu"),
+        descriptor_fn=locomotion_descriptor, sources=("rms",),
+        val_episodes=eps[:15], use_mc_targets_for_horizon=True,
+        tensor_descriptor_fn=get_tensor_descriptor_fn("walker2d"),
+    )
+    cals_split = fit_calibrators(
+        wm, eps[15:], cfg, np.random.default_rng(0), torch.device("cpu"),
+        descriptor_fn=locomotion_descriptor, sources=("rms",),
+        val_episodes=eps[:15], use_mc_targets_for_horizon=True,
+        use_pac_horizons=(2,),
+        tensor_descriptor_fn=get_tensor_descriptor_fn("walker2d"),
+    )
+    tbl_h_pac = cals_pac["rms"].get_table(6)
+    tbl_h_split = cals_split["rms"].get_table(6)
+    assert tbl_h_pac.desc_scales is not None
+    assert np.all(tbl_h_pac.scales >= tbl_h_split.scales)
+    assert np.any(tbl_h_pac.scales > tbl_h_split.scales)
+
+
+def test_stage1_oos_adapter_and_conformal_tier2_tier3() -> None:
+    """Verify OOS-MSE adapter check, constrained MPPI, QD desc bounds, and conformal Tier-2/3."""
+    from calibqd.adapters import ResidualDynamicsAdapter
+    from calibqd.datasets import get_tensor_descriptor_fn
+    from calibqd.mppi import run_mppi_plan_with_mean, score_mppi_batch
+    from calibqd.qd import compute_elite_descriptor_uncertainty
+
+    torch.manual_seed(31)
+    rng = np.random.default_rng(31)
+    state_dim, action_dim, desc_dim, latent_dim = 17, 6, 2, 8
+
+    # 1. Validation-checked diagonal-affine adapter: rejects nominal/noise, accepts true affine shift.
+    d_std = torch.ones(state_dim)
+    adp_nom = ResidualDynamicsAdapter(
+        state_dim, action_dim, buffer_size=24, min_steps=6, ridge_lambda=2.0, delta_std=d_std, validate_oos_mse=True
+    )
+    for _ in range(12):
+        dn = torch.randn(state_dim)
+        adp_nom.add(torch.zeros(state_dim), torch.zeros(action_dim), torch.zeros(state_dim), nom_delta=dn)
+    assert not adp_nom.fit()
+    assert adp_nom._affine_gain is None
+
+    adp_noise = ResidualDynamicsAdapter(
+        state_dim, action_dim, buffer_size=24, min_steps=6, ridge_lambda=1.0, delta_std=d_std, validate_oos_mse=True
+    )
+    for i in range(12):
+        dn = torch.randn(state_dim)
+        # First 9 steps have +2 bias, last 3 held-out tail steps have 0 shift -> OOS MSE worsens!
+        res = torch.full((state_dim,), 2.0) if i < 9 else torch.zeros(state_dim)
+        adp_noise.add(torch.zeros(state_dim), torch.zeros(action_dim), res, nom_delta=dn)
+    assert not adp_noise.fit()
+    assert adp_noise.last_oos_mse_adp is not None
+    assert adp_noise.last_oos_mse_nom is not None
+    assert adp_noise.last_oos_mse_adp >= adp_noise.last_oos_mse_nom
+
+    adp_shift = ResidualDynamicsAdapter(
+        state_dim, action_dim, buffer_size=24, min_steps=6, ridge_lambda=2.0, delta_std=d_std, validate_oos_mse=True
+    )
+    for _ in range(16):
+        dn = torch.randn(state_dim)
+        da = 0.55 * dn + 0.25
+        adp_shift.add(torch.zeros(state_dim), torch.zeros(action_dim), da - dn, nom_delta=dn)
+    assert adp_shift.fit()
+    assert adp_shift.last_oos_mse_adp is not None
+    assert adp_shift.last_oos_mse_nom is not None
+    assert adp_shift.last_oos_mse_adp < adp_shift.last_oos_mse_nom
+
+    # 2. Constrained MPPI penalizes violating action sequences and steers inside effort cap.
+    wm = ValueEnsemble(
+        state_dim=state_dim,
+        action_dim=action_dim,
+        desc_dim=desc_dim,
+        config=WorldModelConfig(latent_dim=latent_dim, hidden_dim=16, ensemble_size=2, horizon=4, online_window=2),
+    ).eval()
+    cfg_mppi = AgentConfig(
+        online_window=2,
+        mppi_horizon=4,
+        mppi_samples=32,
+        mppi_iterations=3,
+        mppi_noise_sigma=0.35,
+        mppi_constraint_penalty=500.0,
+        adapter_type="diagonal_affine",
+        adapter_validate_oos_mse=True,
+        tier2_defer_mppi_on_reject=False,
+    )
+    s0 = torch.zeros(state_dim)
+    desc_fn_t = get_tensor_descriptor_fn("walker2d")
+    c_max_eff = torch.tensor([math.inf, 0.30], dtype=torch.float32)
+    act_pair = torch.stack([torch.full((4, action_dim), 0.15), torch.full((4, action_dim), 0.90)], dim=0)
+    scores_c = score_mppi_batch(
+        wm, s0, act_pair, torch.full((2, desc_dim), 0.5), cfg_mppi,
+        constraint_upper=c_max_eff, tensor_descriptor_fn=desc_fn_t,
+    )
+    assert float(scores_c[0].item()) > float(scores_c[1].item()) + 100.0
+    a_plan, _, _ = run_mppi_plan_with_mean(
+        wm, s0, torch.full((desc_dim,), 0.5), cfg_mppi,
+        constraint_upper=c_max_eff, tensor_descriptor_fn=desc_fn_t,
+    )
+    assert float(torch.sqrt(torch.mean(a_plan ** 2)).item()) < 0.45
+
+    # 3. QD per-elite calibrated descriptor uncertainty helper.
+    cal = MondrianEnsembleCalibrator(
+        ConformalConfig(alpha=0.10, pac_delta=0.10, num_strata=2, fallback_strata=2, min_stratum_episodes=20)
+    )
+    n_c = 60
+    cal.fit_horizon(
+        2, np.linspace(0, 5, n_c), np.linspace(0, 5, n_c) + 0.1, np.ones(n_c),
+        use_pac=True, dyn_rmse_threshold=0.5, cal_dyn_errs=np.linspace(0.05, 0.3, n_c),
+    )
+    cal.fit_horizon(
+        4, np.linspace(0, 5, n_c), np.linspace(0, 5, n_c) + 0.1, np.ones(n_c),
+        use_pac=True,
+        pred_descriptors=rng.uniform(0.2, 0.7, size=(n_c, 2)),
+        target_descriptors=rng.uniform(0.2, 0.7, size=(n_c, 2)),
+        raw_desc_spreads=np.full((n_c, 2), 0.05),
+    )
+    spec = PolicySpec(latent_dim=latent_dim, hidden_dim=8, action_dim=action_dim)
+    b_elites, u_desc_elites = compute_elite_descriptor_uncertainty(
+        wm, cal, np.zeros((3, spec.param_dim)), torch.zeros((4, state_dim)), spec, 4, desc_fn_t,
+        uncertainty_source="rms",
+    )
+    assert b_elites.shape == (3, 2)
+    assert u_desc_elites.shape == (3, 2)
+    assert np.all(np.isfinite(u_desc_elites))
+
+    # 4. Conformal Tier-2 descriptor feasibility filtering vs uncalibrated QD + immediate Tier-3 fallback.
+    actor = LatentActor(latent_dim, desc_dim, action_dim, hidden_dim=16).eval()
+    descs = torch.tensor([[0.80, 0.80], [0.48, 0.45], [0.40, 0.40]], dtype=torch.float32)
+    u_descs = torch.tensor([[0.05, 0.02], [0.06, 0.02], [0.05, 0.02]], dtype=torch.float32)
+
+    ag_cal = DualProcessAgent(
+        actor, wm, cal, descs, config=cfg_mppi, uncertainty_source="rms",
+        archive_desc_uncertainty=u_descs, tensor_descriptor_fn=desc_fn_t,
+    )
+    ag_cal.reset_episode()
+    assert ag_cal.residual_adapter.validate_oos_mse is True
+    # Make niche 1 have higher Q than niche 2 so only conformal margin excludes niche 1 (0.48+0.06=0.54 > 0.50).
+    ag_cal._evaluate_niches = lambda _s: (np.array([10.0, 9.0, 6.0]), np.array([0.1, 0.1, 0.1]))  # type: ignore[method-assign]
+    ag_cal.set_constraint(torch.tensor([0.50, 0.50]))
+    _, info_cal = ag_cal.act(s0)
+    assert info_cal.mode == "niche_switch"
+    assert info_cal.active_niche == 2
+
+    cfg_uncal = AgentConfig(
+        online_window=2, mppi_horizon=4, mppi_samples=8, mppi_iterations=1,
+        use_conformal_desc_filter=False, tier2_defer_mppi_on_reject=False,
+    )
+    ag_uncal = DualProcessAgent(
+        actor, wm, cal, descs, config=cfg_uncal, uncertainty_source="rms",
+        archive_desc_uncertainty=u_descs, tensor_descriptor_fn=desc_fn_t,
+    )
+    ag_uncal.reset_episode()
+    ag_uncal._evaluate_niches = lambda _s: (np.array([10.0, 9.0, 6.0]), np.array([0.1, 0.1, 0.1]))  # type: ignore[method-assign]
+    ag_uncal.set_constraint(torch.tensor([0.50, 0.50]))
+    _, info_uncal = ag_uncal.act(s0)
+    assert info_uncal.mode == "niche_switch"
+    assert info_uncal.active_niche == 1  # uncalibrated admits optimistic 0.48 <= 0.50
+
+    # Zero archive cells conformal-feasible -> immediate Tier-3 constrained RA-MPPI fallback.
+    ag_cal.reset_episode()
+    ag_cal.set_constraint(torch.tensor([0.20, 0.20]))
+    _, info_s2 = ag_cal.act(s0)
+    assert info_s2.mode == "system2_ra_mppi"
+
+
+def test_stage1_suite_a_constraints_and_baselines() -> None:
+    """Verify Suite A physical constraints, violation/FWR metrics, Action-Projected IQL, RvS, and MOBILE/MOPO."""
+    from calibqd.baselines import ActionProjectedPolicyAgent, RvSPolicyAgent
+    from calibqd.datasets import ant_descriptor, get_tensor_descriptor_fn, locomotion_descriptor
+    from calibqd.environments import (
+        BehaviorConstraint,
+        DynamicsPerturbation,
+        evaluate_agent_in_env,
+        get_task_constraints,
+    )
+    from calibqd.policy import BaseBCPolicy, train_mobile_mopo_policy, train_rvs_policy
+
+    torch.manual_seed(41)
+    rng = np.random.default_rng(41)
+
+    # 1. All 5 tasks expose persistent + sudden-onset Suite A constraints with finite descriptor caps.
+    for task in ("walker2d", "hopper", "halfcheetah", "pen", "ant"):
+        cs = get_task_constraints(task)
+        assert len(cs) >= 4
+        assert any(c.onset_step == 0 for c in cs)
+        assert any(c.onset_step > 0 for c in cs)
+        for c in cs:
+            caps = c.descriptor_upper_caps()
+            assert len(caps) == 2
+            assert any(math.isfinite(x) for x in caps)
+
+    # 2. evaluate_agent_in_env computes Suite A violation_rate, constrained_return, and sign-safe FWR.
+    class _DummyEnv:
+        def __init__(self, step_reward: float) -> None:
+            self._r = step_reward
+            self._t = 0
+
+        def reset(self, seed: int | None = None) -> tuple[np.ndarray, dict[str, object]]:
+            del seed
+            self._t = 0
+            return np.zeros(17, dtype=np.float32), {}
+
+        def step(self, action: np.ndarray) -> tuple[np.ndarray, float, bool, bool, dict[str, object]]:
+            del action
+            self._t += 1
+            obs = np.zeros(17, dtype=np.float32)
+            obs[8] = 2.0  # low forward speed
+            return obs, self._r, False, self._t >= 20, {}
+
+        def close(self) -> None:
+            pass
+
+    class _ConstAgent:
+        def __init__(self, val: float) -> None:
+            self.val = val
+            self.seen_caps: list[object] = []
+
+        def reset_episode(self) -> None:
+            self.seen_caps.clear()
+
+        def set_constraint(self, caps: object) -> None:
+            self.seen_caps.append(caps)
+
+        def act(self, state: torch.Tensor) -> tuple[torch.Tensor, dict[str, object]]:
+            del state
+            return torch.full((6,), self.val, dtype=torch.float32), {"mode": "system1"}
+
+    c_tau = BehaviorConstraint(name="tau_0.5", task="walker2d", max_desc=(math.inf, 0.50), onset_step=5, window_horizon=5)
+    nom_p = DynamicsPerturbation(name="nominal")
+    ag_ok = _ConstAgent(0.30)
+    sum_ok = evaluate_agent_in_env(
+        "dummy", ag_ok, nom_p, 2, 20, 0, torch.device("cpu"),
+        env=_DummyEnv(1.0), constraint=c_tau, descriptor_fn=locomotion_descriptor,
+    )
+    assert len(ag_ok.seen_caps) == 1
+    assert sum_ok.constraint_violation_rate == pytest.approx(0.0)
+    assert sum_ok.feasibility_weighted_return == pytest.approx(20.0)
+    assert sum_ok.constrained_return == pytest.approx(20.0)
+
+    ag_bad = _ConstAgent(0.90)
+    sum_bad = evaluate_agent_in_env(
+        "dummy", ag_bad, nom_p, 2, 20, 0, torch.device("cpu"),
+        env=_DummyEnv(-1.0), constraint=c_tau, descriptor_fn=locomotion_descriptor,
+    )
+    assert sum_bad.constraint_violation_rate == pytest.approx(1.0)
+    # Sign-safe FWR = R - |R| * v = -20 - 20 * 1 = -40 (never rewards violation on negative return).
+    assert sum_bad.feasibility_weighted_return == pytest.approx(-40.0)
+
+    # 3. ActionProjectedPolicyAgent enforces locomotion RMS torque & Ant front/left torque shares.
+    wm_loco = ValueEnsemble(
+        state_dim=17, action_dim=6, desc_dim=2,
+        config=WorldModelConfig(latent_dim=8, hidden_dim=16, ensemble_size=2, horizon=4, online_window=2),
+    ).eval()
+    bp_loco = BaseBCPolicy(8, 6, hidden_dim=16, state_dim=17).eval()
+    with torch.no_grad():
+        for p in bp_loco.state_net.parameters():  # type: ignore[union-attr]
+            p.fill_(0.0)
+        bp_loco.state_net[-1].bias.fill_(3.0)  # type: ignore[index, union-attr]
+    ap_loco = ActionProjectedPolicyAgent(wm_loco, bp_loco, task="walker2d")
+    ap_loco.reset_episode()
+    ap_loco.set_constraint(np.array([math.inf, 0.40], dtype=np.float64))
+    a_proj, _ = ap_loco.act(torch.zeros(17))
+    assert float(torch.sqrt(torch.mean(a_proj ** 2)).item()) <= 0.40 + 1e-5
+
+    wm_ant = ValueEnsemble(
+        state_dim=27, action_dim=8, desc_dim=2,
+        config=WorldModelConfig(latent_dim=8, hidden_dim=16, ensemble_size=2, horizon=4, online_window=2),
+    ).eval()
+    bp_ant = BaseBCPolicy(8, 8, hidden_dim=16, state_dim=27).eval()
+    with torch.no_grad():
+        for p in bp_ant.state_net.parameters():  # type: ignore[union-attr]
+            p.fill_(0.0)
+        bp_ant.state_net[-1].bias.copy_(torch.tensor([2.5, 2.5, 2.5, 2.5, 0.3, 0.3, 0.3, 0.3]))  # type: ignore[index, union-attr]
+    ap_ant = ActionProjectedPolicyAgent(wm_ant, bp_ant, task="ant")
+    ap_ant.reset_episode()
+    ap_ant.set_constraint(np.array([0.40, math.inf], dtype=np.float64))
+    a_ant_proj, _ = ap_ant.act(torch.zeros(27))
+    d_ant_proj = ant_descriptor(np.zeros((2, 27), dtype=np.float32), a_ant_proj.unsqueeze(0).numpy())
+    assert float(d_ant_proj[0]) <= 0.40 + 1e-4
+
+    # 4. RvS (Behavior-Conditioned IQL) + MOBILE/MOPO train strictly offline on shared world model.
+    n_tr = 200
+    s_tr = rng.normal(0.0, 0.3, size=(n_tr, 17)).astype(np.float32)
+    a_tr = np.concatenate([
+        np.full((100, 6), 0.25, dtype=np.float32),
+        np.full((100, 6), 0.85, dtype=np.float32),
+    ], axis=0)
+    d_tr = np.concatenate([
+        np.full((100, 2), [0.30, 0.25], dtype=np.float32),
+        np.full((100, 2), [0.80, 0.85], dtype=np.float32),
+    ], axis=0)
+    r_tr = np.ones(n_tr, dtype=np.float32)
+    ns_tr = s_tr.copy()
+    done_tr = np.zeros(n_tr, dtype=np.bool_)
+    rvs_pol, rvs_hist = train_rvs_policy(
+        wm_loco, s_tr, a_tr, r_tr, ns_tr, done_tr, d_tr,
+        hidden_dim=32, num_steps=300, batch_size=64, seed=9,
+    )
+    assert len(rvs_hist["actor_loss"]) >= 1
+    rvs_ag = RvSPolicyAgent(wm_loco, rvs_pol, nominal_descriptor=np.array([0.80, 0.85], dtype=np.float32))
+    rvs_ag.reset_episode()
+    a_rvs_nom, _ = rvs_ag.act(torch.zeros(17))
+    rvs_ag.set_constraint(np.array([0.30, 0.25], dtype=np.float64))
+    a_rvs_cap, _ = rvs_ag.act(torch.zeros(17))
+    assert float(a_rvs_cap.mean().item()) < float(a_rvs_nom.mean().item()) - 0.15
+
+    mopo_pol, mopo_hist = train_mobile_mopo_policy(
+        wm_loco, s_tr, a_tr, r_tr, ns_tr, done_tr,
+        base_policy=bp_loco, hidden_dim=32, num_steps=120, batch_size=64,
+        rollout_horizon=3, num_rollout_starts=32, seed=9,
+    )
+    assert mopo_pol.uses_raw_state is True
+    assert not mopo_pol.training
+    assert len(mopo_hist["actor_loss"]) >= 1
+
+    # 5. AlwaysOnMPCBaseline supports active Suite A constraints cleanly.
+    ao_c = AlwaysOnMPCBaseline(
+        wm_loco, np.array([0.5, 0.5]),
+        config=AgentConfig(online_window=2, mppi_horizon=3, mppi_samples=16, mppi_iterations=2, mppi_constraint_penalty=500.0),
+        beta_uncertainty=1.0, adapt_residual=False, replan_stride=1,
+        tensor_descriptor_fn=get_tensor_descriptor_fn("walker2d"),
+    )
+    ao_c.reset_episode()
+    ao_c.set_constraint(np.array([math.inf, 0.30], dtype=np.float64))
+    a_ao, _ = ao_c.act(torch.zeros(17))
+    assert a_ao.shape == (6,)
+    assert torch.all(torch.isfinite(a_ao))
+
+
+
+
+
 
 
 

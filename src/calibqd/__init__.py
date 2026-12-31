@@ -11,10 +11,12 @@ from calibqd.agent import (
     StepInfo,
 )
 from calibqd.baselines import (
+    ActionProjectedPolicyAgent,
     AlwaysOnMPCBaseline,
     DirectTakeoverBaseline,
     MatchedMultiPolicyRouterBaseline,
     MultiPolicyRouterBaseline,
+    RvSPolicyAgent,
     SingleElitePolicyAgent,
     UnadaptedOOSMPPIBaseline,
 )
@@ -37,6 +39,7 @@ from calibqd.datasets import (
     ant_descriptor,
     compute_mc_returns,
     compute_train_desc_ranges,
+    descriptor_to_physical,
     extract_aux_targets,
     get_task_hooks,
     get_tensor_descriptor_fn,
@@ -44,12 +47,14 @@ from calibqd.datasets import (
     locomotion_descriptor,
     measure_descriptor_coverage,
     pen_descriptor,
+    physical_to_descriptor_cap,
     sample_calibration_slices,
     sample_initial_states,
     sample_return_weighted_state_actions,
     sample_uniform_state_actions,
     sample_uniform_states,
     sample_uniform_transitions,
+    sample_uniform_transitions_with_descriptors,
     split_episodes,
 )
 from calibqd.detector import (
@@ -59,14 +64,17 @@ from calibqd.detector import (
     select_ucb_index,
 )
 from calibqd.environments import (
+    CONSTRAINTS_BY_TASK,
     MODERATE_PERTURBATIONS,
     STANDARD_PERTURBATIONS,
+    BehaviorConstraint,
     DynamicsPerturbation,
     PerturbedMuJoCoWrapper,
     RolloutSummary,
     apply_mujoco_perturbation,
     evaluate_agent_in_env,
     flatten_observation,
+    get_task_constraints,
     make_perturbed_env,
 )
 from calibqd.metrics import (
@@ -84,11 +92,14 @@ from calibqd.mppi import (
 )
 from calibqd.policy import (
     BaseBCPolicy,
+    BehaviorConditionedPolicy,
     LatentActor,
     distill_archive,
     distill_step,
     train_base_bc_policy,
     train_iql_policy,
+    train_mobile_mopo_policy,
+    train_rvs_policy,
     train_td3bc_policy,
 )
 from calibqd.qd import (
@@ -97,6 +108,7 @@ from calibqd.qd import (
     UncertaintyCMAMAE,
     batched_policy_actions,
     compute_bc_descriptor,
+    compute_elite_descriptor_uncertainty,
     evaluate_candidates_in_world_model,
     evaluate_policies_imagined_return,
     evolve_repertoire,
@@ -116,11 +128,15 @@ from calibqd.world_model import (
 )
 
 __all__ = [
+    "CONSTRAINTS_BY_TASK",
     "MODERATE_PERTURBATIONS",
     "STANDARD_PERTURBATIONS",
+    "ActionProjectedPolicyAgent",
     "AgentConfig",
     "AlwaysOnMPCBaseline",
     "BaseBCPolicy",
+    "BehaviorConditionedPolicy",
+    "BehaviorConstraint",
     "CalibQDConfig",
     "ConformalConfig",
     "CoupledFeatureRidgeAdapter",
@@ -142,6 +158,7 @@ __all__ = [
     "ResidualDynamicsAdapter",
     "RolloutStats",
     "RolloutSummary",
+    "RvSPolicyAgent",
     "ShiftDetector",
     "SingleElitePolicyAgent",
     "StateDeltaEnsemble",
@@ -159,10 +176,12 @@ __all__ = [
     "bootstrap_ci",
     "compute_bc_descriptor",
     "compute_bootstrapped_td_targets",
+    "compute_elite_descriptor_uncertainty",
     "compute_mc_returns",
     "compute_state_delta_residual",
     "compute_train_desc_ranges",
     "compute_window_td_residual",
+    "descriptor_to_physical",
     "distill_archive",
     "distill_step",
     "evaluate_agent_in_env",
@@ -174,6 +193,7 @@ __all__ = [
     "filter_admissible",
     "fit_calibrators",
     "flatten_observation",
+    "get_task_constraints",
     "get_task_hooks",
     "get_tensor_descriptor_fn",
     "load_checkpoint",
@@ -183,6 +203,7 @@ __all__ = [
     "measure_descriptor_coverage",
     "paired_permutation_pvalue",
     "pen_descriptor",
+    "physical_to_descriptor_cap",
     "positive_median",
     "resolve_device",
     "run_mppi_plan",
@@ -192,6 +213,7 @@ __all__ = [
     "sample_uniform_state_actions",
     "sample_uniform_states",
     "sample_uniform_transitions",
+    "sample_uniform_transitions_with_descriptors",
     "save_checkpoint",
     "score_lcb",
     "score_mppi_batch",
@@ -202,6 +224,8 @@ __all__ = [
     "split_episodes",
     "train_base_bc_policy",
     "train_iql_policy",
+    "train_mobile_mopo_policy",
+    "train_rvs_policy",
     "train_td3bc_policy",
     "train_world_model",
 ]

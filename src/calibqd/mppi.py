@@ -424,6 +424,9 @@ def score_mppi_batch(
     beta_uncertainty: float | None = None,
     action_prior: Tensor | None = None,
     action_prior_weight: float | None = None,
+    constraint_upper: Tensor | None = None,
+    tensor_descriptor_fn: Callable[[Tensor, Tensor], Tensor] | None = None,
+    constraint_penalty: float | None = None,
 ) -> Tensor:
     """Score candidate MPPI action sequences [N, H, A] with K-head state-space dynamics uncertainty."""
     wm_device, wm_dtype = _world_model_device_dtype(world_model)
@@ -469,8 +472,24 @@ def score_mppi_batch(
         lambda_v = max(float(config.mppi_value_discount_under_shift), 1.0 / (1.0 + norm_drift))
 
     anchor = world_model.state_delta_anchor
+    c_upper_t: Tensor | None = None
+    c_pen = (
+        float(config.mppi_constraint_penalty)
+        if constraint_penalty is None
+        else float(constraint_penalty)
+    )
+    if constraint_upper is not None and tensor_descriptor_fn is not None and c_pen > 0.0:
+        c_tmp = constraint_upper.detach().to(device=wm_device, dtype=wm_dtype).reshape(-1)
+        if c_tmp.numel() != world_model.desc_dim:
+            raise ValueError(
+                f"constraint_upper must have {world_model.desc_dim} entries; got {c_tmp.numel()}."
+            )
+        if bool(torch.any(torch.isfinite(c_tmp)).item()):
+            c_upper_t = c_tmp
+
     use_affine_graph = (
         anchor is not None
+        and c_upper_t is None
         and _can_use_cuda_graph(wm_device, wm_dtype, world_model, anchor)
         and (
             not adapted
@@ -557,6 +576,20 @@ def score_mppi_batch(
         mean_ret = head_returns.mean(dim=0)
         spread = head_returns.std(dim=0, unbiased=False)
         scores = mean_ret - beta * spread
+        if c_upper_t is not None and tensor_descriptor_fn is not None:
+            s0_k = s.view(1, 1, 1, -1).expand(k, 1, samples, -1)
+            s_traj = torch.cat([s0_k, s_rest], dim=1).transpose(1, 2)  # [K, N, H+1, Ds]
+            a_traj = actions_aligned.unsqueeze(0).expand(k, -1, -1, -1)  # [K, N, H, Da]
+            d_k = tensor_descriptor_fn(s_traj, a_traj)  # [K, N, Dc]
+            d_cons = d_k.mean(dim=0) + d_k.std(dim=0, unbiased=False)
+            finite_c = torch.isfinite(c_upper_t)
+            safe_c = torch.where(finite_c, c_upper_t, torch.zeros_like(c_upper_t))
+            viol = torch.where(
+                finite_c.unsqueeze(0),
+                torch.clamp(d_cons - safe_c.unsqueeze(0), min=0.0),
+                torch.zeros_like(d_cons),
+            )
+            scores = scores - c_pen * (viol.sum(dim=-1) + (viol ** 2).sum(dim=-1))
         return scores - prior_penalty if prior_penalty is not None else scores
 
     stats = world_model.rollout_return_stats(
@@ -587,6 +620,9 @@ def run_mppi_plan_with_mean(
     action_prior: Tensor | None = None,
     action_prior_weight: float | None = None,
     noise_sigma: float | None = None,
+    constraint_upper: Tensor | None = None,
+    tensor_descriptor_fn: Callable[[Tensor, Tensor], Tensor] | None = None,
+    constraint_penalty: float | None = None,
 ) -> tuple[Tensor, bool, Tensor]:
     """Run uncertainty-penalized MPPI and return (first_action, adapted, full_mean_plan)."""
     scale = float(action_scale)
@@ -634,8 +670,14 @@ def run_mppi_plan_with_mean(
         and residual_adapter._affine_gain is not None
         and residual_adapter._affine_bias is not None
     )
+    has_constraint = (
+        constraint_upper is not None
+        and tensor_descriptor_fn is not None
+        and bool(torch.any(torch.isfinite(constraint_upper)).item())
+    )
     use_step_graph = (
         anchor is not None
+        and not has_constraint
         and _can_use_cuda_graph(device, dtype, world_model, anchor)
         and (not adapted or affine_ready or mlp_src is not None)
     )
@@ -735,6 +777,9 @@ def run_mppi_plan_with_mean(
             beta_uncertainty=beta_uncertainty,
             action_prior=None if decouple_temp else action_prior,
             action_prior_weight=0.0 if decouple_temp else action_prior_weight,
+            constraint_upper=constraint_upper,
+            tensor_descriptor_fn=tensor_descriptor_fn,
+            constraint_penalty=constraint_penalty,
         )
         if decouple_temp and prior_aligned is not None and pw > 0.0:
             prior_pen = pw * ((actions - prior_aligned.unsqueeze(0)) ** 2).sum(dim=(1, 2))
@@ -773,6 +818,9 @@ def run_mppi_plan(
     action_prior: Tensor | None = None,
     action_prior_weight: float | None = None,
     noise_sigma: float | None = None,
+    constraint_upper: Tensor | None = None,
+    tensor_descriptor_fn: Callable[[Tensor, Tensor], Tensor] | None = None,
+    constraint_penalty: float | None = None,
 ) -> tuple[Tensor, bool]:
     """Run uncertainty-penalized MPPI with optional rolling ridge dynamics adaptation."""
     action, adapted, _ = run_mppi_plan_with_mean(
@@ -788,5 +836,8 @@ def run_mppi_plan(
         action_prior=action_prior,
         action_prior_weight=action_prior_weight,
         noise_sigma=noise_sigma,
+        constraint_upper=constraint_upper,
+        tensor_descriptor_fn=tensor_descriptor_fn,
+        constraint_penalty=constraint_penalty,
     )
     return action, adapted
